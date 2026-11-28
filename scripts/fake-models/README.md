@@ -16,6 +16,7 @@ bun run test:fake-models --install
 | `detach` | Detached run can be followed through completion, including its output. |
 | `broker` | Two broker clients can run different threads concurrently; competing for the same thread returns `-32001`. |
 | `send` | `send` auto-spawns a Claude session, replies over the per-thread channel, and replays the reply from `messages`. |
+| `restart` | Changing model and effort stops and resumes an idle Claude session. Logs the old and new job IDs, PIDs and conversation IDs; verifies the first prompt arrives in the resumed model request's history, without requiring job IDs to stay the same. |
 | `peer` | Claude's `ListAgents` finds the workspace broker, its `SendMessage` starts a Codex turn, and `collab.consult` reaches Claude and returns an answer before the final reply. |
 | `peer-default` | The same round trip without naming a Codex model. With `--install`, it requires the pinned CLI to use Responses Lite code mode. Without `--install`, it also accepts a direct consult call when the CLI does not advertise `additional_tools`. |
 | `failures` | A mid-stream model error fails the run; delaying a response triggers the CLI's timeout. |

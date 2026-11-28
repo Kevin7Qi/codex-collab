@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +7,7 @@ import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from 
 import { connectToBroker } from "../../src/broker-client";
 import { readHostClaim } from "../../src/claude-channel";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
-import { parseBackgroundId } from "../../src/claude-sessions";
+import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
 import { connectDirect, type AppServerClient } from "../../src/client";
 import { EXIT_CODES } from "../../src/commands/shared";
 import { resolveStateDir } from "../../src/config";
@@ -130,6 +131,51 @@ async function send() {
   assert.match(await ok([...cli, "messages"], env), /FIXTURE_MAILBOX_REPLY/);
 }
 
+async function restart() {
+  const tag = randomUUID();
+  const first = `FIXTURE_RESTART_FIRST_${tag}`;
+  const next = `FIXTURE_RESTART_NEXT_${tag}`;
+  const label = "restart-fixture";
+  claudeUsed = true;
+  const spawned = () => readSpawnedSessions(stateDir).find(record => record.label === label && !record.stoppedAt);
+  const started = await ok([...cli, "send", "--new", "--name", label, "--model", "opus", "--effort", "high", "--timeout", "20", first]);
+  assert.match(started, /status: replied/);
+  assert.match(started, /FIXTURE_RESTART_REPLY/);
+  const before = spawned();
+  assert(before?.id && before.sessionId, "Missing initial job or conversation ID");
+  jobs.add(before.id);
+  assert.equal(before.model, "opus");
+  assert.equal(before.effort, "high");
+  const waitIdle = (pid: number) => until(() => listClaudeSessions({ cwd, stateDir })
+    .find(session => session.pid === pid && session.status === "idle"), `Claude pid ${pid} to register as idle`);
+  const initial = await waitIdle(before.pid);
+  assert.equal(initial.jobId, before.id);
+  assert.equal(initial.sessionId, before.sessionId);
+  console.log(`Restart before: ${JSON.stringify(before)}`);
+  const resumed = await ok([...cli, "send", "--to", label, "--model", "haiku", "--effort", "low", "--timeout", "20", next]);
+  assert.match(resumed, /Restarting .* on haiku, low effort/);
+  assert.match(resumed, /Restarted .* on haiku, low effort/);
+  assert.match(resumed, /status: replied/);
+  assert.match(resumed, /FIXTURE_RESTART_REPLY/);
+  const after = spawned();
+  assert(after?.id && after.sessionId, "Missing resumed job or conversation ID");
+  jobs.add(after.id);
+  console.log(`Restart after: ${JSON.stringify(after)} (job ID ${before.id === after.id ? "retained" : "changed"})`);
+  assert.notEqual(after.pid, before.pid);
+  assert(after.sessionId === before.sessionId || after.previous?.includes(before.sessionId), "Spawned record lost its conversation lineage");
+  assert.equal(after.model, "haiku");
+  assert.equal(after.effort, "low");
+  const current = await waitIdle(after.pid);
+  assert.equal(current.jobId, after.id);
+  assert.equal(current.sessionId, after.sessionId);
+  const requests = logs().trim().split("\n").map(line => JSON.parse(line));
+  assert(requests.some(request => request.restart === first), "First prompt did not reach the fake model");
+  const request = requests.find(request => request.restart === next);
+  assert(request, "The resumed prompt did not reach the fake model");
+  console.log(`Restart model request: ${JSON.stringify({ restart: request.restart, history: request.history })}`);
+  assert(request.history.includes(first), "The first prompt was missing from the resumed conversation");
+}
+
 type PeerRecord = { cwd?: string; name?: string; pid?: number; procStart?: string };
 function normalizeFixtureRegistry() {
   for (const name of readdirSync(sessionsDir()).filter(name => /^\d+\.json$/.test(name))) {
@@ -248,7 +294,7 @@ async function contract() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, broker, send, peer, "peer-default": () => peer(true), failures, held, contract,
+  run: runScenario, detach, broker, send, restart, peer, "peer-default": () => peer(true), failures, held, contract,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -258,7 +304,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { 
 try {
   for (const [name, scenario] of Object.entries(scenarios)) {
     if (interrupted || (selected && selected !== name)) continue;
-    if (process.platform === "win32" && (name === "send" || name === "peer" || name === "peer-default")) {
+    if (process.platform === "win32" && (name === "send" || name === "restart" || name === "peer" || name === "peer-default")) {
       console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
       continue;
     }

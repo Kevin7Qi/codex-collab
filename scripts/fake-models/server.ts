@@ -40,8 +40,10 @@ function anthropic(body: RequestBody, log: (data: object) => void) {
   const prompt = text(input);
   const result = Array.isArray(input) ? input.find(part => part.type === "tool_result") : undefined;
   const incoming = prompt.match(/<cross-session-message[^>]* from-name="([^"]+)"[^>]*>\s*([\s\S]*?)<\/cross-session-message>/);
+  const restart = incoming?.[2].match(/\bFIXTURE_RESTART_(?:FIRST|NEXT)_[\da-f-]+\b/)?.[0];
   const peer = prompt.match(/FIXTURE_PEER(_DEFAULT)? (codex\([^\n)]+\))/);
   const reply = incoming?.[2].includes("FIXTURE_SEND") ? "FIXTURE_MAILBOX_REPLY"
+    : restart ? "FIXTURE_RESTART_REPLY"
     : incoming?.[2].startsWith("[consult]") ? "FIXTURE_CONSULT_ANSWER" : undefined;
   const available = (name: string) => body.tools?.some(tool => tool.name === name);
   const call = (name: string, args: object) => ({ type: "tool_use" as const, id: id("toolu"), name, input: args });
@@ -59,7 +61,9 @@ function anthropic(body: RequestBody, log: (data: object) => void) {
   const usage = { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   const stop_reason = block.type === "tool_use" ? "tool_use" : "end_turn";
   const message = { id: id("msg"), type: "message", role: "assistant", model: body.model, content: [block], stop_reason, stop_sequence: null, usage };
-  log({ api: "messages", model: body.model, block, ...(result ? { result } : {}) });
+  const history = restart && body.messages?.slice(0, -1).flatMap(message =>
+    message.role === "user" ? text(message.content).match(/\bFIXTURE_RESTART_FIRST_[\da-f-]+\b/g) ?? [] : []);
+  log({ api: "messages", model: body.model, block, ...(result ? { result } : {}), ...(restart ? { restart, history } : {}) });
   if (!body.stream) return Response.json(message);
   return stream(emit => {
     emit("message_start", { message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } });
