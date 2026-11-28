@@ -55,6 +55,18 @@ setInterval(() => {}, 1000);`);
     expect(existsSync(lockPath)).toBe(true);
   });
 
+  test("a process holding one of each lets go of the one taken to be released, and leaves the other", async () => {
+    const lockPath = join(root, "mixed.lock");
+    const kept = join(root, "mixed-kept.lock");
+    const h = holder(lockPath, `acquireLockSync(${JSON.stringify(kept)});
+setTimeout(() => process.exit(3), 100);`);
+    await h.held;
+    expect(existsSync(kept)).toBe(true);
+    expect(await h.exited).toBe(3);
+    expect(existsSync(lockPath)).toBe(false);
+    expect(existsSync(kept)).toBe(true);
+  });
+
   test("a lock released before the exit is released once", () => {
     const lockPath = join(root, "once.lock");
     const release = acquireLockSync(lockPath, { releaseOnExit: true });
