@@ -508,7 +508,7 @@ afterEach(() => {
   fakes = [];
   for (const s of sleepers) { try { s.kill(); } catch { /* gone */ } }
   sleepers.length = 0;
-  for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+  for (const f of readdirSync(REGISTRY)) rmSync(join(REGISTRY, f), { force: true });
   // A test that ran the hook leaves its note that Codex runs it in THREAD,
   // which would change what `send` tells the next test's Codex.
   rmSync(HOOK_RUNS, { recursive: true, force: true });
