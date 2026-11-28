@@ -1,8 +1,6 @@
 name: macOS race sweep
 
 on:
-  push:
-    branches: [devin/1795881393-restart-scenario]
   workflow_dispatch:
     inputs:
       repeat:
@@ -20,7 +18,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Repeat selected send tests
         env:
-          REPEAT: ${{ inputs.repeat || '10' }}
+          REPEAT: ${{ inputs.repeat }}
         run: bun scripts/race-sweep.ts --repeat "$REPEAT"
       - uses: actions/upload-artifact@v4
         if: always()
