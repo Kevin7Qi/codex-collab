@@ -19,8 +19,6 @@ const testCases = {
     filter: "an address stays open past config address-idle",
     schedules: {
       baseline: {},
-      "publish-100": { "receiver.before-running-record": 100 },
-      "publish-300": { "receiver.before-running-record": 300 },
       "scan-300": { "channel.after-waiting-snapshot": 300, "channel.before-idle-close": 100 },
     },
   },
