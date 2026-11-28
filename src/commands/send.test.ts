@@ -409,7 +409,8 @@ function hostEvidence(taskId: string): string {
       const log = join(root, d, "channels", "host.log");
       out.push(`host.log of ${d}:`, existsSync(log) ? readFileSync(log, "utf-8").split("\n").slice(-40).join("\n") : "(none)");
       const tasks = readdirSync(join(root, d, "tasks"));
-      out.push(`tasks directory: ${tasks.length} entries, ${tasks.filter((f) => !/^[0-9a-f]{8}\.json$/.test(f)).length} not a record`);
+      // A record being written shows as `<id>.json.tmp-<pid>`; receivers keep their logs here too.
+      out.push(`tasks directory: ${tasks.length} entries; not records: ${tasks.filter((f) => !/^[0-9a-f]{8}\.json$/.test(f)).join(", ") || "none"}`);
     }
   } catch (e) { out.push(`could not read the state: ${e instanceof Error ? e.message : String(e)}`); }
   out.push(`task ${taskId} at ${new Date().toISOString()}: ${JSON.stringify(taskRecord(taskId))}`);
