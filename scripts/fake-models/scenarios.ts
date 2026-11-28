@@ -141,14 +141,17 @@ async function observeOldReaper(before: SpawnedSession, sendAgain: () => Promise
   }, "the old reaper to pause after reading its record");
   const log = join(stateDir, "reapers", `${before.id}-${pause.pid}.log`);
   const fd = openSync(log, "r");
+  const resumed = sendAgain();
+  void resumed.catch(() => {});
   try {
-    const resumed = await sendAgain();
-    const replacement = readSpawnedSessions(stateDir).find(record => record.name === before.name);
-    assert(replacement, "The resumed session is not recorded");
+    const deadline = pause.at + pause.ms;
+    const replacement = await until(
+      () => readSpawnedSessions(stateDir).find(record => record.name === before.name && record.pid !== before.pid),
+      "the replacement record to be published while the old reaper is paused", deadline - Date.now(),
+    );
     jobs.add(replacement.id);
     assert.notEqual(replacement.id, before.id, "This probe requires a different replacement job ID");
-    assert.notEqual(replacement.pid, before.pid);
-    assert(Date.now() < pause.at + pause.ms, "The restart did not complete while the old reaper was paused");
+    assert(Date.now() < deadline, "The replacement record was not observed while the old reaper was paused");
     const findAs = (record: SpawnedSession) => findRestartedSession({ pid: before.pid, jobId: record.id, sessionId: record.sessionId });
     assert.equal(findAs(before), null, "Old job/conversation IDs unexpectedly locate the replacement");
     assert.equal(findAs(replacement)?.pid, replacement.pid, "Registry lookup control did not see the replacement");
@@ -161,9 +164,10 @@ async function observeOldReaper(before: SpawnedSession, sendAgain: () => Promise
     assert.equal(replacement.stoppedAt, undefined);
     assert(listClaudeSessions({ cwd, stateDir }).some(session => session.pid === replacement.pid && session.jobId === replacement.id),
       "The replacement stopped or lost its registry entry");
-    return resumed;
+    return await resumed;
   } finally {
     closeSync(fd);
+    await resumed.catch(() => {});
   }
 }
 
