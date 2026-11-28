@@ -41,6 +41,8 @@ The focused sweep runs the existing restart and address-idle tests in fresh Bun 
 
 The product pause points are test-only and inert unless `CODEX_COLLAB_TEST_PAUSES` is set to a JSON map of names to integer delays (0–5000 ms). Without it, no timer, blocking wait, trace, or pause-detail construction runs. With it, the named point pauses only the process that reaches it; 0 records a hit without waiting. The focused runner sets `CODEX_COLLAB_TEST_PAUSE_LOG` per iteration and saves test output and JSONL traces under the printed log directory. The fake-model runner can also enable these points; it puts the trace in the disposable profile.
 
+Run `bun run test:fake-models restart-reaper --install --keep` to pause the old reaper after it reads its own record and put the real Claude replacement in the registry before releasing it. This timing probe is opt-in and expects different job IDs. It checks that the old IDs don't resolve to the replacement and that the replacement survives the old reaper's exit.
+
 | Point | Timing boundary |
 | --- | --- |
 | `reaper.after-record-read` | After the old record is accepted, before looking up the Claude registry entry. |

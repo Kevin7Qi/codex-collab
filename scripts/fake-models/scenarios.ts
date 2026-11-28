@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
 import { readHostClaim } from "../../src/claude-channel";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
-import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
+import { findRestartedSession, listClaudeSessions, parseBackgroundId, readSpawnedSessions, type SpawnedSession } from "../../src/claude-sessions";
 import { connectDirect, type AppServerClient } from "../../src/client";
 import { EXIT_CODES } from "../../src/commands/shared";
 import { resolveStateDir } from "../../src/config";
@@ -131,14 +131,53 @@ async function send() {
   assert.match(await ok([...cli, "messages"], env), /FIXTURE_MAILBOX_REPLY/);
 }
 
-async function restart() {
+const restartReaperTrace = join(home, "old-reaper-pauses.jsonl");
+
+async function observeOldReaper(before: SpawnedSession, sendAgain: () => Promise<string>) {
+  const pause = await until(() => {
+    if (!existsSync(restartReaperTrace)) return;
+    return readFileSync(restartReaperTrace, "utf8").trimEnd().split("\n").filter(Boolean).map(line => JSON.parse(line))
+      .find(hit => hit.point === "reaper.after-record-read" && hit.job === before.id && hit.watchedPid === before.pid);
+  }, "the old reaper to pause after reading its record");
+  const log = join(stateDir, "reapers", `${before.id}-${pause.pid}.log`);
+  const fd = openSync(log, "r");
+  try {
+    const resumed = await sendAgain();
+    const replacement = readSpawnedSessions(stateDir).find(record => record.name === before.name);
+    assert(replacement, "The resumed session is not recorded");
+    jobs.add(replacement.id);
+    assert.notEqual(replacement.id, before.id, "This probe requires a different replacement job ID");
+    assert.notEqual(replacement.pid, before.pid);
+    assert(Date.now() < pause.at + pause.ms, "The restart did not complete while the old reaper was paused");
+    const findAs = (record: SpawnedSession) => findRestartedSession({ pid: before.pid, jobId: record.id, sessionId: record.sessionId });
+    assert.equal(findAs(before), null, "Old job/conversation IDs unexpectedly locate the replacement");
+    assert.equal(findAs(replacement)?.pid, replacement.pid, "Registry lookup control did not see the replacement");
+    console.log(`Old reaper paused: ${JSON.stringify(pause)}; replacement registered while paused; old lookup=null, control pid=${replacement.pid}`);
+    await until(() => !existsSync(log) ? true : undefined, `old reaper ${pause.pid} to finish`);
+    const ended = readFileSync(fd, "utf8");
+    console.log(`Old reaper log:\n${ended.trimEnd()}`);
+    assert.match(ended, /record is gone: nothing left to watch/);
+    assert.deepEqual(readSpawnedSessions(stateDir).filter(record => record.name === before.name), [replacement]);
+    assert.equal(replacement.stoppedAt, undefined);
+    assert(listClaudeSessions({ cwd, stateDir }).some(session => session.pid === replacement.pid && session.jobId === replacement.id),
+      "The replacement stopped or lost its registry entry");
+    return resumed;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function restart(observe = false) {
   const tag = randomUUID();
   const first = `FIXTURE_RESTART_FIRST_${tag}`;
   const next = `FIXTURE_RESTART_NEXT_${tag}`;
   const label = "restart-fixture";
   claudeUsed = true;
   const spawned = () => readSpawnedSessions(stateDir).find(record => record.label === label && !record.stoppedAt);
-  const started = await ok([...cli, "send", "--new", "--name", label, "--model", "opus", "--effort", "high", "--timeout", "20", first]);
+  const started = await ok([...cli, "send", "--new", "--name", label, "--model", "opus", "--effort", "high", "--timeout", "20", first], observe ? {
+    CODEX_COLLAB_TEST_PAUSES: '{"reaper.after-record-read":5000}',
+    CODEX_COLLAB_TEST_PAUSE_LOG: restartReaperTrace,
+  } : {});
   assert.match(started, /status: replied/);
   assert.match(started, /FIXTURE_RESTART_REPLY/);
   const before = spawned();
@@ -152,7 +191,8 @@ async function restart() {
   assert.equal(initial.jobId, before.id);
   assert.equal(initial.sessionId, before.sessionId);
   console.log(`Restart before: ${JSON.stringify(before)}`);
-  const resumed = await ok([...cli, "send", "--to", label, "--model", "haiku", "--effort", "low", "--timeout", "20", next]);
+  const sendAgain = () => ok([...cli, "send", "--to", label, "--model", "haiku", "--effort", "low", "--timeout", "20", next]);
+  const resumed = observe ? await observeOldReaper(before, sendAgain) : await sendAgain();
   assert.match(resumed, /Restarting .* on haiku, low effort/);
   assert.match(resumed, /Restarted .* on haiku, low effort/);
   assert.match(resumed, /status: replied/);
@@ -294,7 +334,7 @@ async function contract() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, broker, send, restart, peer, "peer-default": () => peer(true), failures, held, contract,
+  run: runScenario, detach, broker, send, restart: () => restart(), "restart-reaper": () => restart(true), peer, "peer-default": () => peer(true), failures, held, contract,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -303,8 +343,8 @@ let interrupted = false;
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { interrupted = true; });
 try {
   for (const [name, scenario] of Object.entries(scenarios)) {
-    if (interrupted || (selected && selected !== name)) continue;
-    if (process.platform === "win32" && (name === "send" || name === "restart" || name === "peer" || name === "peer-default")) {
+    if (interrupted || (selected ? selected !== name : name === "restart-reaper")) continue;
+    if (process.platform === "win32" && ["send", "restart", "restart-reaper", "peer", "peer-default"].includes(name)) {
       console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
       continue;
     }
