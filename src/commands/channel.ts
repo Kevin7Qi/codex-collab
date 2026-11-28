@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { mailboxRoot, resolveStateDir, resolveWorkspaceDir } from "../config";
+import { testPause } from "../test-pauses";
 import {
   askHost,
   channelName,
@@ -672,6 +673,7 @@ export async function handleChannelHost(args: string[]): Promise<void> {
   // ── Who is still there ──
   setInterval(() => {
     const waiting = noticeLostReceivers();
+    if (addresses.size) testPause?.("channel.after-waiting-snapshot", { waiting: [...waiting] });
     const now = claudeEntries();
     const idleMs = idleLimitMs();
     for (const a of [...addresses.values()]) {
@@ -681,6 +683,7 @@ export async function handleChannelHost(args: string[]): Promise<void> {
       // receiver asks for the address only now and then, and a reply in
       // between would find no socket.
       if (idleMs !== null && Date.now() - a.lastActive > idleMs && !waiting.has(a.threadId)) {
+        testPause?.("channel.before-idle-close", { threadId: a.threadId, socket: a.socketPath, idleMs });
         closeAddress(a, `nothing has passed through it for ${formatDuration(idleMs)} (config address-idle)`);
         // Whom it talked to goes too, so that a host started later leaves it
         // shut and its folder is swept once its messages are: the next send

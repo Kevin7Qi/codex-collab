@@ -15,6 +15,20 @@ type RequestBody = {
 const id = (prefix: string) => prefix + "_" + randomUUID().replaceAll("-", "");
 const text = (parts?: string | Part[]) => typeof parts === "string" ? parts : parts?.map(p => p.text ?? "").join(" ") ?? "";
 
+export function modelDelays(spec: string | undefined): Map<string, number> {
+  const delays = new Map<string, number>();
+  if (spec === undefined) return delays;
+  const values: unknown = JSON.parse(spec);
+  if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("CODEX_COLLAB_FIXTURE_DELAYS must be a JSON object");
+  for (const [marker, ms] of Object.entries(values)) {
+    if (!/^FIXTURE_[\w-]+$/.test(marker) || !Number.isInteger(ms) || ms < 0 || ms > 5000) {
+      throw new Error(`Invalid model delay ${marker}: expected a FIXTURE_ marker and integer delay of 0–5000 ms`);
+    }
+    delays.set(marker, ms);
+  }
+  return delays;
+}
+
 function stream(write: (emit: (type: string, data: object) => void) => Promise<void> | void, onError: (error: unknown) => void) {
   let cancelled = false;
   const encoder = new TextEncoder();
@@ -146,7 +160,7 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
   }, error => log({ error: String(error) }));
 }
 
-export function startFakeServer(log: (data: object) => void) {
+export function startFakeServer(log: (data: object) => void, delays = modelDelays(undefined)) {
   const brokerGate = Promise.withResolvers<void>();
   return Bun.serve({
     hostname: "127.0.0.1",
@@ -158,6 +172,17 @@ export function startFakeServer(log: (data: object) => void) {
       if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: 2 });
       if (path !== "/v1/messages" && path !== "/v1/responses") return new Response(null, { status: 404 });
       const body = await req.json() as RequestBody;
+      if (delays.size) {
+        const prompt = body.input ?? body.messages;
+        const latest = typeof prompt === "string" ? prompt : text(prompt?.findLast(message => message.role === "user")?.content);
+        const tokens = latest.match(/\bFIXTURE_[\w-]+\b/g) ?? [];
+        const marker = tokens.find(value => delays.has(value)) ?? [...delays.keys()].find(key => tokens.some(value => value.startsWith(key + "_")));
+        if (marker) {
+          const ms = delays.get(marker)!;
+          log({ modelDelay: marker, ms });
+          if (ms > 0) await Bun.sleep(ms);
+        }
+      }
       return path === "/v1/messages" ? anthropic(body, log) : responses(body, log, brokerGate);
     },
   });

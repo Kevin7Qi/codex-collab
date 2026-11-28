@@ -1,0 +1,28 @@
+name: macOS race sweep
+
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Iterations per schedule
+        default: '3'
+        type: string
+
+jobs:
+  sweep:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Repeat selected send tests
+        env:
+          REPEAT: ${{ inputs.repeat }}
+        run: bun scripts/race-sweep.ts --repeat "$REPEAT"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-race-sweep
+          path: ~/.cc-race-sweep-*/
+          include-hidden-files: true

@@ -25,6 +25,7 @@ import { outstandingTasksFor } from "./claude-tasks";
 import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
 import { isCodexCollabSocket, procIdentity, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
+import { testPause } from "./test-pauses";
 
 /** A live Claude Code session as the registry describes it. */
 export interface ClaudeSession {
@@ -932,6 +933,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
   // A resumed conversation keeps the ids it had, the last twenty of them.
   const previous = opts.resume ? [...(opts.resume.previous ?? []), ...(opts.resume.sessionId ? [opts.resume.sessionId] : [])].filter((x) => x !== session.sessionId).slice(-20) : [];
   const record: SpawnedSession = { id, pid: session.pid, name, ...(label ? { label } : {}), startedAt: new Date().toISOString(), lingerSec, procStart: session.procStart ?? undefined, sessionId: session.sessionId, ...(previous.length ? { previous } : {}), model: opts.model, effort: opts.effort };
+  if (opts.resume) testPause?.("spawn.after-registry-before-record", { job: id, replacementPid: session.pid });
   recordSpawnedSession(opts.stateDir, record, { supersedes: opts.resume?.id });
   (opts.startReaper ?? startReaper)(record, opts.cwd);
   return { ...session, spawned: record };
@@ -1182,6 +1184,7 @@ export async function runReaper(
       say(own ? "its record says it was stopped: nothing left to watch" : "its record is gone: nothing left to watch");
       return "gone";
     }
+    testPause?.("reaper.after-record-read", { job: session.id, watchedPid: session.pid });
     const entry = locateSpawnedSession(session);
     if (entry && entry.pid !== session.pid) {
       // Brought back as a new process: the same session, its work and its
@@ -1199,6 +1202,7 @@ export async function runReaper(
       // Gone on its own — Claude Code stops an unattached session itself,
       // and a person may have. Its conversation is kept all the same, so the
       // record stays, as stopped: the next `send` can pick it up again.
+      testPause?.("reaper.before-mark-stopped", { job: session.id, watchedPid: session.pid, reason: "gone" });
       markSpawnedSessionStopped(stateDir, session.id);
       say("the session went away by itself: recorded as stopped");
       return "gone";
@@ -1245,6 +1249,7 @@ export async function runReaper(
       // again at the next look.
       if ((await stopSpawnedSession(session, { claudeBin: opts.claudeBin, confirmAfterMs: Math.min(pollMs, 5000), spacingMs: Math.min(pollMs, 250) })).gone) {
         // `claude stop` keeps the conversation; keep the record that finds it.
+        testPause?.("reaper.before-mark-stopped", { job: session.id, watchedPid: session.pid, reason: "stopped" });
         markSpawnedSessionStopped(stateDir, session.id);
         say("stopped; its conversation is kept");
         return "stopped";

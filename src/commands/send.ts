@@ -76,6 +76,7 @@ import { isThreadId, messageIdsSince, openChannel, wakeThroughHost, watchInbox, 
 import { MAX_TIMEOUT_SECONDS, die, loadUserConfig, parseOptions, type UserConfig, resumeWindowSec } from "./shared";
 import { buildRegistryEntry, ownPidDomain, procIdentity, procStartOf, procStartTicksOf, registryProcStart, sessionsDir, sniffRegistryVersion, workspaceSuffix } from "../claude-registry";
 import { buildEnvelope, parseEnvelope } from "../claude-envelope";
+import { testPause } from "../test-pauses";
 import { formatDuration, formatLongDuration } from "../format";
 import { COMES_BY_ITSELF, DEFAULT_TASK_WAIT_SEC, LATE_ANSWER, dirHint, exitCodeFor, outcomeNotice, replyComesByItself, reportOutcome, showsHints, waitForTask } from "./task-outcome";
 
@@ -767,6 +768,7 @@ export async function handleSend(args: string[]): Promise<void> {
             ? "the session came back after a signal"
             : "its process could not be verified as one codex-collab started, so no signal was sent"}. Nothing was sent.${sandboxHint()}`);
         }
+        testPause?.("send.after-stop-confirm", { job: ours.id, stoppedPid: ours.pid });
         markSpawnedSessionStopped(stateDir, ours.id);
         const record = stoppedSessionNamed(stateDir, target.name) ?? fail(`${target.name} was stopped, and its record is gone: nothing was sent.`);
         const set = spawnSettings(cfg);
@@ -1387,6 +1389,7 @@ export async function handleRecvTask(args: string[]): Promise<void> {
     finish({ status: "failed", error: `Could not reach ${target.name} (socket ${target.socketPath}): ${detail}\nIt may have just exited — \`codex-collab peers\` shows who is live.` }, 1);
   }
   const deliveredAt = new Date().toISOString();
+  if (channel) testPause?.("receiver.before-running-record", { task: task.id, threadId, replyTo });
   updateTask(stateDir, task.id, { status: "running", deliveredAt, senderName: name, ...(joinedTurn ? { busySeenAt: deliveredAt } : {}) });
   phase = "delivered";
   // The address must outlast a host that went — killed, or its temp space

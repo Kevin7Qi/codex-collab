@@ -26,3 +26,27 @@ bun run test:fake-models --install
 These are opt-in and do not run under `bun test` or `bun run test:ci`. The Claude messaging scenarios are skipped on Windows. The peer scenarios may normalize Linux process start times **only** in their isolated synthetic entries for checkouts that still write `ps` timestamps. The `peer` scenario pins `gpt-5.4` to cover direct function tools; with Responses Lite, Codex instead advertises `functions.exec` in an `additional_tools` input item and exposes `collab__consult` to that tool. The `SendMessage` rule leaves automatic spawning in `auto`; it covers this one scripted action, not the classifier.
 
 The tests verify collaboration plumbing and error propagation, not real sign-in, model judgment, account-specific feature gates, Remote Control, or provider compatibility. This harness does not replace the opt-in live contracts or a real-account smoke test.
+
+## Timing probes
+
+```sh
+CODEX_COLLAB_FIXTURE_DELAYS='{"FIXTURE_RESTART_NEXT":300}' bun run test:fake-models restart --install --repeat 3 --keep
+bun scripts/race-sweep.ts --repeat 3
+bun scripts/race-sweep.ts restart mark-300 --repeat 10
+```
+
+The fake-model runner starts a fresh server and profile per iteration. `CODEX_COLLAB_FIXTURE_DELAYS` delays a response to the latest user input by 0–5000 ms, keyed by a `FIXTURE_` marker. An exact marker wins; a marker prefix followed by an underscore also matches, so it can cover the restart scenario's nonce suffix.
+
+The focused sweep runs the existing restart and address-idle tests in fresh Bun processes and reports failures and pause hits for each schedule. Baselines have no pauses; injected schedules test specific timing windows, not natural failure rates. Use the **macOS race sweep** manual workflow to measure them on a macOS runner. It doesn't run on pull requests.
+
+The product pause points are test-only and inert unless `CODEX_COLLAB_TEST_PAUSES` is set to a JSON map of names to integer delays (0–5000 ms). Without it, no timer, blocking wait, trace, or pause-detail construction runs. With it, the named point pauses only the process that reaches it; 0 records a hit without waiting. The focused runner sets `CODEX_COLLAB_TEST_PAUSE_LOG` per iteration and saves test output and JSONL traces under the printed log directory. The fake-model runner can also enable these points; it puts the trace in the disposable profile.
+
+| Point | Timing boundary |
+| --- | --- |
+| `reaper.after-record-read` | After the old record is accepted, before looking up the Claude registry entry. |
+| `reaper.before-mark-stopped` | After concluding the old process is gone, before writing its stopped record. |
+| `send.after-stop-confirm` | After `send` confirms the old process is gone, before it marks and resumes it. |
+| `spawn.after-registry-before-record` | After the resumed Claude process is found in the registry, before publishing the replacement record. |
+| `receiver.before-running-record` | After delivering to Claude, before the task becomes visible as running. |
+| `channel.after-waiting-snapshot` | After the host snapshots waiting threads, before checking open addresses. |
+| `channel.before-idle-close` | When the host decides to close an expired address without a waiting task. No hit is expected if waiting tasks protect every address. |
