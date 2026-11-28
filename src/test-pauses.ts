@@ -25,7 +25,11 @@ function configure(spec: string) {
   return (point: typeof points[number], detail: object) => {
     const ms = delays.get(point);
     if (ms === undefined) return;
-    if (log) appendFileSync(log, JSON.stringify({ at: Date.now(), pid: process.pid, point, ms, ...detail }) + "\n");
+    if (log) {
+      try {
+        appendFileSync(log, JSON.stringify({ at: Date.now(), pid: process.pid, point, ms, ...detail }) + "\n");
+      } catch {}
+    }
     if (ms > 0) Atomics.wait(clock, 0, 0, ms);
   };
 }

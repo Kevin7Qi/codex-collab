@@ -35,3 +35,11 @@ test("race pauses trace only configured points, including zero-delay probes", ()
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("race pauses do not throw when the trace path cannot be written", () => {
+  const child = Bun.spawnSync([process.execPath, "-e", probe], {
+    cwd: import.meta.dir,
+    env: { ...process.env, CODEX_COLLAB_TEST_PAUSES: '{"reaper.before-mark-stopped":0}', CODEX_COLLAB_TEST_PAUSE_LOG: import.meta.dir },
+  });
+  expect(child.exitCode).toBe(0);
+});
