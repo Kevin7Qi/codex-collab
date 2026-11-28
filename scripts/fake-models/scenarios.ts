@@ -176,6 +176,7 @@ async function restart(observe = false) {
   const first = `FIXTURE_RESTART_FIRST_${tag}`;
   const next = `FIXTURE_RESTART_NEXT_${tag}`;
   const label = "restart-fixture";
+  const resumedModel = "claude-haiku-4-5-20251001";
   claudeUsed = true;
   const spawned = () => readSpawnedSessions(stateDir).find(record => record.label === label && !record.stoppedAt);
   const started = await ok([...cli, "send", "--new", "--name", label, "--model", "opus", "--effort", "high", "--timeout", "20", first], observe ? {
@@ -195,10 +196,10 @@ async function restart(observe = false) {
   assert.equal(initial.jobId, before.id);
   assert.equal(initial.sessionId, before.sessionId);
   console.log(`Restart before: ${JSON.stringify(before)}`);
-  const sendAgain = () => ok([...cli, "send", "--to", label, "--model", "haiku", "--effort", "low", "--timeout", "20", next]);
+  const sendAgain = () => ok([...cli, "send", "--to", label, "--model", resumedModel, "--effort", "low", "--timeout", "20", next]);
   const resumed = observe ? await observeOldReaper(before, sendAgain) : await sendAgain();
-  assert.match(resumed, /Restarting .* on haiku, low effort/);
-  assert.match(resumed, /Restarted .* on haiku, low effort/);
+  assert.match(resumed, new RegExp(`Restarting .* on ${resumedModel}, low effort`));
+  assert.match(resumed, new RegExp(`Restarted .* on ${resumedModel}, low effort`));
   assert.match(resumed, /status: replied/);
   assert.match(resumed, /FIXTURE_RESTART_REPLY/);
   const after = spawned();
@@ -207,7 +208,7 @@ async function restart(observe = false) {
   console.log(`Restart after: ${JSON.stringify(after)} (job ID ${before.id === after.id ? "retained" : "changed"})`);
   assert.notEqual(after.pid, before.pid);
   assert(after.sessionId === before.sessionId || after.previous?.includes(before.sessionId), "Spawned record lost its conversation lineage");
-  assert.equal(after.model, "haiku");
+  assert.equal(after.model, resumedModel);
   assert.equal(after.effort, "low");
   const current = await waitIdle(after.pid);
   assert.equal(current.jobId, after.id);
@@ -216,7 +217,8 @@ async function restart(observe = false) {
   assert(requests.some(request => request.restart === first), "First prompt did not reach the fake model");
   const request = requests.find(request => request.restart === next);
   assert(request, "The resumed prompt did not reach the fake model");
-  console.log(`Restart model request: ${JSON.stringify({ restart: request.restart, history: request.history })}`);
+  console.log(`Restart model request: ${JSON.stringify({ restart: request.restart, model: request.model, history: request.history })}`);
+  assert.equal(request.model, resumedModel, "The resumed turn used a different model than requested");
   assert(request.history.includes(first), "The first prompt was missing from the resumed conversation");
 }
 
