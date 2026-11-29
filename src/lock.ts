@@ -40,13 +40,16 @@ export class LockTimeoutError extends Error {
   }
 }
 
-/** Open the lock file exclusively. Returns the fd, or null when it exists.
- *  Unexpected filesystem errors propagate. */
-function tryOpen(lockPath: string): number | null {
+/** Open the lock file exclusively, distinguishing contention from a transient open error. */
+function tryOpen(lockPath: string, canRetry: boolean): number | "contended" | "retry" {
   try {
     return openSync(lockPath, "wx");
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "EEXIST") return null;
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") return "contended";
+    // Windows can deny an open while the previous holder's lock is pending deletion.
+    // Keep the original error if it persists rather than reporting a held lock.
+    if (process.platform === "win32" && code === "EPERM" && canRetry) return "retry";
     throw e;
   }
 }
@@ -115,9 +118,9 @@ export function acquireLockSync(lockPath: string, opts?: LockOptions): () => voi
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   for (let i = 0; i < maxAttempts; i++) {
-    const fd = tryOpen(lockPath);
-    if (fd !== null) return makeRelease(fd, lockPath);
-    tryBreakStaleLock(lockPath, staleThresholdMs);
+    const result = tryOpen(lockPath, i + 1 < maxAttempts);
+    if (typeof result === "number") return makeRelease(result, lockPath);
+    if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
     Bun.sleepSync(30 + Math.random() * 40);
   }
   throw new LockTimeoutError(lockPath, lockAgeMs(lockPath));
@@ -132,9 +135,9 @@ export async function acquireLockAsync(lockPath: string, opts?: LockOptions): Pr
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   for (let i = 0; i < maxAttempts; i++) {
-    const fd = tryOpen(lockPath);
-    if (fd !== null) return makeRelease(fd, lockPath);
-    tryBreakStaleLock(lockPath, staleThresholdMs);
+    const result = tryOpen(lockPath, i + 1 < maxAttempts);
+    if (typeof result === "number") return makeRelease(result, lockPath);
+    if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
     await Bun.sleep(30 + Math.random() * 40);
   }
   throw new LockTimeoutError(lockPath, lockAgeMs(lockPath));
