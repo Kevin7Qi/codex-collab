@@ -150,10 +150,10 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     const requestPath = join(this.approvalsDir, `${id}.json`);
     const deadline = Date.now() + timeoutMs;
 
-    const cleanup = () => {
-      // Every resolution path (decision, abort, timeout, error) runs cleanup,
-      // so this is the single place the pending flag is lowered.
-      this.notifyPending(null);
+    let filesRemoved = false;
+    const removeFiles = () => {
+      if (filesRemoved) return;
+      filesRemoved = true;
       for (const path of [decisionPath, requestPath]) {
         try {
           unlinkSync(path);
@@ -165,34 +165,35 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       }
     };
 
-    while (Date.now() < deadline) {
-      if (signal?.aborted) {
-        cleanup();
-        throw new Error(`Approval ${id} cancelled`);
-      }
-      if (existsSync(decisionPath)) {
-        let decision: string;
-        try {
-          decision = readFileSync(decisionPath, "utf-8").trim();
-        } catch (e) {
-          if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
-          // Remove the request/decision files before propagating — otherwise
-          // the orphaned request lingers until `clean`'s 1-day sweep.
-          cleanup();
-          throw e;
+    // Turn finalization can exit before the poll wakes. Remove the IPC
+    // files on abort, but leave the run's pending flag for finalization
+    // to read when choosing the exit code.
+    signal?.addEventListener("abort", removeFiles, { once: true });
+    try {
+      while (Date.now() < deadline) {
+        if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
+        if (existsSync(decisionPath)) {
+          let decision: string;
+          try {
+            decision = readFileSync(decisionPath, "utf-8").trim();
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw e;
+          }
+          const validDecisions = new Set(["accept", "acceptForSession", "decline", "cancel"]);
+          if (!validDecisions.has(decision)) {
+            console.error(`[codex] Warning: Invalid decision "${decision}" for approval ${id}, treating as decline`);
+            return "decline";
+          }
+          return decision as ApprovalDecision;
         }
-        cleanup();
-        const validDecisions = new Set(["accept", "acceptForSession", "decline", "cancel"]);
-        if (!validDecisions.has(decision)) {
-          console.error(`[codex] Warning: Invalid decision "${decision}" for approval ${id}, treating as decline`);
-          return "decline";
-        }
-        return decision as ApprovalDecision;
+        await new Promise((r) => setTimeout(r, this.pollIntervalMs));
       }
-      await new Promise((r) => setTimeout(r, this.pollIntervalMs));
+      throw new Error(`Approval ${id} timed out waiting for decision after ${timeoutMs / 1000}s`);
+    } finally {
+      signal?.removeEventListener("abort", removeFiles);
+      removeFiles();
+      this.notifyPending(null);
     }
-
-    cleanup();
-    throw new Error(`Approval ${id} timed out waiting for decision after ${timeoutMs / 1000}s`);
   }
 }
