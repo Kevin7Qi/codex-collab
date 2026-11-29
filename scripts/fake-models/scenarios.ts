@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { createConnection, createServer } from "node:net";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
-import { channelSocketPath, openChannel, readHostClaim } from "../../src/claude-channel";
+import { channelSocketPath, openChannel, readHostClaim, startHost } from "../../src/claude-channel";
 import { buildEnvelope, parseEnvelope } from "../../src/claude-envelope";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
@@ -441,14 +441,26 @@ async function delivery() {
   const socket = channelSocketPath(cwd, env.CODEX_THREAD_ID);
   writeFileSync(file, marker);
   try {
-    const dispatched = await ok(argv("send", "--no-wait", "--new", "--name", label, "--file", file), {
-      ...env, CODEX_COLLAB_CHANNEL_CHECK_MS: "5000",
+    const taskId = (output: string) => {
+      const id = output.match(/\bas task ([0-9a-f]+)\b/)?.[1];
+      assert(id, output);
+      return id;
+    };
+    const taskStatus = async (id: string, targetEnv?: Record<string, string>) =>
+      JSON.parse(await ok(argv("task", "status", id, "--json"), targetEnv)) as TaskRecord;
+    const setup = taskId(await ok(argv("send", "--no-wait", "--new", "--name", label, "FIXTURE_DELIVERY_SETUP")));
+    const initial = await taskStatus(setup);
+    if (initial.target.spawned?.id) jobs.add(initial.target.spawned.id);
+    await ok(argv("task", "wait", setup, "--timeout", "15"));
+
+    await openChannel(stateDir, cwd, env.CODEX_THREAD_ID, initial.target, {
+      start: (workspace, dir) => startHost(workspace, dir, cli[1]),
     });
-    const id = dispatched.match(/\bas task ([0-9a-f]+)\b/)?.[1];
-    assert(id, dispatched);
-    const status = await command(argv("task", "status", id, "--json"), env);
-    assert.equal(status.code, 0, status.output);
-    const record = JSON.parse(status.stdout) as TaskRecord;
+    const dispatched = await ok(argv("send", "--no-wait", "--to", label, "--file", file), {
+      ...env, CODEX_COLLAB_CHANNEL_CHECK_MS: "120000",
+    });
+    const id = taskId(dispatched);
+    const record = await taskStatus(id, env);
     assert.equal(record.status, "running");
     assert.equal(record.threadId, env.CODEX_THREAD_ID);
     assert.equal(record.message, marker);
