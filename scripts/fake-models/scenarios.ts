@@ -448,7 +448,7 @@ async function delivery() {
     };
     const taskStatus = async (id: string, targetEnv?: Record<string, string>) =>
       JSON.parse(await ok(argv("task", "status", id, "--json"), targetEnv)) as TaskRecord;
-    const setup = taskId(await ok(argv("send", "--no-wait", "--new", "--name", label, "FIXTURE_DELIVERY_SETUP")));
+    const setup = taskId(await ok(argv("send", "--no-wait", "--new", "--name", label, "FIXTURE_SEND_DELIVERY_SETUP")));
     const initial = await taskStatus(setup);
     if (initial.target.spawned?.id) jobs.add(initial.target.spawned.id);
     await ok(argv("task", "wait", setup, "--timeout", "15"));
