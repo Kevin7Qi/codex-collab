@@ -85,9 +85,10 @@ export function codexTrust(folder: string, file = codexConfigFile()): "trusted" 
       keys = keys.map(asciiLowercase);
     }
     for (const key of keys) {
-      const entry = projects[key] ?? (process.platform === "win32"
-        ? projects[Object.keys(projects).sort().find(candidate => asciiLowercase(candidate) === key) ?? ""]
-        : undefined);
+      const match = process.platform === "win32" && !Object.hasOwn(projects, key)
+        ? Object.keys(projects).sort().find(candidate => asciiLowercase(candidate) === key)
+        : key;
+      const entry = match === undefined ? undefined : projects[match];
       if (!entry || typeof entry !== "object") continue;
       const level = (entry as Record<string, unknown>).trust_level;
       if (level === "trusted" || level === "untrusted") return level;
