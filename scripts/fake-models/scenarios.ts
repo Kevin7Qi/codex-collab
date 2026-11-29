@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
@@ -136,9 +136,22 @@ async function send() {
 async function shared() {
   const socketPath = controlSocketPath();
   assert(!existsSync(socketPath), "Expected an isolated profile without a running Codex daemon");
-  await ok(toolCommand("codex", "app-server", "daemon", "stop"));
-  const daemonSettings = join(home, ".codex", "app-server-daemon", "settings.json");
-  writeFileSync(daemonSettings, JSON.stringify({ updater: { autoUpdateEnabled: false } }));
+  const daemonDir = join(home, ".codex", "app-server-daemon");
+  if (process.platform === "win32") {
+    await ok(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($owner)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $owner, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+      [System.IO.Directory]::CreateDirectory($env:CODEX_COLLAB_FIXTURE_DAEMON_DIR, $acl) | Out-Null
+    `], { CODEX_COLLAB_FIXTURE_DAEMON_DIR: daemonDir });
+  } else {
+    mkdirSync(daemonDir, { mode: 0o700 });
+  }
+  writeFileSync(join(daemonDir, "settings.json"), JSON.stringify({ updater: { autoUpdateEnabled: false } }));
   let client: AppServerClient | undefined;
   let started = false;
   await ok([...cli, "config", "server", "shared"]);
