@@ -185,6 +185,12 @@ if (Get-Item -LiteralPath $codexSkillFile -Force -ErrorAction SilentlyContinue) 
 } else {
     New-Item -ItemType Directory -Path $codexSkillDir -Force | Out-Null
     Generate-SkillMd -Entry $skillEntry -OutPath $codexSkillFile -Codex
+    $ownership = @{
+        path = $codexSkillFile
+        sha256 = (Get-FileHash -LiteralPath $codexSkillFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    } | ConvertTo-Json -Compress
+    $marker = Join-Path $codexSkillDir ".codex-collab-install.json"
+    [System.IO.File]::WriteAllText($marker, $ownership, [System.Text.UTF8Encoding]::new($false))
 }
 
 # Create .cmd shim (CMD/PowerShell) and extensionless bash wrapper (Git Bash/MSYS2)

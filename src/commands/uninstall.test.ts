@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRun } from "../threads";
@@ -97,7 +98,12 @@ function install(h: Home): { checkout: string; mailboxes: string } {
     symlinkSync(join(checkout, "src", "cli.ts"), join(bin, "codex-collab"));
   }
   mkdirSync(join(h.codexHome, "skills", "claude-collab"), { recursive: true });
-  writeFileSync(join(h.codexHome, "skills", "claude-collab", "SKILL.md"), "codex skill\n");
+  const codexSkill = join(h.codexHome, "skills", "claude-collab", "SKILL.md");
+  writeFileSync(codexSkill, "codex skill\n");
+  if (windows) writeFileSync(join(h.codexHome, "skills", "claude-collab", ".codex-collab-install.json"), JSON.stringify({
+    path: codexSkill,
+    sha256: createHash("sha256").update(readFileSync(codexSkill)).digest("hex"),
+  }));
   mkdirSync(join(h.codexHome, "rules"), { recursive: true });
   writeFileSync(join(h.codexHome, "rules", "codex-collab.rules"), "rule\n");
   writeFileSync(join(h.codexHome, "rules", "default.rules"), "theirs\n");
@@ -244,6 +250,23 @@ describe("uninstall", () => {
       expect(done.stdout).toContain(`from ${dir}; the folder stays, with files codex-collab did not put there.`);
     }
     expect(existsSync(join(skills[0], "scripts"))).toBe(false);
+  });
+
+  test.skipIf(!windows).each(["unmarked", "edited", "wrong path"])("keeps the %s Windows Codex skill", async (state) => {
+    const h = makeHome();
+    install(h);
+    const dir = join(h.codexHome, "skills", "claude-collab");
+    const skill = join(dir, "SKILL.md");
+    const marker = join(dir, ".codex-collab-install.json");
+    if (state === "unmarked") rmSync(marker);
+    if (state === "edited") writeFileSync(skill, "my skill\n");
+    if (state === "wrong path") {
+      const ownership = JSON.parse(readFileSync(marker, "utf-8"));
+      writeFileSync(marker, JSON.stringify({ ...ownership, path: join(h.root, "SKILL.md") }));
+    }
+    const done = await uninstall(h, "--yes");
+    expect(done.code).toBe(0);
+    expect(readFileSync(skill, "utf-8")).toBe(state === "edited" ? "my skill\n" : "codex skill\n");
   });
 
   unixOnly("takes out a linked skill folder as a link, and leaves what it leads to", async () => {

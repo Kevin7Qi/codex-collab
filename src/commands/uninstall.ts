@@ -19,6 +19,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpat
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { config, mailboxRoot } from "../config";
 import { codexHooksPath, forgetHookRuns, hooksAfterOurs, ourHooksPrint, removeCodexHooks } from "../codex-hooks";
 import { codexRulesInstallPath, codexSkillInstallDir, removeCodexRules, skillInstallDir } from "../skill";
@@ -389,6 +390,21 @@ function installedFolder(name: string, dir: string, entries: string[]): Step {
   };
 }
 
+const CODEX_SKILL_MARKER = ".codex-collab-install.json";
+
+function ownsWindowsCodexSkill(dir: string): boolean {
+  const marker = join(dir, CODEX_SKILL_MARKER);
+  const path = join(dir, "SKILL.md");
+  try {
+    if (!lstatSync(dir).isDirectory() || !lstatSync(marker).isFile() || !lstatSync(path).isFile()) return false;
+    const record = JSON.parse(readFileSync(marker, "utf-8"));
+    return typeof record?.path === "string" && record.path.toLowerCase() === resolve(path).toLowerCase()
+      && record.sha256 === createHash("sha256").update(readFileSync(path)).digest("hex");
+  } catch {
+    return false;
+  }
+}
+
 /** The checkout a dev install runs from, which stays. */
 function devCheckout(): string | null {
   try {
@@ -437,7 +453,21 @@ async function makePlan(records: RecordsChoice): Promise<Plan> {
     plan.removals.push({ what: `the Codex rule ${rule}`, run: () => { removeCodexRules(rule); return existsSync(rule) ? `could not remove ${rule}` : null; } });
   }
   const codexSkill = codexSkillInstallDir();
-  if (existsSync(codexSkill)) plan.removals.push(installedFolder("the Codex skill", codexSkill, ["SKILL.md"]));
+  if (process.platform === "win32") {
+    if (ownsWindowsCodexSkill(codexSkill)) {
+      const step = installedFolder("the Codex skill", codexSkill, ["SKILL.md", CODEX_SKILL_MARKER]);
+      plan.removals.push({
+        what: step.what,
+        run: () => ownsWindowsCodexSkill(codexSkill)
+          ? step.run()
+          : { said: `Kept the Codex skill at ${codexSkill}; installer ownership no longer matches.` },
+      });
+    } else if (existsSync(codexSkill)) {
+      plan.stays.push(`the Codex skill ${codexSkill}, which is not an unchanged Windows installer copy`);
+    }
+  } else if (existsSync(codexSkill)) {
+    plan.removals.push(installedFolder("the Codex skill", codexSkill, ["SKILL.md"]));
+  }
 
   const stale = staleRegistryEntries();
   if (stale.length > 0) {
