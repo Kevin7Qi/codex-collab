@@ -200,12 +200,29 @@ async function review() {
   const source = (await listedThreads("--all")).find(entry => entry.preview === sourcePrompt);
   assert(source, "The review source thread was not recorded");
   const resumedPrompt = "FIXTURE_REVIEW_RESUMED";
-  const resumed = await command([...reviewArgs, "--resume", source.shortId, resumedPrompt]);
+  const codex = Bun.which("codex");
+  assert(codex);
+  const bin = join(home, "review-bin");
+  writeCodexShim(bin, "trace-app-server.ts");
+  await stopBroker(stateDir);
+  const resumed = await command([...reviewArgs, "--resume", source.shortId, resumedPrompt], {
+    PATH: `${bin}${delimiter}${process.env.PATH}`,
+    CODEX_COLLAB_SERVER: "private",
+    CODEX_COLLAB_FIXTURE_REAL_CODEX: codex,
+  }).finally(() => stopBroker(stateDir));
   assert.equal(resumed.code, 0, resumed.output);
   assert.match(resumed.stdout, /FIXTURE_REVIEW_RESUMED_OK/);
   const fork = resumed.stderr.match(/Reviewing \(thread (\S+)\)/)?.[1];
   assert(fork, resumed.stderr);
   assert.notEqual(fork, source.shortId, "Review did not fork the source thread");
+  const trace = readFileSync(join(home, "review-rpc.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  const forkId = trace[1]?.threadId;
+  assert(typeof forkId === "string" && forkId && forkId !== source.threadId, "Codex did not return a distinct fork");
+  assert.deepEqual(trace, [
+    { method: "thread/fork", threadId: source.threadId },
+    { method: "thread/fork result", threadId: forkId },
+    { method: "review/start", threadId: forkId },
+  ]);
   assert.equal(modelEvent(resumedPrompt, "responses")?.prompt, resumedPrompt);
 
   for (const flag of [["--sandbox", "read-only"], ["--approval", "never"], ["--goal", "not a review"]]) {
@@ -1021,19 +1038,23 @@ async function installState() {
   assert(!existsSync(dataDir));
 }
 
-async function appServerProtocol() {
-  const workspace = join(home, "rpc");
-  const bin = join(home, "rpc-bin");
-  mkdirSync(workspace);
+function writeCodexShim(bin: string, script: string) {
   mkdirSync(bin);
-  await ok(["git", "init", "--quiet", workspace]);
-  const fixture = join(import.meta.dir, "app-server.ts");
+  const fixture = join(import.meta.dir, script);
   if (process.platform === "win32") {
     writeFileSync(join(bin, "codex.cmd"), `@echo off\r\n"${process.execPath}" "${fixture}" %*\r\n`);
   } else {
     const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
     writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, { mode: 0o755 });
   }
+}
+
+async function appServerProtocol() {
+  const workspace = join(home, "rpc");
+  const bin = join(home, "rpc-bin");
+  mkdirSync(workspace);
+  await ok(["git", "init", "--quiet", workspace]);
+  writeCodexShim(bin, "app-server.ts");
   const env = { PATH: `${bin}${delimiter}${process.env.PATH}`, CODEX_COLLAB_SERVER: "private" };
   const path = (action: string, ...args: string[]) => [...cli, action, "--dir", workspace, ...args];
   const rpcRun = (...args: string[]) => path("run", "--model", model, "--reasoning", "low", ...args);

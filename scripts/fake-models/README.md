@@ -16,7 +16,7 @@ bun run test:fake-models --install
 | `detach` | Detached run can be followed through completion, including its output. |
 | `lifecycle` | Stdin run, model and reasoning on the Responses wire, resume history, output/progress/peek, and local versus discovered thread lists. |
 | `interrupt` | Kill a running turn (exit 4), then resume its thread. |
-| `review` | Base, uncommitted, commit and custom targets in a disposable Git workspace; `--resume` forks a saved thread for review. Review mode rejects run-only flags. |
+| `review` | Base, uncommitted, commit and custom targets in a disposable Git workspace. The real app-server RPC trace (`review-rpc.jsonl`) verifies that `--resume` forks the saved thread and reviews the returned fork. Review mode rejects run-only flags. |
 | `follow-watch` | A watcher follows two gated detached runs in order; bare `follow` replays the latest. |
 | `attention` | Question creation/listing, stdin answer, fail-open ask, and `next` event/timeout/idle exits. The idle case waits for the CLI's 30-second launch grace. |
 | `broker` | Two broker clients can run different threads concurrently; competing for the same thread returns `-32001`. |
