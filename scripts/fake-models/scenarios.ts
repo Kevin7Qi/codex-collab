@@ -470,9 +470,10 @@ async function delivery() {
     if (initial.target.spawned?.id) jobs.add(initial.target.spawned.id);
     await ok(argv("task", "wait", setup, "--timeout", "15"));
 
-    await openChannel(stateDir, cwd, env.CODEX_THREAD_ID, initial.target, {
+    await openChannel(stateDir, cwd, other.CODEX_THREAD_ID, initial.target, {
       start: (workspace, dir) => startHost(workspace, dir, cli[1]),
     });
+    assert(!existsSync(socket), "The file send's thread address already exists");
     const dispatched = await ok(argv("send", "--no-wait", "--to", label, "--file", file), {
       ...env, CODEX_COLLAB_CHANNEL_CHECK_MS: "120000",
     });
