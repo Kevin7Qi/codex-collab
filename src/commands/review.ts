@@ -67,7 +67,7 @@ function resolveReviewTarget(positional: string[], opts: Options, cwd: string): 
 }
 
 export async function handleReview(args: string[]): Promise<void> {
-  const { positional, options } = parseOptions(args);
+  const { positional, options } = parseOptions(args, { allowResume: false });
   // Both flags parse and validate but neither can take effect on a review:
   // the review thread is forced read-only below (the documented safety
   // property), and Codex hard-locks review sub-agents to approval policy
@@ -110,12 +110,8 @@ export async function handleReview(args: string[]): Promise<void> {
       // Sandbox comes from the server's echo, not a hardcoded literal, so if
       // the forced mode ever drifts the progress line shows it (#22).
       const sandbox = sandboxModeLabel(effective.sandbox);
-      if (options.resumeId) {
-        progress(`Forked thread ${shortId} for ${sandbox} review`);
-      } else {
-        const effort = effective.reasoningEffort ? `, ${effective.reasoningEffort}` : "";
-        progress(`Thread ${shortId} started for review (${effective.model}${effort}, ${sandbox})`);
-      }
+      const effort = effective.reasoningEffort ? `, ${effective.reasoningEffort}` : "";
+      progress(`Thread ${shortId} started for review (${effective.model}${effort}, ${sandbox})`);
     }
 
     updateThreadStatus(ws.stateDir, threadId, "running");
@@ -130,13 +126,10 @@ export async function handleReview(args: string[]): Promise<void> {
     // thread/resume on the dead thread would fail. Denials still show in the
     // progress stream and log.
     const dispatcher = createDispatcher(join(ws.stateDir, runLogRelPath(shortId, runId)), options);
-    // Reviews arm the ask channel too: `review --resume` on a thread that
-    // was taught the channel leaves the instructions in Codex's history, so
-    // a mid-review ask must surface instead of silently stalling.
     armQuestionChannel(dispatcher, ws, runId, options.dir);
 
     // Note: model/cwd/approval/sandbox already reached the server via the
-    // thread start/fork params in startOrResumeThread; review/start itself
+    // thread/start params in startOrResumeThread; review/start itself
     // only accepts {threadId, target, delivery}, so there are no per-turn
     // overrides to spread here (runReview would discard them).
     try {

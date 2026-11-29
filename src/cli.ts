@@ -351,7 +351,7 @@ Options:
                           (default: ${config.defaultSandbox}; rejected by review,
                           which always runs read-only)
   -d, --dir <path>        Working directory (default: cwd)
-  --resume <id>           Resume existing thread
+  --resume <id>           (run) Resume existing thread
   --timeout <sec>         Turn timeout in seconds (default: ${config.defaultTimeout}).
                           When a goal is active it scopes the WHOLE goal;
                           on expiry the goal is paused, never left running
@@ -392,7 +392,7 @@ Options:
 
 Exit codes (run, review):
   0  turn completed        3  turn/goal timed out (--timeout; goal is paused;
-  1  turn/command failed      resume with --resume <id>)
+  1  turn/command failed      continue a task with run --resume <id>)
                            4  turn interrupted (kill)
                            5  died blocked on an approval (request now void —
                               resume with a longer --timeout or --approval auto)
@@ -675,7 +675,7 @@ main().catch(async (e) => {
   const explained = explainConnectionFailure(e);
   if (explained) console.error(explained);
   if (msg.includes("timed out")) {
-    console.error("Tip: Resume with --resume <id> or increase --timeout");
+    console.error("Tip: Increase --timeout, or continue a task with run --resume <id>");
   }
   process.exit(exitCodeForError(e));
 });

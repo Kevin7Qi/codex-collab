@@ -16,7 +16,7 @@ codex-collab is a bridge between Claude and Codex. It communicates with Codex vi
 <!-- MODE:cli -->
 ## Choosing a path
 
-Drive Codex interactions through the `codex-collab` CLI — `run` for tasks, `review` for code review, `--resume` for follow-ups. The ask channel is how Codex reaches you mid-task; `next` watches for those events.
+Drive Codex interactions through the `codex-collab` CLI — `run` for tasks, `review` for code review, `run --resume` for follow-ups. The ask channel is how Codex reaches you mid-task; `next` watches for those events.
 <!-- /MODE:cli -->
 
 <!-- MODE:peer -->
@@ -111,8 +111,6 @@ codex-collab review "Focus on security issues in auth" -d /path/to/project --con
 
 **Reviews are one-shot.** Each `review` call runs a single review inside a transient review sub-thread and exits — you cannot continue the review itself or ask the reviewer follow-up questions. For follow-ups on findings, use `run --resume <id>` with the relevant review output in the prompt.
 
-`review --resume <id>` runs a review on an ephemeral, read-only fork of the saved thread, leaving the original thread unchanged. Without `--resume`, `review` starts a new ephemeral thread.
-
 Review modes: `pr` (default), `uncommitted`, `commit`, `custom`
 
 ## Context Efficiency & Result Visibility
@@ -142,7 +140,7 @@ The `--resume` flag accepts both ID formats:
 | Situation | Action |
 |-----------|--------|
 | Same project, new prompt | `codex-collab run --resume <id> "prompt"` |
-| Same project, want review | `codex-collab review --resume <id>` |
+| Same project, want review | `codex-collab review` |
 | Different project | Start new thread |
 | Thread stuck / errored | `codex-collab kill <id>` then start new |
 
@@ -305,7 +303,7 @@ codex-collab models | templates | health | version
 | `-r, --reasoning <level>` | Reasoning effort: none, minimal, low, medium, high, xhigh, max, ultra (default: auto — highest the model supports, up to `xhigh`) |
 | `-s, --sandbox <mode>` | Sandbox: read-only, workspace-write, danger-full-access (default: workspace-write). **`review` rejects this flag** (exit 1) — reviews always run read-only, so don't pass it even to restate the default |
 | `-d, --dir <path>` | Working directory (default: cwd) |
-| `--resume <id>` | Resume existing thread (run and review) |
+| `--resume <id>` | (run) Resume existing thread |
 <!-- MODE:peer -->
 | `--timeout <sec>` | (run, review) Turn timeout in seconds (default: 3600). Do not lower this — Codex tasks routinely take 5-15 minutes and large reviews can exceed 20. When a goal is active the timeout scopes the WHOLE goal and expiry pauses it (see Goal Mode). |
 <!-- /MODE:peer -->
@@ -395,7 +393,7 @@ To hand off a thread to the Codex TUI, look up the full thread ID with `codex-co
 
 ## Tips
 
-- **`run --resume` requires a prompt.** `review --resume` works without one (it uses the review workflow), but `run --resume <id>` will error if no prompt is given.
+- **`run --resume` requires a prompt.**
 - **Omit `-d` if already in the project directory** — it defaults to cwd. Only pass `-d` when the target project differs from your current directory.
 <!-- MODE:cli -->
 - **Multiple concurrent threads** are supported. Threads share a per-workspace broker for efficient resource usage. Ask-channel questions are workspace-scoped by design — `next` and `questions` see every run's questions, whoever answers first wins, and a second answer gets a clean "already answered" error.

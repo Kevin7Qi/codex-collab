@@ -19,7 +19,6 @@ import {
   registerThread,
   resolveThreadId,
   findShortId,
-  loadThreadIndex,
   updateThreadMeta,
   updateThreadStatus,
   generateRunId,
@@ -50,7 +49,6 @@ import {
 } from "fs";
 import { resolve, join, dirname } from "path";
 import type {
-  ThreadForkParams,
   ThreadStartResponse,
   Model,
   TurnResult,
@@ -387,7 +385,11 @@ function hasFlagValue(argv: string[], i: number): boolean {
   return !(next.length > 1 && next.startsWith("-") && !/^-\d/.test(next));
 }
 
-export function parseOptions(args: string[]): { positional: string[]; options: Options } {
+function unknownOption(arg: string): never {
+  die(`Unknown option: ${arg}\nRun codex-collab --help for usage`);
+}
+
+export function parseOptions(args: string[], { allowResume = true } = {}): { positional: string[]; options: Options } {
   const options = defaultOptions();
   const positional: string[] = [];
 
@@ -582,6 +584,7 @@ export function parseOptions(args: string[]): { positional: string[]; options: O
       options.base = validateGitRef(argv[++i], "base branch");
       options.explicit.add("base");
     } else if (arg === "--resume") {
+      if (!allowResume) unknownOption(arg);
       if (!hasFlagValue(argv, i)) {
         console.error("Error: --resume requires a value");
         process.exit(1);
@@ -641,9 +644,7 @@ export function parseOptions(args: string[]): { positional: string[]; options: O
       options.skip = true;
     } else if (arg !== "-" && arg.startsWith("-")) {
       // Bare "-" is a positional by Unix convention (`run -` = prompt on stdin).
-      console.error(`Error: Unknown option: ${arg}`);
-      console.error("Run codex-collab --help for usage");
-      process.exit(1);
+      unknownOption(arg);
     } else {
       positional.push(arg);
     }
@@ -1042,7 +1043,7 @@ export async function startOrResumeThread(
   let effective: ThreadStartResponse;
   let isNewThread = false;
 
-  if (opts.resumeId) {
+  if (!isReview && opts.resumeId) {
     // Try local resolution first; if not found, treat the ID as a full thread ID
     // and pass it directly to the server (handles TUI-created threads not yet
     // discovered). Ambiguity and index corruption still throw and must surface:
@@ -1057,84 +1058,36 @@ export async function startOrResumeThread(
       threadId = opts.resumeId;
     }
 
-    if (isReview) {
-      const forkParams: ThreadForkParams = {
-        threadId,
-        ephemeral: true,
-        excludeTurns: true,
-      };
-      if (opts.explicit.has("model")) forkParams.model = opts.model;
-      if (opts.explicit.has("dir")) forkParams.cwd = opts.dir;
-      // No approval forwarding: Codex hard-locks review sub-agents to
-      // approval policy "never" (nothing sent here survives), which is why
-      // handleReview rejects an explicit --approval up front (#22).
-      // Codex resolves the review sub-agent's model from its own
-      // `review_model` config key before falling back to the thread's model,
-      // so a review_model in ~/.codex/config.toml would silently override the
-      // model requested here. Pin review_model to the model this review runs
-      // as: the explicit flag, else the thread's last known model. External
-      // threads with no local record get no pin.
-      const reviewModel = opts.explicit.has("model")
-        ? opts.model
-        : resolved
-          ? loadThreadIndex(ws.stateDir)[resolved.shortId]?.model
-          : undefined;
-      // Effort is pinned only when explicitly asked for: resolveDefaults bails
-      // on resume, so an unpinned fork inherits the source thread's effort
-      // rather than re-resolving it — matching how -m behaves here.
-      const forkConfig: Record<string, unknown> = {};
-      if (reviewModel) forkConfig.review_model = reviewModel;
-      if (opts.explicit.has("reasoning") && opts.reasoning) {
-        forkConfig.model_reasoning_effort = opts.reasoning;
-      }
-      if (Object.keys(forkConfig).length > 0) forkParams.config = forkConfig;
-      // Reviews must run in read-only mode. `thread/resume.sandbox` is not
-      // reliable for already-loaded broker threads, and `review/start` has no
-      // per-turn sandbox override, so fork the resumed context into a fresh
-      // read-only review thread.
-      Object.assign(forkParams, extraStartParams ?? {});
-      effective = await client.request<ThreadStartResponse>("thread/fork", forkParams);
-      threadId = effective.thread.id;
+    shortId = findShortId(ws.stateDir, threadId) ?? opts.resumeId;
+    // The turns are not asked for: nothing here reads them, and the
+    // history of a long thread can be larger than a reply may be, which
+    // ends a private app-server — with no one watching when the resume is
+    // a wake (codex-wake).
+    const resumeParams: Record<string, unknown> = {
+      threadId,
+      persistExtendedHistory: false,
+      excludeTurns: true,
+    };
+    // Only forward flags that were explicitly provided on the command line
+    if (opts.explicit.has("model")) resumeParams.model = opts.model;
+    if (opts.explicit.has("dir")) resumeParams.cwd = opts.dir;
+    if (opts.explicit.has("approval")) Object.assign(resumeParams, resolveApproval(opts.approval));
+    if (opts.explicit.has("sandbox")) resumeParams.sandbox = opts.sandbox;
+    effective = await resumeUnlessHeld(client, resumeParams, shortId);
+    // Ensure the thread is in our local index (may not be if it was created externally)
+    if (!findShortId(ws.stateDir, threadId)) {
       shortId = registerThread(ws.stateDir, threadId, {
         model: effective.model,
-        cwd: effective.cwd ?? opts.dir,
+        cwd: opts.dir,
         preview,
       });
-      isNewThread = true;
     } else {
-      shortId = findShortId(ws.stateDir, threadId) ?? opts.resumeId;
-      // The turns are not asked for: nothing here reads them, and the
-      // history of a long thread can be larger than a reply may be, which
-      // ends a private app-server — with no one watching when the resume is
-      // a wake (codex-wake).
-      const resumeParams: Record<string, unknown> = {
-        threadId,
-        persistExtendedHistory: false,
-        excludeTurns: true,
-      };
-      // Only forward flags that were explicitly provided on the command line
-      if (opts.explicit.has("model")) resumeParams.model = opts.model;
-      if (opts.explicit.has("dir")) resumeParams.cwd = opts.dir;
-      if (opts.explicit.has("approval")) Object.assign(resumeParams, resolveApproval(opts.approval));
-      if (opts.explicit.has("sandbox")) resumeParams.sandbox = opts.sandbox;
-      // Forced overrides from caller (e.g., review forces sandbox to read-only)
-      if (extraStartParams) Object.assign(resumeParams, extraStartParams);
-      effective = await resumeUnlessHeld(client, resumeParams, shortId);
-      // Ensure the thread is in our local index (may not be if it was created externally)
-      if (!findShortId(ws.stateDir, threadId)) {
-        shortId = registerThread(ws.stateDir, threadId, {
-          model: effective.model,
-          cwd: opts.dir,
-          preview,
-        });
-      } else {
-        // Refresh stored metadata so `threads` stays accurate after resume
-        updateThreadMeta(ws.stateDir, threadId, {
-          model: effective.model,
-          ...(opts.explicit.has("dir") ? { cwd: opts.dir } : {}),
-          ...(preview ? { preview } : {}),
-        });
-      }
+      // Refresh stored metadata so `threads` stays accurate after resume
+      updateThreadMeta(ws.stateDir, threadId, {
+        model: effective.model,
+        ...(opts.explicit.has("dir") ? { cwd: opts.dir } : {}),
+        ...(preview ? { preview } : {}),
+      });
     }
   } else {
     const startParams: Record<string, unknown> = {
@@ -1148,12 +1101,9 @@ export async function startOrResumeThread(
       ...extraStartParams,
     };
     if (opts.model) startParams.model = opts.model;
-    // Same review_model pin as the fork path above: without it, a
-    // review_model in ~/.codex/config.toml would win over the model shown in
-    // our own "started for review" progress line. model_reasoning_effort is
-    // pinned for the same reason and by necessity: review/start carries no
-    // effort field, so this config key is the only way an effort reaches the
-    // review sub-agent at all.
+    // A review_model in ~/.codex/config.toml would otherwise win over the
+    // model shown in our "started for review" progress line. Pin
+    // model_reasoning_effort too: review/start has no per-turn effort field.
     if (isReview) {
       const reviewConfig: Record<string, unknown> = {};
       if (opts.model) reviewConfig.review_model = opts.model;
@@ -1263,7 +1213,7 @@ export function resolveApproval(mode: ApprovalMode): {
 import { sandboxPolicyFor } from "../config";
 export { sandboxPolicyFor };
 
-/** Inverse of sandboxPolicyFor, for display: thread/start|fork echo the
+/** Inverse of sandboxPolicyFor, for display: thread/start echoes the
  *  sandbox as either the kebab-case string they were sent or the wire
  *  object. Unrecognized shapes render verbatim rather than being guessed
  *  at, so protocol drift shows up in the progress line instead of hiding
