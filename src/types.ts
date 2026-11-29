@@ -108,6 +108,7 @@ export interface ThreadForkParams {
   sandbox?: string | null;
   config?: Record<string, unknown>;
   ephemeral?: boolean;
+  excludeTurns?: boolean;
 }
 
 // --- Turns ---

@@ -111,7 +111,7 @@ codex-collab review "Focus on security issues in auth" -d /path/to/project --con
 
 **Reviews are one-shot.** Each `review` call runs a single review inside a transient review sub-thread and exits — you cannot continue the review itself or ask the reviewer follow-up questions. For follow-ups on findings, use `run --resume <id>` with the relevant review output in the prompt.
 
-`review --resume <id>` is useful for running a review with context from a task thread Codex has already been working in. It forks that context into an ephemeral read-only review thread, so the original task thread is not reconfigured or mutated. `review` with no `--resume` creates an ephemeral thread that disappears after the review — use this for standalone reviews with no prior context.
+`review --resume <id>` runs a review on an ephemeral, read-only fork of the saved thread, leaving the original thread unchanged. Without `--resume`, `review` starts a new ephemeral thread.
 
 Review modes: `pr` (default), `uncommitted`, `commit`, `custom`
 

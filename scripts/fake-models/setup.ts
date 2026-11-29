@@ -9,6 +9,10 @@ export function toolCommand(name: string, ...args: string[]): string[] {
   return process.platform === "win32" ? ["cmd.exe", "/d", "/c", name, ...args] : [name, ...args];
 }
 
+export function fixtureClaudeProjectKey(workspace: string): string {
+  return process.platform === "win32" ? workspace.replaceAll("\\", "/") : realpathSync(workspace);
+}
+
 export function createFixture(port: number) {
   // Unix broker sockets live under HOME and have a short kernel pathname limit.
   const baseDir = process.platform === "win32" ? homedir() : "/tmp";
@@ -42,7 +46,7 @@ export function createFixture(port: number) {
   writeFileSync(join(home, ".claude.json"), JSON.stringify({
     hasCompletedOnboarding: true,
     customApiKeyResponses: { approved: [dummyKey], rejected: [] },
-    projects: { [process.platform === "win32" ? workspace.replaceAll("\\", "/") : realpathSync(workspace)]: { hasTrustDialogAccepted: true } },
+    projects: { [fixtureClaudeProjectKey(workspace)]: { hasTrustDialogAccepted: true } },
   }));
   writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["SendMessage"] } }));
   writeFileSync(join(codexHome, "config.toml"), `model = "gpt-5.4"
