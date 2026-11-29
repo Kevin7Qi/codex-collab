@@ -11,7 +11,7 @@ import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
 import type { TaskRecord } from "../../src/claude-tasks";
 import { claudeTrusts } from "../../src/claude-trust";
-import { codexHooksInSync, hookCommand, hooksRunIn } from "../../src/codex-hooks";
+import { codexHooksInSync, hookCommand, hookRanIn } from "../../src/codex-hooks";
 import { connectDirect, type AppServerClient } from "../../src/client";
 import { EXIT_CODES, getWorkspacePaths } from "../../src/commands/shared";
 import { readThreadLog } from "../../src/commands/threads";
@@ -600,10 +600,10 @@ async function hookWake() {
   await ok([...cli, "config", "codex-hook", "on"]);
   try {
     await stopBroker(stateDir);
-    assert.equal(hooksRunIn(owned.threadId), false);
+    assert.equal(hookRanIn(owned.threadId), false);
     const prompt = "FIXTURE_HOOK_WAKE_EXEC";
     assert.match(await ok(toolCommand("codex", "exec", "resume", "--json", "--dangerously-bypass-hook-trust", owned.threadId, prompt)), /FIXTURE_HOOK_WAKE_EXEC_OK/);
-    assert(hooksRunIn(owned.threadId), "Real Codex did not record execution of the installed hook");
+    assert(hookRanIn(owned.threadId), "Real Codex did not record execution of the installed hook");
     await ok([...cli, "config", "codex-wake", "on"]);
     claudeUsed = true;
     const env = { CODEX_THREAD_ID: owned.threadId, CODEX_COLLAB_SERVER: "private" };
