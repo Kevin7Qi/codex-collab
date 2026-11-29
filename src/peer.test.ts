@@ -2119,30 +2119,31 @@ describe("conversation resilience", () => {
       turnIsForeign: () => false,
       log: () => {},
     };
-    const first = createPeer(host);
-    // Wait for the conversation record, which is written AFTER the thread
-    // peer finishes registering — the socket alone appears partway through,
-    // so keying on it can tear the peer down mid-setup.
-    await send("topic: durable\nhello", () => existsSync(join(dir, "peer-conversations.json")));
-    const [address] = await threadPeerAddresses(dir);
-    expect(address).toBeDefined();
-    first.stop();
-    expect(await peerSocketPresent(address!)).toBe(false); // torn down with the broker
-
-    const second = createPeer(host);
+    let peer: ReturnType<typeof createPeer> | undefined;
     try {
+      peer = createPeer(host);
+      // Wait for the conversation record, which is written AFTER the thread
+      // peer finishes registering — the socket alone appears partway through,
+      // so keying on it can tear the peer down mid-setup.
+      await send("topic: durable\nhello", () => existsSync(join(dir, "peer-conversations.json")));
+      const [address] = await threadPeerAddresses(dir);
+      expect(address).toBeDefined();
+      peer.stop();
+      expect(await peerSocketPresent(address!)).toBe(false); // torn down with the broker
+
+      peer = createPeer(host);
       // The same address is listening again — a session holding it from
       // before the restart is not left talking to a dead socket.
       expect(await peerSocketPresent(address!)).toBe(true);
       // And the thread is still known as one the peer created: on a shared
       // server it keeps its subscription (and its consult tool) after the
       // restart, as before it.
-      expect(second.keepsThreadLoaded("thread-X")).toBe(true);
+      expect(peer.keepsThreadLoaded("thread-X")).toBe(true);
       // …and was rejoined at startup, if the server still holds it — never
       // resumed otherwise, which would take its writer lock.
       expect(rejoined).toContainEqual({ threadId: "thread-X", onlyIfLoaded: true });
     } finally {
-      second.stop();
+      peer?.stop();
       cleanup();
     }
   }, 15_000);
@@ -2168,31 +2169,32 @@ describe("conversation resilience", () => {
       turnIsForeign: () => false,
       log: () => {},
     };
-    const first = createPeer(host);
-    first.adoptThread("cli-thread-1", "read-only");
-    // Adoption is deliberately deferred so the CLI can write the thread index
-    // first; wait for the record, not for the clock. Not for the socket
-    // either — the peer binds that partway through registering, so it exists
-    // for a while before the conversation behind it is written.
-    await waitFor(() => existsSync(join(dir, "peer-conversations.json")));
-    const [address] = await threadPeerAddresses(dir);
-    expect(address).toBeDefined();
-
-    const saved = JSON.parse(readFileSync(join(dir, "peer-conversations.json"), "utf-8"));
-    expect(saved).toHaveLength(1);
-    expect(saved[0].threadId).toBe("cli-thread-1");
-    // The sandbox the CLI asked for, so the conversation attests its own
-    // from-mode instead of the workspace default.
-    expect(saved[0].sandbox).toBe("read-only");
-    // Nobody has spoken to it, so it is nobody's no-topic default.
-    expect(saved[0].lastInboundBy).toEqual({});
-
-    first.stop();
-    const second = createPeer(host);
+    let peer: ReturnType<typeof createPeer> | undefined;
     try {
+      peer = createPeer(host);
+      peer.adoptThread("cli-thread-1", "read-only");
+      // Adoption is deliberately deferred so the CLI can write the thread index
+      // first; wait for the record, not for the clock. Not for the socket
+      // either — the peer binds that partway through registering, so it exists
+      // for a while before the conversation behind it is written.
+      await waitFor(() => existsSync(join(dir, "peer-conversations.json")));
+      const [address] = await threadPeerAddresses(dir);
+      expect(address).toBeDefined();
+
+      const saved = JSON.parse(readFileSync(join(dir, "peer-conversations.json"), "utf-8"));
+      expect(saved).toHaveLength(1);
+      expect(saved[0].threadId).toBe("cli-thread-1");
+      // The sandbox the CLI asked for, so the conversation attests its own
+      // from-mode instead of the workspace default.
+      expect(saved[0].sandbox).toBe("read-only");
+      // Nobody has spoken to it, so it is nobody's no-topic default.
+      expect(saved[0].lastInboundBy).toEqual({});
+
+      peer.stop();
+      peer = createPeer(host);
       expect(await peerSocketPresent(address!)).toBe(true);
     } finally {
-      second.stop();
+      peer?.stop();
       cleanup();
     }
   }, 15_000);
