@@ -89,7 +89,7 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
   const question = prompt.includes("FIXTURE_CONSULT_TASK") ? "FIXTURE_CONSULT_QUESTION?"
     : prompt.match(/\bCONTRACT-ARG-\d+\?/)?.[0];
   const args = JSON.stringify({ question });
-  const marker = prompt.match(/\bFIXTURE_(?:RUN|DETACH|BROKER_A|BROKER_B|HELD)\b/)?.[0];
+  const marker = prompt.match(/\bFIXTURE_(?:RUN|DETACH|BROKER_A|BROKER_B|HELD|SHARED(?:_WAKE)?)\b/)?.[0];
   const part = { type: "output_text", text: returned ? `FIXTURE_CODEX_REPLY ${JSON.stringify(returned.output)}` : marker ? `${marker}_OK` : "FIXTURE_CODEX_OK", annotations: [] };
   const item = question && !returned && consult
     ? { id: id("fc"), type: "function_call" as const, call_id: id("call"), name: consult.name, ...(namespace ? { namespace: namespace.name } : {}), arguments: args, status: "completed" }

@@ -42,7 +42,7 @@ export function createFixture(port: number) {
   writeFileSync(join(home, ".claude.json"), JSON.stringify({
     hasCompletedOnboarding: true,
     customApiKeyResponses: { approved: [dummyKey], rejected: [] },
-    projects: { [realpathSync(workspace)]: { hasTrustDialogAccepted: true } },
+    projects: { [process.platform === "win32" ? workspace.replaceAll("\\", "/") : realpathSync(workspace)]: { hasTrustDialogAccepted: true } },
   }));
   writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { allow: ["SendMessage"] } }));
   writeFileSync(join(codexHome, "config.toml"), `model = "gpt-5.4"

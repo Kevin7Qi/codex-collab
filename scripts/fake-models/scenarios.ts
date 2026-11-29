@@ -4,14 +4,17 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
-import { readHostClaim } from "../../src/claude-channel";
+import { readHostClaim, writeMessage } from "../../src/claude-channel";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { parseBackgroundId } from "../../src/claude-sessions";
 import { connectDirect, type AppServerClient } from "../../src/client";
+import { hooksRunIn } from "../../src/codex-hooks";
+import { wakeThread } from "../../src/codex-wake";
 import { EXIT_CODES } from "../../src/commands/shared";
 import { resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
+import { connectAppServer, controlSocketPath } from "../../src/shared-server";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
 import { toolCommand } from "./setup";
 
@@ -28,10 +31,10 @@ const modelLog = join(home, "model.jsonl");
 const jobs = new Set<string>();
 let claudeUsed = false;
 
-async function command(argv: string[], env: Record<string, string> = {}) {
+async function command(argv: string[], env: Record<string, string> = {}, timeout = 40_000) {
   const proc = Bun.spawn(argv, {
     cwd, env: { ...process.env, ...env }, stdin: "ignore",
-    stdout: "pipe", stderr: "pipe", timeout: 40_000, killSignal: "SIGKILL",
+    stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL",
   });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   appendFileSync(commandLog, `$ ${argv.join(" ")}\nexit ${code}\n${stdout}${stderr}\n`);
@@ -60,7 +63,7 @@ async function until<T>(look: () => T | undefined, label: string, timeout = 8000
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function waitForTurn(client: AppServerClient, threadId: string) {
+function waitForTurn(client: AppServerClient, threadId: string, timeoutMs = 10_000) {
   const { promise, resolve } = Promise.withResolvers<TurnCompletedParams["turn"]>();
   const off = client.on("turn/completed", params => {
     const event = params as TurnCompletedParams;
@@ -69,7 +72,7 @@ function waitForTurn(client: AppServerClient, threadId: string) {
   return {
     async wait() {
       const { promise: timeout, reject } = Promise.withResolvers<never>();
-      const timer = setTimeout(() => reject(new Error(`No turn completion for ${threadId}`)), 10_000);
+      const timer = setTimeout(() => reject(new Error(`No turn completion for ${threadId}`)), timeoutMs);
       try { return await Promise.race([promise, timeout]); }
       finally { clearTimeout(timer); off(); }
     },
@@ -128,6 +131,66 @@ async function send() {
   assert.match(output, /status: replied/);
   assert.match(output, /FIXTURE_MAILBOX_REPLY/);
   assert.match(await ok([...cli, "messages"], env), /FIXTURE_MAILBOX_REPLY/);
+}
+
+async function shared() {
+  const socketPath = controlSocketPath();
+  assert(!existsSync(socketPath), "Expected an isolated profile without a running Codex daemon");
+  let client: AppServerClient | undefined;
+  let started = false;
+  await ok([...cli, "config", "server", "shared"]);
+  try {
+    await ok([...cli, "config", "codex-hook", "on"]);
+    const start = await command(toolCommand("codex", "app-server", "daemon", "start"), {}, 120_000);
+    assert.equal(start.code, 0, start.output);
+    started = true;
+    const attached = client = await connectAppServer();
+    assert.deepEqual(attached.server, { kind: "shared", socketPath });
+
+    const listHooks = async () => {
+      const { data } = await attached.request<{
+        data: Array<{ hooks: Array<{ key: string; currentHash: string; trustStatus: string }> }>;
+      }>("hooks/list", { cwds: [cwd] });
+      return data.flatMap(entry => entry.hooks);
+    };
+    const hooks = await listHooks();
+    assert.equal(hooks.length, 3, "Expected only the three installed codex-collab hooks");
+    await attached.request("config/batchWrite", {
+      edits: hooks.map(hook => ({
+        keyPath: `hooks.state.${JSON.stringify(hook.key)}.trusted_hash`,
+        value: hook.currentHash,
+        mergeStrategy: "upsert",
+      })),
+      reloadUserConfig: true,
+    });
+
+    assert((await listHooks()).every(hook => hook.trustStatus === "trusted"), "Codex did not trust the fixture hooks");
+    const hookResults: unknown[] = [];
+    attached.on("hook/completed", event => hookResults.push(event));
+    const { thread: { id } } = await thread(attached);
+    const first = waitForTurn(attached, id, 25_000);
+    await turn(attached, id, "FIXTURE_SHARED");
+    assert.equal((await first.wait()).status, "completed");
+    assert.match(logs(), /FIXTURE_SHARED_OK/);
+    assert(hooksRunIn(id), `Hook execution not recorded: ${JSON.stringify(hookResults)}`);
+
+    const offset = logs().length;
+    writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_SHARED_WAKE" });
+    const woken = waitForTurn(attached, id, 25_000);
+    assert.deepEqual(await wakeThread(id), { woke: true, messages: 1 });
+    assert.equal((await woken.wait()).status, "completed");
+    assert.match(logs().slice(offset), /FIXTURE_SHARED_WAKE_OK/);
+  } finally {
+    try {
+      try { await client?.close(); }
+      finally {
+        if (started || existsSync(socketPath)) await ok(toolCommand("codex", "app-server", "daemon", "stop"));
+      }
+    } finally {
+      await ok([...cli, "config", "codex-hook", "off"]);
+      await ok([...cli, "config", "server", "auto"]);
+    }
+  }
 }
 
 type PeerRecord = { cwd?: string; name?: string; pid?: number; procStart?: string };
@@ -248,7 +311,7 @@ async function contract() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, broker, send, peer, "peer-default": () => peer(true), failures, held, contract,
+  run: runScenario, detach, broker, send, peer, "peer-default": () => peer(true), failures, held, contract, shared,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -258,10 +321,6 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { 
 try {
   for (const [name, scenario] of Object.entries(scenarios)) {
     if (interrupted || (selected && selected !== name)) continue;
-    if (process.platform === "win32" && (name === "send" || name === "peer" || name === "peer-default")) {
-      console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
-      continue;
-    }
     try {
       await scenario();
       console.log(`PASS ${name}`);
