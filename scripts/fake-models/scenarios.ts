@@ -179,6 +179,7 @@ async function review() {
   await git("add", "review.txt");
   await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture change");
   const sha = (await git("rev-parse", "HEAD")).trim();
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "fixture head");
   writeFileSync(join(cwd, "review.txt"), "fixture uncommitted change\n");
   const reviewArgs = [...cli, "review", "--model", model, "--timeout", "20", "--content-only"];
   const targets = [
