@@ -250,9 +250,12 @@ function hooksRunning(cfg: Record<string, unknown> = {}): () => void {
   };
 }
 
-/** A fake `claude` on PATH. `--bg` logs itself, announces `cafe0001`, and
+/** A fake `claude` on PATH. `--bg` logs itself, announces a job id, and
  *  registers a live entry (a sleeper it starts) whose socket is `socketPath`
- *  — a fake session this test serves. `stop <id>` only logs, so a reaper's
+ *  — a fake session this test serves. The first start is job `cafe0001`
+ *  with session id `sessionId`; each later one gets a job id and a session
+ *  id of its own (`cafe0002` and `<sessionId>-2`, and so on), as Claude Code
+ *  gives a resumed session. `stop <id>` only logs, so a reaper's
  *  confirming look finds the entry still live and signals the sleeper. */
 function writeFakeClaude(binDir: string, socketPath: string, sessionId = "s", opts: { stopDelaySec?: number; untrusted?: boolean; trustGate?: boolean } = {}): void {
   mkdirSync(binDir, { recursive: true });
@@ -266,14 +269,18 @@ case "$1" in
     fi` : ""}${opts.untrusted ? `
     echo "Workspace not trusted. Run \\\`claude\\\` in $(pwd) once and accept the trust prompt, then retry." >&2
     exit 1` : ""}
-    echo "backgrounded · cafe0001 · $3"
+    n=$(wc -l < "${binDir}/bg.log" | tr -d ' ')
+    id="cafe000$n"
+    sid="${sessionId}"
+    if [ "$n" -gt 1 ]; then sid="${sessionId}-$n"; fi
+    echo "backgrounded · $id · $3"
     sleep 300 </dev/null >/dev/null 2>&1 &
     pid=$!
     echo "$pid" >> "${binDir}/sleepers"
     start=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" | sed 's/^ *//;s/ *$//')
     now="$(date +%s)000"
-    printf '{"pid":%s,"sessionId":"${sessionId}","cwd":"%s","startedAt":%s,"procStart":"%s","version":"2.1.261","peerProtocol":1,"kind":"bg","jobId":"cafe0001","entrypoint":"cli","messagingSocketPath":"%s","name":"%s","nameSource":"peer","status":"idle","updatedAt":%s,"statusUpdatedAt":%s}' \\
-      "$pid" "$(pwd)" "$now" "$start" "${socketPath}" "$3" "$now" "$now" > "$CODEX_COLLAB_SESSIONS_DIR/$pid.json"
+    printf '{"pid":%s,"sessionId":"%s","cwd":"%s","startedAt":%s,"procStart":"%s","version":"2.1.261","peerProtocol":1,"kind":"bg","jobId":"%s","entrypoint":"cli","messagingSocketPath":"%s","name":"%s","nameSource":"peer","status":"idle","updatedAt":%s,"statusUpdatedAt":%s}' \\
+      "$pid" "$sid" "$(pwd)" "$now" "$start" "$id" "${socketPath}" "$3" "$now" "$now" > "$CODEX_COLLAB_SESSIONS_DIR/$pid.json"
     ;;
   stop) echo "stop $2" >> "${binDir}/stop.log"${opts.stopDelaySec ? `; sleep ${opts.stopDelaySec}` : ""} ;;
 esac
@@ -360,8 +367,8 @@ function liveReapers(): number[] {
   return pids;
 }
 
-/** Spawn-path tests share one workspace, and the fake `claude` gives every
- *  session the same job id. A reaper an earlier test left behind takes the
+/** Spawn-path tests share one workspace, and each test's fake `claude`
+ *  starts its job ids from the same one. A reaper an earlier test left behind takes the
  *  next test's session for its own, come back as another process, and stops
  *  it after its own test's linger; or, finding its session gone, marks it
  *  stopped, which the next test's `send` would then resume. So each such
@@ -481,7 +488,7 @@ function hostState(): { pid: number; control: string } | null {
 /** The pids of the reapers running for the session `id`. */
 function reapersOf(id: string): number[] {
   const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
-  // This run's own: every fake session has the same job id, and another
+  // This run's own: every test's fake sessions have the same job ids, and another
   // run of these tests on the machine has reapers of its own. A reaper's
   // command line names its folder, which is under this run's HOME.
   const home = [TEST_HOME, realpathSync(TEST_HOME)];
@@ -1264,7 +1271,9 @@ describeUnix("send", () => {
       expect(lastArgs()[lastArgs().indexOf("--model") + 1]).toBe("haiku");
       expect(lastArgs()[lastArgs().indexOf("--effort") + 1]).toBe("low");
       expect(fake.received.length).toBe(before + 1);
-      expect(spawnedRecords()).toEqual([expect.objectContaining({ model: "haiku", effort: "low" })]);
+      // The restarted session is a new job with a new session id, as Claude
+      // Code gives it; the record keeps the id its conversation had before.
+      expect(spawnedRecords()).toEqual([expect.objectContaining({ id: "cafe0002", sessionId: "s-2", previous: ["s"], model: "haiku", effort: "low" })]);
       // Only one of the two given: the other stays as it was.
       const effortOnly = await runCli(["send", "think harder", "-r", "max"], env);
       expect(effortOnly.code).toBe(0);
@@ -1754,7 +1763,8 @@ describeUnix("send", () => {
       const resumed = await runCli(["send", "five", "--model", "haiku"], env);
       expect(resumed.stdout).toContain(`Resumed ${fake.name} (its conversation so far is intact; on haiku, high effort;`);
       expect(resumed.stdout).not.toContain("did not apply");
-      expect(argsOf()[argsOf().indexOf("--resume") + 1]).toBe("s");
+      // The session stopped last was the fourth start.
+      expect(argsOf()[argsOf().indexOf("--resume") + 1]).toBe("s-4");
       expect(argsOf()[argsOf().indexOf("--model") + 1]).toBe("haiku");
       // With nothing chosen, a resumed session runs on the configured
       // default, as a new one would — not on what it was chosen for last time.
