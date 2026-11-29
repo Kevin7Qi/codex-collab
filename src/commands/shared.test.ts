@@ -1297,6 +1297,7 @@ describe("startOrResumeThread", () => {
       params: {
         threadId: sourceThreadId,
         ephemeral: true,
+        excludeTurns: true,
         model: "gpt-5",
         cwd: "/tmp/review-project",
         // No approvalPolicy even though --approval was explicit: Codex locks
