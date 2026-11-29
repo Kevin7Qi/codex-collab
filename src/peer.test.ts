@@ -513,6 +513,8 @@ test.skipIf(!onWindows)("Windows peer keys bind a local pipe to its live FILETIM
   }
 }, 15000);
 
+// The remaining Windows-skipped blocks use Unix socket fixtures that have
+// not been ported to authenticated Windows named pipes.
 describe.skipIf(onWindows)("claim release on turn-start failure", () => {
   test("a failed turn/start releases the thread claim instead of leaking it", async () => {
     // Isolated registry + state dir: the peer must never touch the real one.
@@ -578,7 +580,7 @@ describe.skipIf(onWindows)("claim release on turn-start failure", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("liveness scan", () => {
+describe("liveness scan", () => {
   // The broker stays resident while any live Claude session is registered.
   // Every codex-collab broker also registers itself, so without excluding
   // siblings each of two workspaces counts the other as an external Claude
@@ -592,9 +594,9 @@ describe.skipIf(onWindows)("liveness scan", () => {
 
     // A holder process stands in for the other broker: a live pid that is
     // not this process, so `ours` cannot filter it out by pid alone.
-    const holder = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const holder = spawnRegistryHolder();
     if (!holder.pid) throw new Error("holder spawn failed");
-    // `ps` must be able to see it before its registry entry can be forged.
+    // The start time must be readable before writing its registry entry.
     await waitFor(() => { try { return procStartOf(holder.pid!).length > 0; } catch { return false; } });
 
     const registerAs = (name: string, socketPath: string) => {
@@ -2477,7 +2479,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("peerCapability fallback gating", () => {
+describe("peerCapability fallback gating", () => {
   /** Run `fn` against an isolated registry containing `entries`. */
   function withRegistry(entries: Array<Record<string, unknown>>, fn: () => void): void {
     const dir = mkdtempSync(join(tmpdir(), "peer-cap-"));
@@ -2494,7 +2496,7 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
   }
 
   test("an older Claude Code — live sessions, none binding a messaging socket — is unsupported", () => {
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
     try {
       expect(child.pid).toBeGreaterThan(0);
       withRegistry([{ pid: child.pid, name: "old-session" }], () => {
@@ -2513,8 +2515,8 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
     // workspace was the only reachable entry — so the probe answered "can a
     // Claude session message us" with our own reflection and reported
     // messaging as supported. hasLiveSessions already excludes siblings.
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
-    const sibling = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
+    const sibling = spawnRegistryHolder();
     try {
       withRegistry([
         { pid: child.pid, name: "old-session" },
@@ -2531,7 +2533,7 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
   });
 
   test("a messaging-capable session enables the peer", () => {
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
     try {
       withRegistry(
         [{ pid: child.pid, name: "new-session", messagingSocketPath: "/tmp/cc-socks/x.sock" }],
@@ -2794,7 +2796,7 @@ describe("threadIsGone", () => {
   });
 });
 
-describe.skipIf(onWindows)("peer status diagnosis", () => {
+describe("peer status diagnosis", () => {
   // A broker decides once, at startup, whether it can register a peer. One
   // that started before Claude Code was installed stays peerless for its
   // whole life, and connecting to it changes nothing — so reporting that as
