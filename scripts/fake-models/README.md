@@ -16,7 +16,7 @@ bun run test:fake-models --install
 | `detach` | Detached run can be followed through completion, including its output. |
 | `lifecycle` | Stdin run, model and reasoning on the Responses wire, resume history, output/progress/peek, and local versus discovered thread lists. |
 | `interrupt` | Kill a running turn (exit 4), then resume its thread. |
-| `review` | Base, uncommitted, commit and custom targets in a disposable Git workspace; review mode rejects run-only flags. |
+| `review` | Base, uncommitted, commit and custom targets in a disposable Git workspace; `--resume` forks a saved thread for review. Review mode rejects run-only flags. |
 | `follow-watch` | A watcher follows two gated detached runs in order; bare `follow` replays the latest. |
 | `attention` | Question creation/listing, stdin answer, fail-open ask, and `next` event/timeout/idle exits. The idle case waits for the CLI's 30-second launch grace. |
 | `broker` | Two broker clients can run different threads concurrently; competing for the same thread returns `-32001`. |
@@ -50,7 +50,7 @@ These are opt-in and do not run under `bun test` or `bun run test:ci`. The Claud
 - No real sign-in, account entitlement, Remote Control bridge, provider compatibility, or live GitHub release/build is verified. The update success fixture runs an inert shell installer, not a production installer. It does not test the PowerShell install path.
 - The scripted app-server validates codex-collab's handling of goal and approval events. It does not establish how Codex decides to continue a real goal, spend a real token budget, classify commands, or make a Guardian decision. A genuinely blocked Claude permission prompt is not asserted.
 - After an unanswered approval times out, the CLI can return exit 5 and leave the request JSON behind. This reproduced in 10 of 10 isolated runs on real Codex 0.172.0. The scripted RPC fixture also observed exit 3 when the approval was cancelled before finalization and the request file was removed. The scenarios report these outcomes rather than treating cleanup as covered.
-- On pinned Codex 0.172.0, trying `review --resume` against an ephemeral review thread returned `-32600: ephemeral paginated thread/fork requires excludeTurns: true`. The review targets are asserted, not that resume path. On a server without `thread/delete`, the pruning scenario requires the unsupported diagnostic and a usable archive fallback rather than claiming permanent deletion.
+- On a server without `thread/delete`, the pruning scenario requires the unsupported diagnostic and a usable archive fallback rather than claiming permanent deletion.
 - Standard shared-daemon attach and Windows native messaging are tracked by PR #64. Steering checks the real server at a fixture-specific socket, not the daemon's startup or standard socket discovery. App/TUI approvals and wake from a shared owner are not tested, and the private wake scenario does not exercise interactive hook trust.
 - Exit 6 is asserted for the current broker's same-thread refusal. The current broker does not advertise itself as globally busy, so these runs do not exercise the legacy busy-handshake fallback to a direct connection.
 - The consult isolation scenario lets the peer's turn deadline expire, not the consult's own ten-minute timer. The regular test suite also checks injection when another client settles the tool call first.
