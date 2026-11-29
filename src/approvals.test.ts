@@ -294,7 +294,7 @@ describe("pending-approval observer (onPending)", () => {
     expect(events[1]).toBeNull();
   });
 
-  test("fires null on abort so the run record flag can't stick", async () => {
+  test("leaves the run's pending approval for finalization after an aborted poll settles", async () => {
     const events: Array<unknown> = [];
     const handler = new InteractiveApprovalHandler(
       TEST_APPROVALS_DIR,
@@ -309,8 +309,20 @@ describe("pending-approval observer (onPending)", () => {
     }
     abort.abort();
     await expect(pending).rejects.toThrow("cancelled");
-    expect(events).toHaveLength(2);
-    expect(events[1]).toBeNull();
+    expect(events).toEqual([expect.objectContaining({ id: "appr-001" })]);
+  });
+
+  test("does not publish a pending approval for an already-aborted turn", async () => {
+    const events: Array<unknown> = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, {
+      onPending: (p) => events.push(p),
+    });
+    const abort = new AbortController();
+    abort.abort();
+
+    await expect(handler.handleCommandApproval(mockCommandRequest, abort.signal)).rejects.toThrow("cancelled");
+    await expect(handler.handleFileChangeApproval(mockFileChangeRequest, abort.signal)).rejects.toThrow("cancelled");
+    expect(events).toEqual([]);
   });
 
   test("observer exceptions do not break the approval flow", async () => {

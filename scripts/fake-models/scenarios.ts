@@ -1087,12 +1087,7 @@ async function appServerProtocol() {
     const timeout = await command(rpcRun("--approval", "on-request", "--timeout", "2", "FIXTURE_RPC_APPROVAL_TIMEOUT"), env);
     assert.match(timeout.output, /APPROVAL NEEDED/);
     assert.match(timeout.output, /Turn timed out after 2s/);
-    if (timeout.code === EXIT_CODES.timeout) {
-      assert.match(timeout.output, /Approval .* cancelled/);
-      console.log("  Scripted approval was cancelled before the CLI finalized (exit 3)");
-    } else {
-      assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
-    }
+    assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
     assert.deepEqual(readdirSync(approvalsDir), []);
 
     assert.match(await ok(rpcRun("--approval", "auto", "--timeout", "10", "FIXTURE_RPC_GUARDIAN"), env), /Guardian denied/);

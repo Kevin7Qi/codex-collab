@@ -44,8 +44,8 @@ export interface InteractiveApprovalOptions {
   /** Decision-file poll interval in ms (default 1000; tests use small values). */
   pollIntervalMs?: number;
   /** Fired with the request when an approval starts blocking, and with null
-   *  on every resolution path (decision, abort, timeout, error) — callers
-   *  mirror this into the run record so observers can see a blocked run.
+   *  when the poll ends without a turn abort. On abort, run finalization
+   *  reads and clears the mirrored flag when classifying the exit.
    *  Exceptions are swallowed; a broken observer must not break approvals. */
   onPending?: (pending: PendingApproval | null) => void;
 }
@@ -78,6 +78,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
 
   async handleCommandApproval(req: CommandApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
     const id = validateId(req.approvalId ?? req.itemId);
+    if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.cwd;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
     this.onProgress(`APPROVAL NEEDED`);
@@ -111,6 +112,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
 
   async handleFileChangeApproval(req: FileChangeApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
     const id = validateId(req.itemId);
+    if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.grantRoot;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
     this.onProgress(`APPROVAL NEEDED (file change)`);
@@ -193,7 +195,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     } finally {
       signal?.removeEventListener("abort", removeFiles);
       removeFiles();
-      this.notifyPending(null);
+      if (!signal?.aborted) this.notifyPending(null);
     }
   }
 }
