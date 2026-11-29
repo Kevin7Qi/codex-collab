@@ -1,6 +1,6 @@
 # Fake-model smoke tests
 
-From the checkout root, with Bun, Git, Node.js, Claude Code, and Codex on PATH:
+From the checkout root, with Bun, Git, Claude Code, and Codex on PATH (and Node.js with `--install`, or when the `codex` on PATH is an npm install, whose launcher is a Node script):
 
 ```sh
 bun run test:fake-models
