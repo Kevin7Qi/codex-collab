@@ -21,7 +21,7 @@ bun run test:fake-models --install
 | `failures` | A mid-stream model error fails the run; delaying a response triggers the CLI's timeout. |
 | `held` | A separate app-server holding a thread prevents resume with exit code 8. |
 | `contract` | Runs the live `item/tool/call` contract against the fixture, asserting the real callback and returned answer. |
-| `shared` | Starts Codex's standard daemon in the disposable profile, discovers and attaches to it, runs a turn with the installed Codex hooks, and wakes that idle thread with a mailbox message. On Windows, run from a non-elevated terminal. |
+| `shared` | Starts Codex's standard daemon in the disposable profile, discovers and attaches to it, verifies a regular turn receives a mailbox message through the installed Codex hooks, and wakes the idle thread with a second message. On Windows, run from a non-elevated terminal. |
 
 These are opt-in and do not run under `bun test` or `bun run test:ci`. The peer scenarios may normalize Linux process start times **only** in their isolated synthetic entries for checkouts that still write `ps` timestamps. The `peer` scenario pins `gpt-5.4` to cover direct function tools; with Responses Lite, Codex instead advertises `functions.exec` in an `additional_tools` input item and exposes `collab__consult` to that tool. The `SendMessage` rule leaves automatic spawning in `auto`; it covers this one scripted action, not the classifier.
 

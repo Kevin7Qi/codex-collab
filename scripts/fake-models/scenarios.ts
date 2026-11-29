@@ -184,11 +184,13 @@ async function shared() {
     const hookResults: unknown[] = [];
     attached.on("hook/completed", event => hookResults.push(event));
     const { thread: { id } } = await thread(attached);
+    writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_HOOK_MAIL" });
     const first = waitForTurn(attached, id, 25_000);
     await turn(attached, id, "FIXTURE_SHARED");
     assert.equal((await first.wait()).status, "completed");
     assert.match(logs(), /FIXTURE_SHARED_OK/);
     assert(hooksRunIn(id), `Hook execution not recorded: ${JSON.stringify(hookResults)}`);
+    assert.match(logs(), /"receivedSharedHookMail":true/, "The regular shared turn did not receive the mailbox message from the hook");
 
     const offset = logs().length;
     writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_SHARED_WAKE" });
