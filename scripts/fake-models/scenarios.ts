@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
 import { channelSocketPath, readHostClaim } from "../../src/claude-channel";
@@ -11,12 +11,13 @@ import type { TaskRecord } from "../../src/claude-tasks";
 import { claudeTrusts } from "../../src/claude-trust";
 import { codexHooksInSync, hookCommand } from "../../src/codex-hooks";
 import { connectDirect, type AppServerClient } from "../../src/client";
-import { EXIT_CODES } from "../../src/commands/shared";
-import { resolveStateDir } from "../../src/config";
+import { EXIT_CODES, getWorkspacePaths } from "../../src/commands/shared";
+import { config, resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
-import { codexRulesInSync } from "../../src/skill";
+import { codexRulesInSync, codexSkillInstallDir, skillInstallDir } from "../../src/skill";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
+import { loadUpdateState, REPO_SLUG } from "../../src/update";
 import { toolCommand } from "./setup";
 
 const cwd = process.cwd();
@@ -557,19 +558,23 @@ async function cleanup() {
         ? undefined : true, "fixture channel host and Claude reaper shutdown");
     }
   } finally {
-    const { endpoint, pid } = loadBrokerState(stateDir) ?? {};
-    if (endpoint && await isBrokerAlive(endpoint)) {
-      const client = await connectToBroker({ endpoint });
-      try { await client.request("broker/shutdown"); }
-      finally { await client.close(); }
-      const target = parseEndpoint(endpoint);
-      if (target.kind === "unix") {
-        await until(() => existsSync(target.path) ? undefined : true, "broker shutdown");
-      }
+    await stopBroker(stateDir);
+  }
+}
+
+async function stopBroker(dir: string) {
+  const { endpoint, pid } = loadBrokerState(dir) ?? {};
+  if (endpoint && await isBrokerAlive(endpoint)) {
+    const client = await connectToBroker({ endpoint });
+    try { await client.request("broker/shutdown"); }
+    finally { await client.close(); }
+    const target = parseEndpoint(endpoint);
+    if (target.kind === "unix") {
+      await until(() => existsSync(target.path) ? undefined : true, "broker shutdown");
     }
-    if (process.platform === "win32" && pid) {
-      await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`);
-    }
+  }
+  if (process.platform === "win32" && pid) {
+    await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`);
   }
 }
 
@@ -579,8 +584,206 @@ async function contract() {
   assert.match(output, /1 pass/);
 }
 
+async function admin() {
+  const configure = (...args: string[]) => ok([...cli, "config", ...args]);
+  try {
+    assert.match(await configure("mode", "cli"), /Set mode: cli/);
+    assert.match(await configure("server", "private"), /Set server: private/);
+    assert.match(await configure(), /mode: cli[\s\S]*server: private/);
+    const invalid = await command([...cli, "config", "mode", "fixture-invalid"]);
+    assert.equal(invalid.code, 1, invalid.output);
+    assert.match(invalid.stderr, /invalid/i);
+    assert.match(await configure("mode"), /mode: cli/);
+    const health = await ok([...cli, "health"]);
+    assert.match(health, /app-server: OK/);
+    assert.match(health, /server: .*private/i);
+    assert.match(health, /account: .+/);
+    assert.match(health, /Health check passed/);
+    assert.match(await ok([...cli, "models"]), /gpt-5/);
+    assert.match(await ok([...cli, "models", "--claude"]), /fable[\s\S]*opus[\s\S]*sonnet[\s\S]*Effort/);
+    assert.match(await ok([...cli, "templates"]), /Available templates:/);
+    assert.match(await ok([...cli, "version"]), /\d+\.\d+\.\d+/);
+    assert.match(await ok([...cli, "--help"]), /Usage:[\s\S]*send[\s\S]*uninstall/i);
+    const noDaemon = join(home, "no-daemon");
+    mkdirSync(noDaemon);
+    await ok(["git", "init", "--quiet", noDaemon]);
+    const shared = await command([...cli, "health", "--dir", noDaemon], {
+      CODEX_COLLAB_SERVER: "shared", CODEX_COLLAB_SERVER_SOCKET: join(home, "no-fixture-daemon.sock"),
+    });
+    assert.equal(shared.code, 1, shared.output);
+    assert.match(shared.output, /No Codex app-server is listening|shared app-server.*cannot be reached on Windows/i);
+  } finally {
+    await configure("mode", "--unset");
+    await configure("server", "--unset");
+  }
+  assert.match(await configure("mode"), /not set/i);
+}
+
+async function pruning() {
+  const create = async (marker: string) => {
+    await ok(run("--content-only", marker));
+    const entry = (await listedThreads("--all")).find(item => item.preview === marker);
+    assert(entry);
+    return entry;
+  };
+  const archived = await create("FIXTURE_ARCHIVE");
+  assert.match(await ok([...cli, "delete", archived.shortId]), /archived server-side/);
+  const entry = await create("FIXTURE_PRUNING");
+  const purge = await command([...cli, "delete", entry.shortId, "--purge"]);
+  if (purge.code !== 0) {
+    assert.equal(purge.code, 1, purge.output);
+    assert.match(purge.stderr, /does not support thread\/delete[\s\S]*local state kept/);
+    assert.match(await ok([...cli, "output", entry.shortId]), /FIXTURE_PRUNING_OK/);
+    assert.match(await ok([...cli, "delete", entry.shortId]), /archived server-side/);
+  } else {
+    assert.match(purge.output, /Permanently deleted/);
+  }
+  assert(!(await listedThreads("--all")).some(item => [entry.threadId, archived.threadId].includes(item.threadId)));
+  const { killSignalsDir } = getWorkspacePaths(cwd);
+  const stale = join(killSignalsDir, "fixture-stale");
+  const current = join(killSignalsDir, "fixture-current");
+  writeFileSync(stale, "");
+  writeFileSync(current, "");
+  const past = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  utimesSync(stale, past, past);
+  assert.match(await ok([...cli, "clean"]), /1 kill signal files deleted/);
+  assert(!existsSync(stale));
+  assert(existsSync(current));
+}
+
+async function updateRelease() {
+  const tag = "v999.0.0";
+  const work = join(home, "fixture-release");
+  const archive = join(home, "fixture-release.tar.gz");
+  const applied = join(home, "fixture-installer-ran");
+  let downloaded = 0;
+  let serveArchive = false;
+  if (process.platform !== "win32") {
+    mkdirSync(work);
+    writeFileSync(join(work, "install.sh"), 'printf "fixture release\\n" > "$HOME/fixture-installer-ran"\n');
+    await ok(["tar", "-czf", archive, "-C", home, "fixture-release"]);
+  }
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === `/repos/${REPO_SLUG}/releases/latest`) {
+        return Response.json({ tag_name: tag, body: "Fixture release", html_url: "https://example.invalid/fixture-release" });
+      }
+      if (path === `/${REPO_SLUG}/archive/refs/tags/${tag}.tar.gz`) {
+        downloaded++;
+        return serveArchive ? new Response(Bun.file(archive)) : new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const env = { CODEX_COLLAB_RELEASE_API_BASE: server.url.origin, CODEX_COLLAB_RELEASE_DL_BASE: server.url.origin };
+  const update = (...args: string[]) => [...cli, "update", ...args];
+  try {
+    assert.match(await ok(update("--check"), env), /Update available: .*999\.0\.0[\s\S]*Fixture release/);
+    assert.match(await ok(update("--skip"), env), /Muted update notices up to 999\.0\.0/);
+    assert.equal(loadUpdateState().mutedVersion, "999.0.0");
+    assert.equal(downloaded, 0);
+    const failed = await command(update("--yes"), env);
+    assert.equal(failed.code, 1, failed.output);
+    assert.match(failed.output, /Download failed: HTTP 503/);
+    assert.equal(downloaded, 1);
+    assert(!existsSync(applied));
+    if (process.platform !== "win32") {
+      serveArchive = true;
+      assert.match(await ok(update("--yes"), env), /Updated to 999\.0\.0/);
+      assert.equal(downloaded, 2);
+      assert.equal(readFileSync(applied, "utf8"), "fixture release\n");
+    }
+  } finally { server.stop(true); }
+}
+
+async function installState() {
+  const installed = join(skillInstallDir(), "SKILL.md");
+  mkdirSync(skillInstallDir(), { recursive: true });
+  writeFileSync(installed, "fixture stale skill\n");
+  const render = await ok([...cli, "skill", "render"]);
+  const codex = await ok([...cli, "skill", "render", "--codex"]);
+  assert.notEqual(render, codex);
+  assert.match(await ok([...cli, "skill", "render", "--rules"]), /prefix_rule/);
+  const preview = await command([...cli, "skill", "sync"]);
+  assert.equal(preview.code, 1, preview.output);
+  assert.match(preview.output, /-fixture stale skill/);
+  assert.equal(readFileSync(installed, "utf8"), "fixture stale skill\n");
+  await ok([...cli, "skill", "sync", "--yes"]);
+  assert.equal(readFileSync(installed, "utf8"), render);
+  if (process.platform !== "win32") assert.equal(readFileSync(join(codexSkillInstallDir(), "SKILL.md"), "utf8"), codex);
+  assert.match(await ok([...cli, "skill", "sync"]), /already up to date/);
+  await ok([...cli, "config", "reasoning", "low"]);
+  const uninstall = await command([...cli, "uninstall"]);
+  assert.equal(uninstall.code, 1, uninstall.output);
+  assert.match(uninstall.stdout, /It removes:[\s\S]*Claude Code skill[\s\S]*These stay:/);
+  assert(existsSync(installed));
+  assert.match(await ok([...cli, "uninstall", "--yes"]), /records stay/);
+  assert(!existsSync(installed));
+  assert(existsSync(config.configFile));
+  assert.match(await ok([...cli, "uninstall", "--yes", "--purge"]), /is uninstalled/);
+  assert(!existsSync(config.dataDir));
+}
+
+async function appServerProtocol() {
+  const workspace = join(home, "rpc");
+  const bin = join(home, "rpc-bin");
+  mkdirSync(workspace);
+  mkdirSync(bin);
+  await ok(["git", "init", "--quiet", workspace]);
+  const fixture = join(import.meta.dir, "app-server.ts");
+  if (process.platform === "win32") {
+    writeFileSync(join(bin, "codex.cmd"), `@echo off\r\n"${process.execPath}" "${fixture}" %*\r\n`);
+  } else {
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fixture)} "$@"\n`, { mode: 0o755 });
+  }
+  const env = { PATH: `${bin}${delimiter}${process.env.PATH}`, CODEX_COLLAB_SERVER: "private" };
+  const path = (action: string, ...args: string[]) => [...cli, action, "--dir", workspace, ...args];
+  const rpcRun = (...args: string[]) => path("run", "--model", model, "--reasoning", "low", ...args);
+  const { approvalsDir, stateDir: rpcState } = getWorkspacePaths(workspace);
+  try {
+    const rejected = await command(rpcRun("FIXTURE_RPC_ERROR"), env);
+    assert.equal(rejected.code, EXIT_CODES.failed, rejected.output);
+    assert.match(rejected.output, /Fixture turn\/start rejected/);
+
+    const goal = await command(rpcRun("--goal", "Fixture budget", "--budget", "1000", "--timeout", "10", "FIXTURE_RPC_GOAL"), env);
+    assert.equal(goal.code, EXIT_CODES.goalBlocked, goal.output);
+    assert.match(goal.output, /Goal continuation turn 1 started[\s\S]*Fixture goal continuation[\s\S]*Goal needs attention \(budgetLimited\)/);
+    const goalId = goal.output.match(/Thread ([0-9a-f]+) started/)?.[1];
+    assert(goalId, goal.output);
+    assert.match(await ok(path("kill", goalId, "--clear"), env), /Cleared goal \(was budgetLimited\)/);
+
+    for (const [verb, decision] of [["approve", "accept"], ["decline", "decline"]]) {
+      const pending = command(rpcRun("--approval", "on-request", "--timeout", "12", "FIXTURE_RPC_APPROVAL"), env);
+      try {
+        const id = await until(() => readdirSync(approvalsDir).find(file => file.endsWith(".json"))?.slice(0, -5),
+          `the ${verb} prompt`);
+        await ok(path(verb, id), env);
+        const result = await pending;
+        assert.equal(result.code, 0, result.output);
+        assert.match(result.output, new RegExp(`Fixture decision: ${decision}`));
+        assert.deepEqual(readdirSync(approvalsDir), []);
+      } finally { await pending; }
+    }
+    const timeout = await command(rpcRun("--approval", "on-request", "--timeout", "2", "FIXTURE_RPC_APPROVAL_TIMEOUT"), env);
+    assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
+    assert.match(timeout.output, /APPROVAL NEEDED/);
+    if (readdirSync(approvalsDir).length > 0) {
+      console.log("  Timed-out approval left a stale request file (exit 5 still returned)");
+    }
+
+    assert.match(await ok(rpcRun("--approval", "auto", "--timeout", "10", "FIXTURE_RPC_GUARDIAN"), env), /Guardian denied/);
+    assert.match(await ok(path("approve", "--guardian"), env), /fixture-review/);
+    assert.match(await ok(path("approve", "--guardian", "fixture-review"), env), /Guardian denial overridden/);
+    assert.match(await ok(path("approve", "--guardian"), env), /No pending Guardian denials/);
+  } finally { await stopBroker(rpcState); }
+}
+
 const scenarios: Record<string, () => Promise<void>> = {
   run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
+  admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "install-state": installState,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
