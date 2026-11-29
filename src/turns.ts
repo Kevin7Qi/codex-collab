@@ -726,7 +726,11 @@ export async function runTurnWithGoalFollow(
       for (const buffered of preFollowBuffer.splice(0)) {
         dispatchNotification(opts.dispatcher, buffered.method, buffered.params);
       }
-      followUnsubs.push(...registerApprovalHandlers(client, opts, followAbort.signal, undefined, () => ({ threadIds: [threadId], turnId: null })));
+      const approvals = registerApprovalHandlers(client, opts, {
+        scope: () => ({ threadIds: [threadId], turnId: null }),
+        perTurn: true,
+      });
+      followUnsubs.push(approvals.close);
       followUnsubs.push(declineUnhandledRequests(client, threadId, () => null, async () => owned()));
 
       let connectionLost: ((err: Error) => void) | null = null;
@@ -791,6 +795,7 @@ export async function runTurnWithGoalFollow(
             killSignal,
             connectionLossPromise,
           ]);
+          approvals.finishTurn(completed.turn);
           lastTurnStatus = completed.turn.status as TurnResult["status"];
           lastTurnError = completed.turn.error?.message;
           lastTurnErrorInfo = completed.turn.error?.codexErrorInfo ?? null;
@@ -1024,13 +1029,15 @@ async function executeTurn(
     return ownership !== "joined";
   };
 
-  // AbortController for cancelling in-flight approval polls on turn completion/timeout
-  const abortController = new AbortController();
-  const unsubs = registerApprovalHandlers(client, opts, abortController.signal, ours, () => ({
-    threadIds: reviewSubthreadId ? [threadId, reviewSubthreadId] : [threadId],
-    // A review's approvals may carry its inner turn's id: scope by thread alone there.
-    turnId: reviewSubthreadId ? null : turnId,
-  }));
+  const approvals = registerApprovalHandlers(client, opts, {
+    ours,
+    scope: () => ({
+      threadIds: reviewSubthreadId ? [threadId, reviewSubthreadId] : [threadId],
+      // A review's approvals may carry its inner turn's id: scope by thread alone there.
+      turnId: reviewSubthreadId ? null : turnId,
+    }),
+  });
+  const unsubs = [approvals.close];
   // For reviews the running turn fires its item events on the review
   // subthread (set below after the start response returns). Predicate is
   // captured as a closure so it picks up reviewSubthreadId once it's known.
@@ -1265,7 +1272,7 @@ async function executeTurn(
     // Falls back to full accumulated output if no final_answer phase was seen.
     const output = opts.dispatcher.getTurnOutput();
 
-    if (completedTurn.turn.status === "completed") abortController.abort(APPROVAL_TURN_COMPLETED);
+    approvals.finishTurn(completedTurn.turn);
     return {
       status: completedTurn.turn.status as TurnResult["status"],
       output,
@@ -1348,7 +1355,6 @@ async function executeTurn(
     clearInferenceTimer();
     inferenceResolver = null;
     killAbort.abort();
-    abortController.abort();
     for (const unsub of unsubs) unsub();
     // Clean up the signal file — but only if it targets this run. A signal
     // tagged with another live run's PID belongs to that run; deleting it
@@ -1442,19 +1448,31 @@ function withinScope(params: unknown, scope: ApprovalScope): boolean {
 function registerApprovalHandlers(
   client: AppServerClient,
   opts: TurnOptions,
-  signal: AbortSignal,
-  ours: () => boolean | Promise<boolean> = () => true,
-  /** On a shared server approvals fan out to every subscribed client and
-   *  can name another client's turn — one that started right after ours
-   *  ended, say. Only those within scope are answered. */
-  scope?: () => ApprovalScope,
-): Array<() => void> {
+  { scope, ours = () => true, perTurn = false }: {
+    /** Shared servers fan approvals out to every subscriber. Only answer within scope. */
+    scope: () => ApprovalScope;
+    ours?: () => boolean | Promise<boolean>;
+    /** Goal follow can receive the next turn's requests before processing the previous completion. */
+    perTurn?: boolean;
+  },
+) {
   const { approvalHandler } = opts;
   const unsubs: Array<() => void> = [];
-  const answerable = async (params: unknown): Promise<boolean> => {
-    if (!(await ours())) return false;
-    if (scope && client.server.kind === "shared" && !withinScope(params, scope())) return false;
-    return true;
+  const controllers = new Map<string | null, AbortController>();
+  const completed = new Set<string | null>();
+  let closed = false;
+  const approvalGroup = (turnId: string): string | null => perTurn ? turnId : null;
+  const signalFor = async (request: CommandApprovalRequest | FileChangeApprovalRequest): Promise<AbortSignal | undefined> => {
+    if (!(await ours()) || closed) return;
+    if (client.server.kind === "shared" && !withinScope(request, scope())) return;
+    const group = approvalGroup(request.turnId);
+    if (completed.has(group)) return;
+    let controller = controllers.get(group);
+    if (!controller) {
+      controller = new AbortController();
+      controllers.set(group, controller);
+    }
+    return controller.signal;
   };
 
   // Approval requests (server -> client requests expecting a response).
@@ -1467,11 +1485,10 @@ function registerApprovalHandlers(
     client.onRequest(
       "item/commandExecution/requestApproval",
       async (params) => {
-        if (!(await answerable(params))) return NO_RESPONSE;
-        const decision = await approvalHandler.handleCommandApproval(
-          params as CommandApprovalRequest,
-          signal,
-        );
+        const request = params as CommandApprovalRequest;
+        const signal = await signalFor(request);
+        if (!signal || signal.aborted) return NO_RESPONSE;
+        const decision = await approvalHandler.handleCommandApproval(request, signal);
         return { decision };
       },
     ),
@@ -1481,17 +1498,29 @@ function registerApprovalHandlers(
     client.onRequest(
       "item/fileChange/requestApproval",
       async (params) => {
-        if (!(await answerable(params))) return NO_RESPONSE;
-        const decision = await approvalHandler.handleFileChangeApproval(
-          params as FileChangeApprovalRequest,
-          signal,
-        );
+        const request = params as FileChangeApprovalRequest;
+        const signal = await signalFor(request);
+        if (!signal || signal.aborted) return NO_RESPONSE;
+        const decision = await approvalHandler.handleFileChangeApproval(request, signal);
         return { decision };
       },
     ),
   );
 
-  return unsubs;
+  return {
+    finishTurn(turn: TurnCompletedParams["turn"]): void {
+      if (turn.status !== "completed") return;
+      const group = approvalGroup(turn.id);
+      completed.add(group);
+      controllers.get(group)?.abort(APPROVAL_TURN_COMPLETED);
+      controllers.delete(group);
+    },
+    close(): void {
+      closed = true;
+      for (const controller of controllers.values()) controller.abort();
+      for (const unsub of unsubs) unsub();
+    },
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "bun:test";
-import { autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
+import { APPROVAL_TURN_COMPLETED, autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -310,6 +310,24 @@ describe("pending-approval observer (onPending)", () => {
     abort.abort();
     await expect(pending).rejects.toThrow("cancelled");
     expect(events).toEqual([expect.objectContaining({ id: "appr-001" })]);
+  });
+
+  test("a completed turn cannot clear a newer turn's pending approval", async () => {
+    const events: Array<unknown> = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (p) => events.push(p),
+    });
+    const first = new AbortController();
+    const next = new AbortController();
+    const older = handler.handleCommandApproval(mockCommandRequest, first.signal);
+    const newer = handler.handleCommandApproval({ ...mockCommandRequest, turnId: "turn2", approvalId: "appr-002" }, next.signal);
+    first.abort(APPROVAL_TURN_COMPLETED);
+    next.abort();
+
+    expect(await older.catch((e: unknown) => e)).toMatchObject({ message: "Approval appr-001 cancelled" });
+    expect(await newer.catch((e: unknown) => e)).toMatchObject({ message: "Approval appr-002 cancelled" });
+    expect(events).toEqual([expect.objectContaining({ id: "appr-001" }), expect.objectContaining({ id: "appr-002" })]);
   });
 
   test("does not publish a pending approval for an already-aborted turn", async () => {

@@ -58,6 +58,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   private workspaceDir?: string;
   private pollIntervalMs: number;
   private onPending?: (pending: PendingApproval | null) => void;
+  private pending?: PendingApproval;
 
   constructor(
     private approvalsDir: string,
@@ -102,14 +103,12 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       threadId: req.threadId,
       turnId: req.turnId,
     });
-    this.notifyPending({
+    return this.pollForDecision({
       id,
       kind: "commandExecution",
       summary: req.command ?? req.reason ?? null,
       requestedAt: new Date().toISOString(),
-    });
-
-    return this.pollForDecision(id, APPROVAL_TIMEOUT_MS, signal);
+    }, signal);
   }
 
   async handleFileChangeApproval(req: FileChangeApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
@@ -130,14 +129,12 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       threadId: req.threadId,
       turnId: req.turnId,
     });
-    this.notifyPending({
+    return this.pollForDecision({
       id,
       kind: "fileChange",
       summary: req.reason ?? null,
       requestedAt: new Date().toISOString(),
-    });
-
-    return this.pollForDecision(id, APPROVAL_TIMEOUT_MS, signal);
+    }, signal);
   }
 
   private writeRequestFile(id: string, data: unknown): void {
@@ -149,10 +146,16 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     }
   }
 
-  private async pollForDecision(id: string, timeoutMs: number, signal?: AbortSignal): Promise<ApprovalDecision> {
+  private async pollForDecision(pending: PendingApproval, signal?: AbortSignal): Promise<ApprovalDecision> {
+    const { id } = pending;
     const decisionPath = join(this.approvalsDir, `${id}.decision`);
     const requestPath = join(this.approvalsDir, `${id}.json`);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + APPROVAL_TIMEOUT_MS;
+    const clearPending = () => {
+      if (this.pending !== pending) return;
+      this.pending = undefined;
+      this.notifyPending(null);
+    };
 
     let filesRemoved = false;
     const removeFiles = () => {
@@ -173,10 +176,12 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     // Keep the flag on abnormal abort so finalization can classify the exit.
     const onAbort = () => {
       removeFiles();
-      if (signal?.reason === APPROVAL_TURN_COMPLETED) this.notifyPending(null);
+      if (signal?.reason === APPROVAL_TURN_COMPLETED) clearPending();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      this.pending = pending;
+      this.notifyPending(pending);
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
         if (existsSync(decisionPath)) {
@@ -196,11 +201,11 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
         }
         await new Promise((r) => setTimeout(r, this.pollIntervalMs));
       }
-      throw new Error(`Approval ${id} timed out waiting for decision after ${timeoutMs / 1000}s`);
+      throw new Error(`Approval ${id} timed out waiting for decision after ${APPROVAL_TIMEOUT_MS / 1000}s`);
     } finally {
       signal?.removeEventListener("abort", onAbort);
       removeFiles();
-      if (!signal?.aborted) this.notifyPending(null);
+      if (!signal?.aborted) clearPending();
     }
   }
 }
