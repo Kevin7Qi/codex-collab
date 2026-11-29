@@ -198,6 +198,7 @@ async function followWatch() {
     for await (const chunk of watch.stdout.pipeThrough(new TextDecoderStream())) output += chunk;
   })();
   try {
+    await until(() => /waiting for the (?:first|next) run/.test(output) ? true : undefined, "watch to finish its initial history scan");
     for (const marker of markers) {
       const running = command(run("--detach", marker));
       try { await reachesModel(marker); }
