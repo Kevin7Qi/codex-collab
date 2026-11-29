@@ -15,6 +15,29 @@ import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
 
+let readWindowsProcessStart: ((pid: number) => string) | undefined;
+
+function windowsProcessStartReader(): (pid: number) => string {
+  const { dlopen, ptr } = require("bun:ffi") as typeof import("bun:ffi");
+  const { symbols } = dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  return (pid) => {
+    const handle = symbols.OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+    if (!handle) throw new Error(`Could not open PID ${pid}`);
+    try {
+      const times = new BigUint64Array(4);
+      if (!symbols.GetProcessTimes(handle, ptr(times, 0), ptr(times, 8), ptr(times, 16), ptr(times, 24))) {
+        throw new Error(`Could not read creation time for PID ${pid}`);
+      }
+      return times[0].toString();
+    } finally {
+      symbols.CloseHandle(handle);
+    }
+  };
+}
 
 export function sessionsDir(): string {
   // Override for tests and probes — writing a FAKE registry must never
@@ -39,11 +62,7 @@ export function claudeExecutable(path = process.env.PATH): string {
 export function procStartOf(pid: number): string {
   if (process.platform === "win32") {
     if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) throw new Error("Invalid PID");
-    const value = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      `(Get-Process -ErrorAction Stop -Id ${pid}).StartTime.ToFileTimeUtc()`],
-      { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
-    if (!/^\d+$/.test(value)) throw new Error(`Could not read creation time for PID ${pid}`);
-    return value;
+    return (readWindowsProcessStart ??= windowsProcessStartReader())(pid);
   }
   return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     env: { ...process.env, TZ: "UTC", LC_ALL: "C" },

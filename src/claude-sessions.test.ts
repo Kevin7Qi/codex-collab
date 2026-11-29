@@ -58,7 +58,7 @@ import {
   WorkspaceNotTrustedError,
   type SpawnedSession,
 } from "./claude-sessions";
-import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf } from "./claude-registry";
+import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
 
 // Sleepers, ps and sh fakes: Unix only, like the messaging this serves.
 const onWindows = process.platform === "win32";
@@ -348,6 +348,32 @@ describeUnix("listClaudeSessions", () => {
     expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned).toBeNull();
   });
 });
+
+test.skipIf(!onWindows)("reads the same Windows FILETIME as PowerShell without rounding it", async () => {
+  const holder = spawnRegistryHolder();
+  const exited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+  try {
+    const pid = holder.pid!;
+    const reference = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      `(Get-Process -ErrorAction Stop -Id ${pid}).StartTime.ToFileTimeUtc()`],
+      { encoding: "utf-8", timeout: 15_000, windowsHide: true });
+    expect(reference.status).toBe(0);
+    const procStartFt = reference.stdout.trim();
+    expect(procStartFt).toMatch(/^\d{18}$/);
+    expect(procStartOf(pid)).toBe(procStartFt);
+    expect(procIdentity({ pid, procStartFt })).toBe("live");
+    expect(procIdentity({ pid, procStartFt: String(BigInt(procStartFt) + 1n) })).toBe("dead");
+    expect(procIdentity({ pid, procStartFt }, {
+      lstartOf: () => { throw new Error("Process is inaccessible"); },
+    })).toBe("unverifiable");
+    holder.stdin.end();
+    await exited;
+    expect(procIdentity({ pid, procStartFt })).toBe("dead");
+  } finally {
+    holder.kill();
+    await exited;
+  }
+}, 20_000);
 
 describeUnix("process identity", () => {
   test.skipIf(process.platform !== "linux")("procStartTicksOf counts fields from the last parenthesis, whatever the process is called", () => {
