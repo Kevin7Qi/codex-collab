@@ -1278,6 +1278,7 @@ describeUnix("send", () => {
       const effortOnly = await runCli(["send", "think harder", "-r", "max"], env);
       expect(effortOnly.code).toBe(0);
       expect(effortOnly.stdout).toContain(`Restarted ${fake.name} on haiku, max effort`);
+      expect(lastArgs()[lastArgs().indexOf("--resume") + 1]).toBe("s-2");
       expect(lastArgs()[lastArgs().indexOf("--model") + 1]).toBe("haiku");
       expect(lastArgs()[lastArgs().indexOf("--effort") + 1]).toBe("max");
       expect(bgs()).toBe("bg\nbg\nbg\n");
