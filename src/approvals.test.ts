@@ -233,6 +233,27 @@ describe("InteractiveApprovalHandler", () => {
     expect(existsSync(join(TEST_APPROVALS_DIR, "appr-001.json"))).toBe(false);
   });
 
+  test("removes approval files before the abort call returns", async () => {
+    const events: Array<unknown> = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (pending) => events.push(pending),
+    });
+    const controller = new AbortController();
+    const requestPath = join(TEST_APPROVALS_DIR, "appr-001.json");
+    const decisionPath = join(TEST_APPROVALS_DIR, "appr-001.decision");
+    const pending = handler.handleCommandApproval(mockCommandRequest, controller.signal);
+    expect(existsSync(requestPath)).toBe(true);
+    writeFileSync(decisionPath, "accept");
+
+    controller.abort();
+
+    expect(existsSync(requestPath)).toBe(false);
+    expect(existsSync(decisionPath)).toBe(false);
+    expect(events).toHaveLength(1);
+    await expect(pending).rejects.toThrow("cancelled");
+  });
+
   test("treats unknown decision text as decline", async () => {
     const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, { pollIntervalMs: 100 });
 
