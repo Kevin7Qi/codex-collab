@@ -16,6 +16,8 @@ export interface ApprovalHandler {
   handleFileChangeApproval(req: FileChangeApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision>;
 }
 
+export const APPROVAL_TURN_COMPLETED = Symbol("approval turn completed");
+
 /** Auto-approve all requests immediately. */
 export const autoApproveHandler: ApprovalHandler = {
   async handleCommandApproval() {
@@ -44,8 +46,8 @@ export interface InteractiveApprovalOptions {
   /** Decision-file poll interval in ms (default 1000; tests use small values). */
   pollIntervalMs?: number;
   /** Fired with the request when an approval starts blocking, and with null
-   *  when the poll ends without a turn abort. On abort, run finalization
-   *  reads and clears the mirrored flag when classifying the exit.
+   *  when it resolves or its turn completes successfully. On abnormal turn
+   *  abort, run finalization reads and clears the flag to classify the exit.
    *  Exceptions are swallowed; a broken observer must not break approvals. */
   onPending?: (pending: PendingApproval | null) => void;
 }
@@ -167,10 +169,13 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       }
     };
 
-    // Turn finalization can exit before the poll wakes. Remove the IPC
-    // files on abort, but leave the run's pending flag for finalization
-    // to read when choosing the exit code.
-    signal?.addEventListener("abort", removeFiles, { once: true });
+    // Remove the IPC files before turn finalization or follow can proceed.
+    // Keep the flag on abnormal abort so finalization can classify the exit.
+    const onAbort = () => {
+      removeFiles();
+      if (signal?.reason === APPROVAL_TURN_COMPLETED) this.notifyPending(null);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
@@ -193,7 +198,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       }
       throw new Error(`Approval ${id} timed out waiting for decision after ${timeoutMs / 1000}s`);
     } finally {
-      signal?.removeEventListener("abort", removeFiles);
+      signal?.removeEventListener("abort", onAbort);
       removeFiles();
       if (!signal?.aborted) this.notifyPending(null);
     }

@@ -15,7 +15,7 @@ import {
   type ApprovalPolicy, type ApprovalsReviewer, type ReasoningEffort,
 } from "./types";
 import type { EventDispatcher } from "./events";
-import type { ApprovalHandler } from "./approvals";
+import { APPROVAL_TURN_COMPLETED, type ApprovalHandler } from "./approvals";
 import { config } from "./config";
 import { NO_RESPONSE } from "./rpc";
 import { isBrokerBusyError } from "./broker";
@@ -1265,6 +1265,7 @@ async function executeTurn(
     // Falls back to full accumulated output if no final_answer phase was seen.
     const output = opts.dispatcher.getTurnOutput();
 
+    if (completedTurn.turn.status === "completed") abortController.abort(APPROVAL_TURN_COMPLETED);
     return {
       status: completedTurn.turn.status as TurnResult["status"],
       output,
