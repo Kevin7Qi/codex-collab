@@ -1061,6 +1061,7 @@ export async function startOrResumeThread(
       const forkParams: ThreadForkParams = {
         threadId,
         ephemeral: true,
+        excludeTurns: true,
       };
       if (opts.explicit.has("model")) forkParams.model = opts.model;
       if (opts.explicit.has("dir")) forkParams.cwd = opts.dir;
