@@ -15,6 +15,15 @@ type RequestBody = {
 
 type Gate = ReturnType<typeof Promise.withResolvers<void>>;
 const fixtureMarkers = (input: string) => input.match(/\bFIXTURE_[A-Z][A-Z0-9_]*\b/g) ?? [];
+async function released(gate: Gate) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      gate.promise.then(() => true),
+      new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 25_000); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
 const id = (prefix: string) => prefix + "_" + randomUUID().replaceAll("-", "");
 const text = (parts?: string | Part[]) => typeof parts === "string" ? parts : parts?.map(p => p.text ?? "").join(" ") ?? "";
 
@@ -38,22 +47,27 @@ function stream(write: (emit: (type: string, data: object) => void) => Promise<v
   }), { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
 }
 
-function anthropic(body: RequestBody, log: (data: object) => void) {
+function anthropic(body: RequestBody, log: (data: object) => void, gate: (marker: string) => Gate) {
   const input = body.messages?.findLast(message => message.role === "user")?.content;
   const prompt = text(input);
   const result = Array.isArray(input) ? input.find(part => part.type === "tool_result") : undefined;
   const incoming = prompt.match(/<cross-session-message[^>]* from-name="([^"]+)"[^>]*>\s*([\s\S]*?)<\/cross-session-message>/);
   const peer = prompt.match(/FIXTURE_PEER(_DEFAULT)? (codex\([^\n)]+\))/);
-  const reply = incoming?.[2].includes("FIXTURE_SEND") ? "FIXTURE_MAILBOX_REPLY"
+  const topic = prompt.match(/(FIXTURE_TOPIC_(ALPHA|BETA)_(?:FIRST|NEXT)) (codex\([^\n)]+\))/);
+  const marker = fixtureMarkers(incoming?.[2] ?? "")[0];
+  const reply = marker?.startsWith("FIXTURE_RESTART_") || marker?.startsWith("FIXTURE_GATE_SEND_") ? `${marker}_REPLY`
+    : incoming?.[2].includes("FIXTURE_SEND") ? "FIXTURE_MAILBOX_REPLY"
     : incoming?.[2].startsWith("[consult]") ? "FIXTURE_CONSULT_ANSWER" : undefined;
   const available = (name: string) => body.tools?.some(tool => tool.name === name);
   const call = (name: string, args: object) => ({ type: "tool_use" as const, id: id("toolu"), name, input: args });
   const say = (text: string) => ({ type: "text" as const, text });
   const block = result ? say(`Fixture tool returned: ${JSON.stringify(result.content)}`)
     : prompt.includes("FIXTURE_LIST") && available("ListAgents") ? call("ListAgents", {})
-    : (peer || reply) && available("SendMessage") ? call("SendMessage", {
-      to: reply ? incoming?.[1] : peer?.[2],
-      message: reply ?? (peer?.[1] ? "FIXTURE_CONSULT_TASK" : "model: gpt-5.4\n\nFIXTURE_CONSULT_TASK"),
+    : (peer || topic || reply) && available("SendMessage") ? call("SendMessage", {
+      to: reply ? incoming?.[1] : topic?.[3] ?? peer?.[2],
+      message: reply ?? (topic
+        ? `topic: fixture-${topic[2].toLowerCase()}\nmodel: gpt-5.4\neffort: low\nsandbox: read-only\n\n${topic[1]}`
+        : peer?.[1] ? "FIXTURE_CONSULT_TASK" : "model: gpt-5.4\n\nFIXTURE_CONSULT_TASK"),
       summary: "Exercise the local peer fixture",
     })
     : incoming?.[2].includes("FIXTURE_CODEX_REPLY") ? say("FIXTURE_CLAUDE_RECEIVED_CODEX_REPLY")
@@ -62,9 +76,14 @@ function anthropic(body: RequestBody, log: (data: object) => void) {
   const usage = { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   const stop_reason = block.type === "tool_use" ? "tool_use" : "end_turn";
   const message = { id: id("msg"), type: "message", role: "assistant", model: body.model, content: [block], stop_reason, stop_sequence: null, usage };
-  log({ api: "messages", model: body.model, block, ...(result ? { result } : {}) });
+  const history = marker && body.messages?.filter(message => message.role === "user").slice(0, -1)
+    .flatMap(message => fixtureMarkers(text(message.content)));
+  log({ api: "messages", model: body.model, block, marker, history, ...(result ? { result } : {}) });
   if (!body.stream) return Response.json(message);
-  return stream(emit => {
+  return stream(async emit => {
+    if (marker?.startsWith("FIXTURE_GATE_") && !(await released(gate(marker)))) {
+      throw new Error(`Fixture gate ${marker} was not released`);
+    }
     emit("message_start", { message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } });
     emit("content_block_start", { index: 0, content_block: block.type === "text" ? { ...block, text: "" } : { ...block, input: {} } });
     emit("content_block_delta", { index: 0, delta: block.type === "text" ? { type: "text_delta", text: block.text } : { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
@@ -130,12 +149,8 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: G
       }
     }
     if (marker === "FIXTURE_DETACH") await Bun.sleep(1700);
-    if (marker?.startsWith("FIXTURE_GATE_")) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 25_000); });
-      const released = await Promise.race([gate(marker).promise.then(() => true), deadline]);
-      clearTimeout(timer);
-      if (!released) return fail(`Fixture gate ${marker} was not released`);
+    if (marker?.startsWith("FIXTURE_GATE_") && !(await released(gate(marker)))) {
+      return fail(`Fixture gate ${marker} was not released`);
     }
     const pos = { item_id: item.id, output_index: 0 };
     if (item.type === "message") {
@@ -177,7 +192,7 @@ export function startFakeServer(log: (data: object) => void) {
       if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: 2 });
       if (path !== "/v1/messages" && path !== "/v1/responses") return new Response(null, { status: 404 });
       const body = await req.json() as RequestBody;
-      return path === "/v1/messages" ? anthropic(body, log) : responses(body, log, brokerGate, gate);
+      return path === "/v1/messages" ? anthropic(body, log, gate) : responses(body, log, brokerGate, gate);
     },
   });
 }

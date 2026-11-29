@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
-import { readHostClaim } from "../../src/claude-channel";
+import { channelSocketPath, readHostClaim } from "../../src/claude-channel";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
-import { parseBackgroundId } from "../../src/claude-sessions";
+import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
+import type { TaskRecord } from "../../src/claude-tasks";
+import { claudeTrusts } from "../../src/claude-trust";
+import { codexHooksInSync, hookCommand } from "../../src/codex-hooks";
 import { connectDirect, type AppServerClient } from "../../src/client";
 import { EXIT_CODES } from "../../src/commands/shared";
 import { resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
+import { codexRulesInSync } from "../../src/skill";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
 import { toolCommand } from "./setup";
 
@@ -79,8 +83,8 @@ function waitForTurn(client: AppServerClient, threadId: string) {
 const thread = (client: AppServerClient) => client.request<ThreadStartResponse>("thread/start", { cwd, model, sandbox: "read-only", approvalPolicy: "never" });
 const turn = (client: AppServerClient, threadId: string, text: string) => client.request("turn/start", { threadId, input: [{ type: "text", text }] });
 const logs = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8") : "";
-const modelEvent = (marker: string) => logs().trimEnd().split("\n").filter(Boolean)
-  .map(line => JSON.parse(line)).find(event => event.marker === marker);
+const modelEvent = (marker: string, api?: string) => logs().trimEnd().split("\n").filter(Boolean)
+  .map(line => JSON.parse(line)).find(event => event.marker === marker && (!api || api === event.api));
 const reachesModel = (marker: string) => until(() => modelEvent(marker), `${marker} model request`, 15000);
 async function releaseModel(marker: string) {
   const response = await fetch(`${process.env.ANTHROPIC_BASE_URL}/fixture/release/${marker}`, { method: "POST" });
@@ -260,17 +264,202 @@ async function broker() {
   } finally { await a.close(); }
 }
 
-async function send() {
+async function sender() {
   const result = await ok(toolCommand("codex", "exec", "--json", "FIXTURE_SENDER"));
   const started = result.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line)).find(event => event.type === "thread.started");
   assert(started?.thread_id, "Codex did not start a sender thread");
-  const env = { CODEX_THREAD_ID: started.thread_id };
+  return { CODEX_THREAD_ID: started.thread_id as string };
+}
+
+async function send() {
+  const env = await sender();
   claudeUsed = true;
   const output = await ok([...cli, "send", "--new", "FIXTURE_SEND verify auto-spawn and mailbox", "--timeout", "20"], env);
   assert.match(output, /Starting a new session.*background/i);
   assert.match(output, /status: replied/);
   assert.match(output, /FIXTURE_MAILBOX_REPLY/);
   assert.match(await ok([...cli, "messages"], env), /FIXTURE_MAILBOX_REPLY/);
+}
+
+async function claudeSessions() {
+  claudeUsed = true;
+  const label = "fixture-restart";
+  const first = "FIXTURE_RESTART_FIRST";
+  const next = "FIXTURE_RESTART_NEXT";
+  const model = "claude-haiku-4-5-20251001";
+  const env = await sender();
+  const send = (...args: string[]) => ok([...cli, "send", "--timeout", "20", ...args], env);
+  const active = () => readSpawnedSessions(stateDir).find(session => session.label === label && !session.stoppedAt);
+  const idle = (pid: number) => until(() => listClaudeSessions({ cwd, stateDir })
+    .find(session => session.pid === pid && session.status === "idle"), `Claude pid ${pid} to become idle`, 12000);
+  const started = await send("--fresh", "--name", label, "--model", "opus", "--effort", "high", first);
+  assert.match(started, /FIXTURE_RESTART_FIRST_REPLY/);
+  const initial = active();
+  assert(initial?.sessionId);
+  jobs.add(initial.id);
+  await idle(initial.pid);
+  const duplicate = await command([...cli, "send", "--new", "--name", label, first], env);
+  assert.equal(duplicate.code, 1, duplicate.output);
+  assert.match(duplicate.output, /one session to a name/);
+  assert.match(await send("--to", label, "--model", model, "--effort", "low", next), /Restarted .*FIXTURE_RESTART_NEXT_REPLY/s);
+  const replacement = active();
+  assert(replacement?.sessionId);
+  jobs.add(replacement.id);
+  assert.notEqual(replacement.pid, initial.pid);
+  assert(replacement.sessionId === initial.sessionId || replacement.previous?.includes(initial.sessionId));
+  assert.equal(replacement.effort, "low");
+  const event = await reachesModel(next);
+  assert.equal(event.model, model);
+  assert(event.history.includes(first), "Claude resume request lost its first prompt");
+  await idle(replacement.pid);
+  const peers = await command([...cli, "peers", "--all", "--json"]);
+  assert.equal(peers.code, 0, peers.output);
+  const listed = JSON.parse(peers.stdout) as Array<{ spawned?: { label?: string }; pid: number }>;
+  assert(listed.some(peer => peer.spawned?.label === label && peer.pid === replacement.pid));
+  assert.match(await ok([...cli, "peers", "stop", label]), /Stopped.*conversation is kept/s);
+  assert.equal(active(), undefined);
+  const originalTask = started.match(/\btask: ([0-9a-f]+)\b/)?.[1];
+  assert(originalTask, started);
+  assert.match(await send(originalTask, "FIXTURE_RESTART_BY_TASK"), /FIXTURE_RESTART_BY_TASK_REPLY/);
+  const resumed = active();
+  assert(resumed);
+  jobs.add(resumed.id);
+  assert((await reachesModel("FIXTURE_RESTART_BY_TASK")).history.includes(next));
+  await ok([...cli, "peers", "stop", label]);
+}
+
+async function delivery() {
+  claudeUsed = true;
+  const env = await sender();
+  const other = await sender();
+  const marker = "FIXTURE_GATE_SEND_FILE";
+  const label = "fixture-delivery";
+  const file = join(cwd, "fixture-delivery.txt");
+  const argv = (...args: string[]) => [...cli, ...args];
+  const socket = channelSocketPath(cwd, env.CODEX_THREAD_ID);
+  writeFileSync(file, marker);
+  try {
+    const dispatched = await ok(argv("send", "--no-wait", "--new", "--name", label, "--file", file), {
+      ...env, CODEX_COLLAB_CHANNEL_CHECK_MS: "5000",
+    });
+    const id = dispatched.match(/\bas task ([0-9a-f]+)\b/)?.[1];
+    assert(id, dispatched);
+    const status = await command(argv("task", "status", id, "--json"), env);
+    assert.equal(status.code, 0, status.output);
+    const record = JSON.parse(status.stdout) as TaskRecord;
+    assert.equal(record.status, "running");
+    assert.equal(record.threadId, env.CODEX_THREAD_ID);
+    assert.equal(record.message, marker);
+    const job = record.target.spawned?.id;
+    if (job) jobs.add(job);
+    await reachesModel(marker);
+    for (const args of [["result"], ["wait", "--timeout", "1"]]) {
+      const pending = await command(argv("task", args[0], id, ...args.slice(1)), env);
+      assert.equal(pending.code, 3, pending.output);
+    }
+    assert.match(await ok(argv("tasks", "--all", "--json"), env), new RegExp(id));
+    assert(existsSync(socket), "Send did not publish a reusable thread address");
+    await ok(argv("config", "address-idle", "1"));
+    await Bun.sleep(2200);
+    assert(existsSync(socket), "The address expired despite a running task");
+    await releaseModel(marker);
+    assert.match(await ok(argv("task", "wait", id, "--timeout", "15"), env), /FIXTURE_GATE_SEND_FILE_REPLY/);
+    assert.match(await ok(argv("task", "result", id, "--json"), env), /FIXTURE_GATE_SEND_FILE_REPLY/);
+    const messages = await ok(argv("messages"), env);
+    const messageId = messages.match(/\bMESSAGE (\S+)/)?.[1];
+    assert(messageId, messages);
+    assert.match(await ok(argv("messages", messageId), env), /FIXTURE_GATE_SEND_FILE_REPLY/);
+    assert.doesNotMatch(await ok(argv("messages"), other), /FIXTURE_GATE_SEND_FILE_REPLY/);
+    await until(() => !existsSync(socket) ? true : undefined, "the idle address to expire");
+    await ok(argv("config", "address-idle", "--unset"));
+    assert.match(await ok(argv("send", "--to", label, "--timeout", "15", "-"), env, "FIXTURE_SEND via stdin"), /FIXTURE_MAILBOX_REPLY/);
+    assert(existsSync(socket), "The next send did not reopen the thread address");
+    await ok(argv("peers", "stop", label));
+  } finally {
+    await releaseModel(marker);
+    await ok(argv("config", "address-idle", "--unset"));
+  }
+}
+
+async function peerTopics() {
+  await ok([...cli, "peer", "up"]);
+  const state = readPeerState(stateDir);
+  assert(state);
+  async function message(marker: string, name: string) {
+    const started = await ok(claude("--bg", "-n", name, "--permission-mode", "default",
+      "--settings", '{"worktree":{"bgIsolation":"none"}}', `${marker} ${state!.name}`));
+    const job = parseBackgroundId(started);
+    assert(job, started);
+    jobs.add(job);
+    const reply = `${marker}_OK`;
+    await until(() => modelEvent(reply, "messages"), `Claude to receive ${reply}`, 20000);
+    const request = modelEvent(marker, "responses");
+    assert(request);
+    assert.equal(request.model, model);
+    assert.equal(request.effort, "low");
+    return request;
+  }
+  const first = "FIXTURE_TOPIC_ALPHA_FIRST";
+  await message(first, "fixture-topic-a");
+  const beta = await message("FIXTURE_TOPIC_BETA_FIRST", "fixture-topic-b");
+  assert(!beta.history.includes(first), "Named topics shared an unrelated history");
+  const next = await message("FIXTURE_TOPIC_ALPHA_NEXT", "fixture-topic-c");
+  assert(next.history.includes(first), "A repeated topic did not continue its history");
+  assert(!next.history.includes("FIXTURE_TOPIC_BETA_FIRST"));
+  assert((await listedThreads("--all")).filter(entry => /fixture-(alpha|beta)/.test(entry.preview ?? "")).length >= 2);
+}
+
+async function claudeTrust() {
+  claudeUsed = true;
+  const env = await sender();
+  const file = join(home, ".claude.json");
+  const saved = readFileSync(file, "utf8");
+  const profile = JSON.parse(saved);
+  delete profile.projects[realpathSync(cwd)];
+  writeFileSync(file, JSON.stringify(profile));
+  const label = "fixture-trust";
+  const args = [...cli, "send", "--new", "--name", label, "--dir", cwd, "--timeout", "15", "FIXTURE_SEND trust"];
+  try {
+    const noSpawn = await command([...args, "--no-spawn"], env);
+    assert.equal(noSpawn.code, 1, noSpawn.output);
+    assert.match(noSpawn.stderr, /--no-spawn/);
+    const refused = await command(args, env);
+    assert.equal(refused.code, 1, refused.output);
+    assert.match(refused.stderr, /not trusted|trust prompt/i);
+    assert(!claudeTrusts(cwd), "A refused send granted Claude trust");
+    const noninteractive = await command([...cli, "config", "spawn-trust", "codex"], env);
+    assert.equal(noninteractive.code, 1, noninteractive.output);
+    assert.match(noninteractive.stderr, /user's to turn on/);
+    await ok([...cli, "config", "spawn-trust", "codex"]);
+    assert.match(await ok(args, env), /FIXTURE_MAILBOX_REPLY/);
+    assert(claudeTrusts(cwd), "Opted-in send did not carry over Codex trust");
+    const session = readSpawnedSessions(stateDir).find(item => item.label === label && !item.stoppedAt);
+    assert(session);
+    jobs.add(session.id);
+    await ok([...cli, "peers", "stop", label]);
+  } finally {
+    await ok([...cli, "config", "spawn-trust", "--unset"]);
+    writeFileSync(file, saved);
+  }
+}
+
+async function deliverySettings() {
+  const configure = (...args: string[]) => ok([...cli, "config", ...args]);
+  const expectedHook = hookCommand(process.execPath, cli[1]);
+  try {
+    await configure("codex-rule", "on");
+    assert.equal(codexRulesInSync(), true);
+    await configure("codex-hook", "on");
+    assert.equal(codexHooksInSync(expectedHook), true);
+    await configure("codex-wake", "on");
+    assert.match(await configure(), /codex-wake.*on/);
+  } finally {
+    await configure("codex-wake", "--unset");
+    await configure("codex-hook", "--unset");
+    await configure("codex-rule", "--unset");
+  }
+  assert.equal(codexRulesInSync(), null);
+  assert.equal(codexHooksInSync(expectedHook), null);
 }
 
 type PeerRecord = { cwd?: string; name?: string; pid?: number; procStart?: string };
@@ -391,7 +580,7 @@ async function contract() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, send, peer, "peer-default": () => peer(true), failures, held, contract,
+  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -401,7 +590,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { 
 try {
   for (const [name, scenario] of Object.entries(scenarios)) {
     if (interrupted || (selected && selected !== name)) continue;
-    if (process.platform === "win32" && (name === "send" || name === "peer" || name === "peer-default")) {
+    if (process.platform === "win32" && ["send", "claude-sessions", "delivery", "claude-trust", "delivery-settings", "peer", "peer-default", "peer-topics"].includes(name)) {
       console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
       continue;
     }
