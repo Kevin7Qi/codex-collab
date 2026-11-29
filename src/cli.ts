@@ -395,7 +395,8 @@ Exit codes (run, review):
   1  turn/command failed      continue a task with run --resume <id>)
                            4  turn interrupted (kill)
                            5  died blocked on an approval (request now void —
-                              resume with a longer --timeout or --approval auto)
+                              resume the run or rerun the review with a longer
+                              --timeout; run can also use --approval auto)
                            6  broker busy and fallback unavailable (transient; retry)
                            7  goal ended blocked or usage/budget-limited —
                               Codex needs you (steer with --resume, or kill --clear)

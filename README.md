@@ -275,7 +275,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `1` | Failed |
 | `3` | Timed out — an active goal is paused first (resumable) |
 | `4` | Interrupted (`kill`) |
-| `5` | Died blocked on an approval — the request is void; resume with a longer `--timeout`, or use `--approval auto` |
+| `5` | Died blocked on an approval — the request is void. Resume the run or rerun the review with a longer `--timeout`; for `run`, `--approval auto` is also an option. |
 | `6` | Broker busy and fallback unavailable — transient, retry |
 | `7` | Goal ended blocked or usage/budget-limited — steer with `run --resume`, or abandon with `kill --clear` |
 | `8` | Thread held by another Codex process (the app or a terminal session) — wait or close it there; nothing is lost |

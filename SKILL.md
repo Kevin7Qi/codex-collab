@@ -333,7 +333,7 @@ codex-collab models | templates | health | version
 
 ### Exit codes (run, review)
 
-`0` completed · `1` failed · `3` timed out (an active goal is paused, resumable) · `4` interrupted (kill) · `5` died blocked on an approval — the request is void, so don't try to answer it; resume with a longer `--timeout` or `--approval auto` · `6` broker busy and fallback unavailable — transient, retry · `7` goal ended blocked or usage/budget-limited — Codex needs steering: resume the thread with guidance, or `kill --clear` to abandon the goal · `8` thread held by another process (Codex app, terminal session) — wait for it to release, or close it there; nothing is lost. For backgrounded runs, branch on the exit code instead of text-sniffing the output.
+`0` completed · `1` failed · `3` timed out (an active goal is paused, resumable) · `4` interrupted (kill) · `5` died blocked on an approval — the request is void, so don't answer it; resume the run or rerun the review with a longer `--timeout` (`run` can also use `--approval auto`) · `6` broker busy and fallback unavailable — transient, retry · `7` goal ended blocked or usage/budget-limited — Codex needs steering: resume the thread with guidance, or `kill --clear` to abandon the goal · `8` thread held by another process (Codex app, terminal session) — wait for it to release, or close it there; nothing is lost. For backgrounded runs, branch on the exit code instead of text-sniffing the output.
 
 ## Goal Mode
 
@@ -412,7 +412,7 @@ To hand off a thread to the Codex TUI, look up the full thread ID with `codex-co
 | "codex CLI not found" | Install: `npm install -g @openai/codex` |
 | Turn timed out | At the 1-hour default, a timeout usually means a stuck process, not a slow one. Use `follow` for a live view or `output` to inspect the log. For genuinely large jobs, raise `--timeout` further. |
 | Thread not found | Use `codex-collab threads` to list active threads |
-| Process crashed mid-task | Resume with `--resume <id>` — thread state is persisted |
+| Process crashed mid-task | Resume with `run --resume <id>` — task thread state is persisted |
 | Approval request hanging | Run `codex-collab approve <id>` or `codex-collab decline <id>` |
 <!-- MODE:peer -->
 | Conversation's run completed but no reply arrived | Claude Code holds peer messages whose attested permission class differs from this session's (a `Held peer message` notice) — the user can release it, or set `crossSessionInbound` to `accept` in Claude Code settings. Read the reply meanwhile with `codex-collab output <id> --last`. |
