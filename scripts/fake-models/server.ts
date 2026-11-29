@@ -128,7 +128,7 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: G
     : { id: id("msg"), type: "message" as const, role: "assistant", status: "completed", content: [part] };
   const response = { id: id("resp"), object: "response", created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: "in_progress" };
   const usage = { input_tokens: 2, output_tokens: 3, total_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
-  log({ api: "responses", model: body.model, effort: body.reasoning?.effort, marker, promptMarkers, history, item,
+  log({ api: "responses", model: body.model, effort: body.reasoning?.effort, marker, promptMarkers, history, item, prompt,
     ...(question && !returned ? { consultRequest: true, hasAdditionalTools: additionalToolItems.length > 0 } : {}),
     ...(item.type === "custom_tool_call" ? { toolSource: additionalExec ? "additional_tools" : "tools" } : {}),
     ...(returned ? { returned: returned.output } : {}),

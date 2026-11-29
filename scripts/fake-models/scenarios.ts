@@ -173,6 +173,7 @@ async function review() {
   writeFileSync(join(cwd, "review.txt"), "fixture base\n");
   await git("add", "review.txt");
   await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture base");
+  const base = (await git("rev-parse", "HEAD")).trim();
   await git("checkout", "-b", "fixture-review");
   writeFileSync(join(cwd, "review.txt"), "fixture change\n");
   await git("add", "review.txt");
@@ -180,8 +181,18 @@ async function review() {
   const sha = (await git("rev-parse", "HEAD")).trim();
   writeFileSync(join(cwd, "review.txt"), "fixture uncommitted change\n");
   const reviewArgs = [...cli, "review", "--model", model, "--timeout", "20", "--content-only"];
-  for (const target of [["--base", "fixture-base"], ["--mode", "uncommitted"], ["--mode", "commit", "--ref", sha], ["FIXTURE_REVIEW_CUSTOM"]]) {
-    assert.match(await ok([...reviewArgs, ...target]), /FIXTURE_(?:CODEX|REVIEW_CUSTOM)_OK/);
+  const targets = [
+    { args: ["--base", "fixture-base"], prompt: `Review the code changes against the base branch 'fixture-base'. The merge base commit for this comparison is ${base}. Run \`git diff ${base}\`` },
+    { args: ["--mode", "uncommitted"], prompt: "Review the current code changes (staged, unstaged, and untracked files)" },
+    { args: ["--mode", "commit", "--ref", sha], prompt: `Review the code changes introduced by commit ${sha}.` },
+    { args: ["FIXTURE_REVIEW_CUSTOM"], prompt: "FIXTURE_REVIEW_CUSTOM" },
+  ];
+  for (const { args, prompt } of targets) {
+    const offset = logs().length;
+    assert.match(await ok([...reviewArgs, ...args]), /FIXTURE_(?:CODEX|REVIEW_CUSTOM)_OK/);
+    const request = logs().slice(offset).trim().split("\n").filter(Boolean)
+      .map(line => JSON.parse(line)).find(event => event.api === "responses");
+    assert(request?.prompt?.startsWith(prompt), `${args.join(" ")} sent ${JSON.stringify(request?.prompt)}; expected ${JSON.stringify(prompt)}`);
   }
   for (const flag of [["--sandbox", "read-only"], ["--approval", "never"], ["--goal", "not a review"]]) {
     const result = await command([...reviewArgs, ...flag]);
