@@ -368,8 +368,8 @@ function liveReapers(): number[] {
 }
 
 /** Spawn-path tests share one workspace, and each test's fake `claude`
- *  starts its job ids from the same one. A reaper an earlier test left behind takes the
- *  next test's session for its own, come back as another process, and stops
+ *  starts its job ids from the same one. A reaper an earlier test left
+ *  behind takes the next test's session for its own, come back as another process, and stops
  *  it after its own test's linger; or, finding its session gone, marks it
  *  stopped, which the next test's `send` would then resume. So each such
  *  test starts with no reaper running and no records: the reapers are
@@ -488,8 +488,8 @@ function hostState(): { pid: number; control: string } | null {
 /** The pids of the reapers running for the session `id`. */
 function reapersOf(id: string): number[] {
   const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
-  // This run's own: every test's fake sessions have the same job ids, and another
-  // run of these tests on the machine has reapers of its own. A reaper's
+  // This run's own: every test's fake sessions have the same job ids, and
+  // another run of these tests on the machine has reapers of its own. A reaper's
   // command line names its folder, which is under this run's HOME.
   const home = [TEST_HOME, realpathSync(TEST_HOME)];
   return table.split("\n")
