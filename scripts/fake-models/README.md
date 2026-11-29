@@ -22,7 +22,7 @@ bun run test:fake-models --install
 | `broker` | Two broker clients can run different threads concurrently; competing for the same thread returns `-32001`. |
 | `live-progress` | Displays a real Codex turn's output before completion. A competing CLI resume gets exit 6 without reaching the model; the original turn still finishes. |
 | `steer` | Two clients on a real Codex app-server listening at an alternate Unix socket. A model override is refused; a plain resume joins the owner's gated turn. The model sees the new input, and the owner observes just the original turn. |
-| `send` | `send` auto-spawns a Claude session, replies over the per-thread channel, and replays the reply from `messages`. |
+| `send` | `send --new` spawns a Claude session, receives a reply over the per-thread channel, and replays it from `messages`. |
 | `claude-sessions` | Named fresh session, duplicate-name refusal, model/effort restart, request history and model, peer listing/stop, and resumption by task ID. |
 | `claude-routing` | Unique implicit selection, ambiguous implicit and prefix refusals, explicit name and unique prefix, and live task-ID routing into a busy turn. Rejects restart while busy and leaves a user-owned session on its own settings and PID. |
 | `delivery` | File and stdin input, no-wait send, task status/list/timeout/result, thread-scoped mailbox lookup, and address retention while a task runs followed by expiry and reopening. |
