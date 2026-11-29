@@ -10,8 +10,11 @@ type RequestBody = {
   messages?: Message[];
   input?: string | ResponseInput[];
   tools?: Tool[];
+  reasoning?: { effort?: string };
 };
 
+type Gate = ReturnType<typeof Promise.withResolvers<void>>;
+const fixtureMarkers = (input: string) => input.match(/\bFIXTURE_[A-Z][A-Z0-9_]*\b/g) ?? [];
 const id = (prefix: string) => prefix + "_" + randomUUID().replaceAll("-", "");
 const text = (parts?: string | Part[]) => typeof parts === "string" ? parts : parts?.map(p => p.text ?? "").join(" ") ?? "";
 
@@ -71,7 +74,7 @@ function anthropic(body: RequestBody, log: (data: object) => void) {
   }, error => log({ error: String(error) }));
 }
 
-function responses(body: RequestBody, log: (data: object) => void, brokerGate: PromiseWithResolvers<void>) {
+function responses(body: RequestBody, log: (data: object) => void, brokerGate: Gate, gate: (marker: string) => Gate) {
   const input = typeof body.input === "string" ? [] : body.input ?? [];
   const prompt = typeof body.input === "string" ? body.input : text(input.findLast(item => item.role === "user")?.content);
   const returned = input.findLast(item => item.type === "function_call_output" || item.type === "custom_tool_call_output");
@@ -89,7 +92,9 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
   const question = prompt.includes("FIXTURE_CONSULT_TASK") ? "FIXTURE_CONSULT_QUESTION?"
     : prompt.match(/\bCONTRACT-ARG-\d+\?/)?.[0];
   const args = JSON.stringify({ question });
-  const marker = prompt.match(/\bFIXTURE_(?:RUN|DETACH|BROKER_A|BROKER_B|HELD)\b/)?.[0];
+  const marker = fixtureMarkers(prompt)[0];
+  const history = input.filter(item => item.role === "user").slice(0, -1)
+    .flatMap(item => fixtureMarkers(text(item.content)));
   const part = { type: "output_text", text: returned ? `FIXTURE_CODEX_REPLY ${JSON.stringify(returned.output)}` : marker ? `${marker}_OK` : "FIXTURE_CODEX_OK", annotations: [] };
   const item = question && !returned && consult
     ? { id: id("fc"), type: "function_call" as const, call_id: id("call"), name: consult.name, ...(namespace ? { namespace: namespace.name } : {}), arguments: args, status: "completed" }
@@ -98,7 +103,7 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
     : { id: id("msg"), type: "message" as const, role: "assistant", status: "completed", content: [part] };
   const response = { id: id("resp"), object: "response", created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: "in_progress" };
   const usage = { input_tokens: 2, output_tokens: 3, total_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
-  log({ api: "responses", model: body.model, marker, item,
+  log({ api: "responses", model: body.model, effort: body.reasoning?.effort, marker, history, item,
     ...(question && !returned ? { consultRequest: true, hasAdditionalTools: additionalToolItems.length > 0 } : {}),
     ...(item.type === "custom_tool_call" ? { toolSource: additionalExec ? "additional_tools" : "tools" } : {}),
     ...(returned ? { returned: returned.output } : {}),
@@ -125,6 +130,13 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
       }
     }
     if (marker === "FIXTURE_DETACH") await Bun.sleep(1700);
+    if (marker?.startsWith("FIXTURE_GATE_")) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), 25_000); });
+      const released = await Promise.race([gate(marker).promise.then(() => true), deadline]);
+      clearTimeout(timer);
+      if (!released) return fail(`Fixture gate ${marker} was not released`);
+    }
     const pos = { item_id: item.id, output_index: 0 };
     if (item.type === "message") {
       event("response.output_item.added", { output_index: 0, item: { ...item, status: "in_progress", content: [] } });
@@ -144,6 +156,12 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: P
 
 export function startFakeServer(log: (data: object) => void) {
   const brokerGate = Promise.withResolvers<void>();
+  const gates = new Map<string, Gate>();
+  const gate = (marker: string) => {
+    let entry = gates.get(marker);
+    if (!entry) gates.set(marker, entry = Promise.withResolvers<void>());
+    return entry;
+  };
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -151,10 +169,15 @@ export function startFakeServer(log: (data: object) => void) {
     async fetch(req) {
       if (req.method !== "POST") return new Response(null, { status: 405 });
       const path = new URL(req.url).pathname;
+      const release = /^\/fixture\/release\/(FIXTURE_GATE_[A-Z0-9_]+)$/.exec(path);
+      if (release) {
+        gate(release[1]).resolve();
+        return new Response(null, { status: 204 });
+      }
       if (path === "/v1/messages/count_tokens") return Response.json({ input_tokens: 2 });
       if (path !== "/v1/messages" && path !== "/v1/responses") return new Response(null, { status: 404 });
       const body = await req.json() as RequestBody;
-      return path === "/v1/messages" ? anthropic(body, log) : responses(body, log, brokerGate);
+      return path === "/v1/messages" ? anthropic(body, log) : responses(body, log, brokerGate, gate);
     },
   });
 }

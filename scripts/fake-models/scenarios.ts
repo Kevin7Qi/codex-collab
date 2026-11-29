@@ -28,9 +28,9 @@ const modelLog = join(home, "model.jsonl");
 const jobs = new Set<string>();
 let claudeUsed = false;
 
-async function command(argv: string[], env: Record<string, string> = {}) {
+async function command(argv: string[], env: Record<string, string> = {}, input?: string) {
   const proc = Bun.spawn(argv, {
-    cwd, env: { ...process.env, ...env }, stdin: "ignore",
+    cwd, env: { ...process.env, ...env }, stdin: input === undefined ? "ignore" : new Blob([input]),
     stdout: "pipe", stderr: "pipe", timeout: 40_000, killSignal: "SIGKILL",
   });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
@@ -38,8 +38,8 @@ async function command(argv: string[], env: Record<string, string> = {}) {
   return { code, stdout, stderr, output: stdout + stderr };
 }
 
-async function ok(argv: string[], env?: Record<string, string>) {
-  const result = await command(argv, env);
+async function ok(argv: string[], env?: Record<string, string>, input?: string) {
+  const result = await command(argv, env, input);
   assert.equal(result.code, 0, result.output);
   return result.output;
 }
@@ -79,6 +79,18 @@ function waitForTurn(client: AppServerClient, threadId: string) {
 const thread = (client: AppServerClient) => client.request<ThreadStartResponse>("thread/start", { cwd, model, sandbox: "read-only", approvalPolicy: "never" });
 const turn = (client: AppServerClient, threadId: string, text: string) => client.request("turn/start", { threadId, input: [{ type: "text", text }] });
 const logs = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8") : "";
+const modelEvent = (marker: string) => logs().trimEnd().split("\n").filter(Boolean)
+  .map(line => JSON.parse(line)).find(event => event.marker === marker);
+const reachesModel = (marker: string) => until(() => modelEvent(marker), `${marker} model request`, 15000);
+async function releaseModel(marker: string) {
+  const response = await fetch(`${process.env.ANTHROPIC_BASE_URL}/fixture/release/${marker}`, { method: "POST" });
+  assert.equal(response.status, 204);
+}
+const listedThreads = async (...flags: string[]) => {
+  const { code, stdout, stderr } = await command([...cli, "threads", "--json", ...flags]);
+  assert.equal(code, 0, stderr);
+  return JSON.parse(stdout) as Array<{ shortId: string; threadId: string; preview: string; status: string; model: string }>;
+};
 
 async function runScenario() {
   assert.match(await ok(run("--content-only", "FIXTURE_RUN")), /FIXTURE_RUN_OK/);
@@ -91,6 +103,137 @@ async function detach() {
   const output = await ok([...cli, "follow", detached[1]]);
   assert.match(output, /FIXTURE_DETACH_OK/);
   assert.match(output, /completed/);
+}
+
+async function lifecycle() {
+  const first = "FIXTURE_LIFECYCLE_FIRST";
+  const next = "FIXTURE_LIFECYCLE_NEXT";
+  assert.match(await ok(run("--reasoning", "low", "--content-only", "-"), {}, first), /FIXTURE_LIFECYCLE_FIRST_OK/);
+  const created = (await listedThreads("--session", "--all")).find(entry => entry.preview === first);
+  assert(created, "The stdin thread is missing from this session's thread list");
+  const { shortId, threadId } = created;
+  const initial = await reachesModel(first);
+  assert.equal(initial.model, model);
+  assert.equal(initial.effort, "low");
+  assert.match(await ok(run("--resume", shortId, "--content-only", "--", next)), /FIXTURE_LIFECYCLE_NEXT_OK/);
+  assert((await reachesModel(next)).history.includes(first), "The resumed model request did not contain the first prompt");
+  const shown = await ok([...cli, "output", shortId, "--content-only"]);
+  assert.match(shown, /FIXTURE_LIFECYCLE_FIRST_OK/);
+  assert.match(shown, /FIXTURE_LIFECYCLE_NEXT_OK/);
+  const last = await ok([...cli, "output", shortId, "--last"]);
+  assert.match(last, /FIXTURE_LIFECYCLE_NEXT_OK/);
+  assert.doesNotMatch(last, /FIXTURE_LIFECYCLE_FIRST_OK/);
+  assert.match(await ok([...cli, "progress", shortId]), /FIXTURE_LIFECYCLE_NEXT_OK/);
+  assert.match(await ok([...cli, "peek", shortId, "--full", "--json"]), /FIXTURE_LIFECYCLE_FIRST/);
+  assert.doesNotMatch(await ok([...cli, "peek", shortId, "--limit", "1"]), /FIXTURE_LIFECYCLE_FIRST_OK/);
+  assert.equal((await listedThreads("--limit", "1")).length, 1);
+  assert.match(await ok([...cli, "jobs", "--all"]), /'jobs' is deprecated/);
+  const client = await ensureConnection(cwd, true);
+  try {
+    const external = (await thread(client)).thread.id;
+    const complete = waitForTurn(client, external);
+    await turn(client, external, "FIXTURE_DISCOVER");
+    assert.equal((await complete.wait()).status, "completed");
+    assert(!(await listedThreads("--all")).some(entry => entry.threadId === external), "External thread already in local index");
+    const discovered = await listedThreads("--discover", "--all");
+    assert(discovered.some(entry => entry.threadId === threadId));
+    assert(discovered.some(entry => entry.threadId === external), "Server-only thread was not discovered");
+  } finally { await client.close(); }
+}
+
+async function interrupt() {
+  const marker = "FIXTURE_GATE_INTERRUPT";
+  const running = command(run("--content-only", marker));
+  try {
+    await reachesModel(marker);
+    const entry = (await listedThreads("--all")).find(item => item.preview === marker);
+    assert(entry);
+    await ok([...cli, "kill", entry.shortId]);
+    const result = await running;
+    assert.equal(result.code, EXIT_CODES.interrupted, result.output);
+    assert.match(await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_AFTER_INTERRUPT")), /FIXTURE_AFTER_INTERRUPT_OK/);
+  } finally {
+    await releaseModel(marker);
+    await running;
+  }
+}
+
+async function review() {
+  const git = (...args: string[]) => ok(["git", ...args]);
+  await git("checkout", "-b", "fixture-base");
+  writeFileSync(join(cwd, "review.txt"), "fixture base\n");
+  await git("add", "review.txt");
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture base");
+  await git("checkout", "-b", "fixture-review");
+  writeFileSync(join(cwd, "review.txt"), "fixture change\n");
+  await git("add", "review.txt");
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture change");
+  const sha = (await git("rev-parse", "HEAD")).trim();
+  writeFileSync(join(cwd, "review.txt"), "fixture uncommitted change\n");
+  const reviewArgs = [...cli, "review", "--model", model, "--timeout", "20", "--content-only"];
+  for (const target of [["--base", "fixture-base"], ["--mode", "uncommitted"], ["--mode", "commit", "--ref", sha], ["FIXTURE_REVIEW_CUSTOM"]]) {
+    assert.match(await ok([...reviewArgs, ...target]), /FIXTURE_(?:CODEX|REVIEW_CUSTOM)_OK/);
+  }
+  for (const flag of [["--sandbox", "read-only"], ["--approval", "never"], ["--goal", "not a review"]]) {
+    const result = await command([...reviewArgs, ...flag]);
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.stderr, /review always|review cannot/);
+  }
+}
+
+async function followWatch() {
+  const markers = ["FIXTURE_GATE_WATCH_ONE", "FIXTURE_GATE_WATCH_TWO"];
+  const watch = Bun.spawn([...cli, "follow", "--watch"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 30000 });
+  let output = "";
+  const read = (async () => {
+    for await (const chunk of watch.stdout.pipeThrough(new TextDecoderStream())) output += chunk;
+  })();
+  try {
+    for (const marker of markers) {
+      const running = command(run("--detach", marker));
+      try { await reachesModel(marker); }
+      finally { await releaseModel(marker); }
+      const started = await running;
+      assert.equal(started.code, 0, started.output);
+      await until(() => output.includes(`${marker}_OK`) ? true : undefined, `watch to show ${marker}`);
+    }
+    assert.match(await ok([...cli, "follow"]), /FIXTURE_GATE_WATCH_TWO_OK/);
+    assert(output.indexOf(markers[0]) < output.indexOf(markers[1]), "Watch replayed the runs out of order");
+  } finally {
+    watch.kill();
+    await Promise.all([watch.exited, read]);
+  }
+}
+
+async function attention() {
+  const question = command([...cli, "ask", "--timeout", "15", "Fixture question text"]);
+  try {
+    const next = await ok([...cli, "next", "--timeout", "5"]);
+    assert.match(next, /Fixture question text/);
+    const id = next.match(/\bq[0-9a-f]+\b/)?.[0];
+    assert(id, next);
+    assert.match(await ok([...cli, "questions"]), /Fixture question text/);
+    assert.match(await ok([...cli, "questions", id]), /Fixture question text/);
+    await ok([...cli, "answer", id, "-"], {}, "Fixture answer text");
+    const resolved = await question;
+    assert.equal(resolved.code, 0, resolved.output);
+    assert.match(resolved.stdout, /Fixture answer text/);
+  } finally { await question; }
+  assert.match(await ok([...cli, "ask", "--timeout", "1", "Fixture unanswered question"]), /best judgment/i);
+  const marker = "FIXTURE_GATE_ATTENTION";
+  const running = command(run("--content-only", marker));
+  let idle: ReturnType<typeof command> | undefined;
+  try {
+    await reachesModel(marker);
+    idle = command([...cli, "next", "--timeout", "35"]);
+    const waiting = await command([...cli, "next", "--timeout", "1"]);
+    assert.equal(waiting.code, 3, waiting.output);
+  } finally {
+    await releaseModel(marker);
+    await running;
+  }
+  const settled = await idle;
+  assert.equal(settled.code, 10, settled.output);
 }
 
 async function broker() {
@@ -248,7 +391,7 @@ async function contract() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, broker, send, peer, "peer-default": () => peer(true), failures, held, contract,
+  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, send, peer, "peer-default": () => peer(true), failures, held, contract,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
