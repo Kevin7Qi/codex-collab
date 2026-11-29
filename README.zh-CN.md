@@ -27,7 +27,7 @@ codex-collab 是一个 [Claude Code 技能](https://docs.anthropic.com/en/docs/c
 
 ## 安装
 
-需要 [Bun](https://bun.sh/) >= 1.3.14 和 [Codex CLI](https://github.com/openai/codex)（`npm install -g @openai/codex`）并加入 PATH（Goal 模式、Guardian 与记忆隔离需要 Codex >= 0.142）。已在 Linux (Ubuntu 22.04)、macOS 与 Windows 10 上测试通过。
+需要 [Bun](https://bun.sh/) >= 1.3.14 和 [Codex CLI](https://github.com/openai/codex)（`npm install -g @openai/codex`）并加入 PATH（Goal 模式、Guardian 与记忆隔离需要 Codex >= 0.142）。已在 Linux、macOS 与 Windows 上测试通过。
 
 ```bash
 git clone https://github.com/Kevin7Qi/codex-collab.git
@@ -64,7 +64,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 - **Windows（`install.ps1`）**
   - Claude Code 技能 bundle：`%USERPROFILE%\.claude\skills\codex-collab\`
   - CLI shim：`%USERPROFILE%\.local\bin\`（`codex-collab.cmd` 与 `codex-collab`，自动加入 PATH）
-  - 由于 Windows 目前暂不支持跨会话消息，不会安装 Codex 侧技能与规则。
+  - Codex 侧技能：`%USERPROFILE%\.codex\skills\claude-collab\`（设置了 `$CODEX_HOME` 时遵循该路径）
+  - 可选 exec-policy 规则：`%USERPROFILE%\.codex\rules\codex-collab.rules`（设置了 `$CODEX_HOME` 时遵循该路径；用 `codex-collab config codex-rule on` 启用）
 
 完成后 Claude 会自动发现该技能，正在运行中的会话同样生效。唯一的例外是首次安装技能：若 `~/.claude/skills/` 此前并不存在，需重启一次 Claude Code，新目录才会被监听。
 

@@ -27,7 +27,7 @@ codex-collab is a [Claude Code skill](https://docs.anthropic.com/en/docs/claude-
 
 ## Installation
 
-Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux (Ubuntu 22.04), macOS, and Windows 10.
+Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux, macOS, and Windows.
 
 ```bash
 git clone https://github.com/Kevin7Qi/codex-collab.git
@@ -64,7 +64,8 @@ The installer builds a self-contained bundle plus a binary shim:
 - **Windows (`install.ps1`)**
   - Claude Code skill bundle: `%USERPROFILE%\.claude\skills\codex-collab\`
   - CLI shims: `%USERPROFILE%\.local\bin\` (`codex-collab.cmd` and `codex-collab`, added to your PATH)
-  - Codex-side skill and rule are omitted since peer messaging is currently not supported on Windows.
+  - Codex-side skill: `%USERPROFILE%\.codex\skills\claude-collab\` (follows `$CODEX_HOME`)
+  - Opt-in exec-policy rule: `%USERPROFILE%\.codex\rules\codex-collab.rules` (follows `$CODEX_HOME`; enable with `codex-collab config codex-rule on`)
 
 Claude discovers the skill automatically, including in a session that is already running. The exception is your first skill: if `~/.claude/skills/` did not exist before, restart Claude Code once so the new directory is watched.
 
