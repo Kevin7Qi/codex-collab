@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createConnection, createServer } from "node:net";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
-import { channelSocketPath, readHostClaim } from "../../src/claude-channel";
+import { channelSocketPath, openChannel, readHostClaim } from "../../src/claude-channel";
 import { buildEnvelope, parseEnvelope } from "../../src/claude-envelope";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
@@ -435,9 +435,16 @@ async function delivery() {
     }
     assert.match(await ok(argv("tasks", "--all", "--json"), env), new RegExp(id));
     assert(existsSync(socket), "Send did not publish a reusable thread address");
+    const original = statSync(socket);
+    const control = await openChannel(stateDir, cwd, other.CODEX_THREAD_ID, record.target, {
+      start: () => assert.fail("Expected the task's channel host to be running"),
+    });
+    assert(existsSync(control.socketPath), "The idle control address was not published");
     await ok(argv("config", "address-idle", "1"));
-    await Bun.sleep(2200);
-    assert(existsSync(socket), "The address expired despite a running task");
+    await until(() => !existsSync(control.socketPath) ? true : undefined, "the idle control address to expire during the running task");
+    const retained = existsSync(socket) && statSync(socket);
+    assert(retained && retained.ino === original.ino && retained.birthtimeMs === original.birthtimeMs,
+      "The host did not retain the original address during the expiry sweep");
     await releaseModel(marker);
     assert.match(await ok(argv("task", "wait", id, "--timeout", "15"), env), /FIXTURE_GATE_SEND_FILE_REPLY/);
     assert.match(await ok(argv("task", "result", id, "--json"), env), /FIXTURE_GATE_SEND_FILE_REPLY/);
