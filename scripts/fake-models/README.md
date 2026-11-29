@@ -40,7 +40,7 @@ bun run test:fake-models --install
 | `pruning` | Archive and permanent deletion where supported, preserving local state if the server has no delete method; clean removes stale, not current, artifacts. |
 | `update-release` | Local release check, skip and download refusal; on Unix also extract a fixture tarball and dispatch its inert installer without changing a real installation. |
 | `app-server-protocol` | **Scripted JSON-RPC, not the real Codex server.** Exercises a rejected turn, goal continuation and budget limit (exit 7), goal clear, approval and decline decisions, an unanswered approval, and Guardian denial listing/override. |
-| `real-approval` | Real Codex asks for approval of a harmless scripted tool action. No answer is sent; the run times out and exits 5. Reports whether the request JSON remains. |
+| `real-approval` | Real Codex asks for approval of a harmless scripted tool action. No answer is sent; the run times out, exits 5, and leaves no approval request files. |
 | `install-state` | Skill render and sync preview/apply, uninstall preview and record preservation, and explicit purge, all under the disposable HOME. |
 
 These are opt-in and do not run under `bun test` or `bun run test:ci`. The Claude messaging scenarios are skipped on Windows. The peer scenarios may normalize Linux process start times **only** in their isolated synthetic entries for checkouts that still write `ps` timestamps. The `peer` scenario pins `gpt-5.4` to cover direct function tools; with Responses Lite, Codex instead advertises `functions.exec` in an `additional_tools` input item and exposes `collab__consult` to that tool. The `SendMessage` rule leaves automatic spawning in `auto`; it covers this one scripted action, not the classifier.
