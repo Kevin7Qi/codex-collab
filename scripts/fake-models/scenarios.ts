@@ -8,8 +8,7 @@ import { readHostClaim, writeMessage } from "../../src/claude-channel";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { parseBackgroundId } from "../../src/claude-sessions";
 import { connectDirect, type AppServerClient } from "../../src/client";
-import { hooksRunIn } from "../../src/codex-hooks";
-import { wakeThread } from "../../src/codex-wake";
+import { hookRanIn } from "../../src/codex-hooks";
 import { EXIT_CODES } from "../../src/commands/shared";
 import { resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
@@ -189,13 +188,19 @@ async function shared() {
     await turn(attached, id, "FIXTURE_SHARED");
     assert.equal((await first.wait()).status, "completed");
     assert.match(logs(), /FIXTURE_SHARED_OK/);
-    assert(hooksRunIn(id), `Hook execution not recorded: ${JSON.stringify(hookResults)}`);
+    assert(hookRanIn(id), `Hook execution not recorded: ${JSON.stringify(hookResults)}`);
     assert.match(logs(), /"receivedSharedHookMail":true/, "The regular shared turn did not receive the mailbox message from the hook");
 
     const offset = logs().length;
     writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_SHARED_WAKE" });
     const woken = waitForTurn(attached, id, 25_000);
-    assert.deepEqual(await wakeThread(id), { woke: true, messages: 1 });
+    // Bun -e takes argv[1] from its first positional argument; use the CLI's hook identity.
+    const wake = await command([cli[0], "-e", `
+      const { wakeThread } = await import(process.argv[3]);
+      console.log(JSON.stringify(await wakeThread(process.argv[2])));
+    `, cli[1], id, join(import.meta.dir, "../../src/codex-wake.ts")]);
+    assert.equal(wake.code, 0, wake.output);
+    assert.deepEqual(JSON.parse(wake.stdout), { woke: true, messages: 1 });
     assert.equal((await woken.wait()).status, "completed");
     assert.match(logs().slice(offset), /FIXTURE_SHARED_WAKE_OK/);
   } finally {
