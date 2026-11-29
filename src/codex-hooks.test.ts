@@ -48,13 +48,17 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
     const script = Buffer.from(command.split(" ").at(-1)!, "base64").toString("utf16le");
     expect(script).toBe("& 'C:\\Program Files\\Bun\\bun.exe' 'C:\\my repo\\codex-collab\\src\\cli.ts' hook; exit $LASTEXITCODE");
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
+    const curly = hookCommand("C:\\Bun’s\\bun.exe", "C:\\‘codex-collab’‚‛\\cli.ts", "win32");
+    expect(Buffer.from(curly.split(" ").at(-1)!, "base64").toString("utf16le"))
+      .toBe("& 'C:\\Bun’’s\\bun.exe' 'C:\\‘‘codex-collab’’‚‚‛‛\\cli.ts' hook; exit $LASTEXITCODE");
+    expect(isOurHandler({ command: curly }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);
   });
 
   test.skipIf(process.platform !== "win32")("the Windows hook receives stdin and returns stdout from cmd and PowerShell", () => {
     const dir = dirname(fresh());
-    const file = join(dir, "hook fixture's script.ts");
+    const file = join(dir, "hook fixture's ‘curly’‚‛ script.ts");
     writeFileSync(file, 'console.log(await Bun.stdin.text());');
     const command = hookCommand(process.execPath, file);
     for (const [shell, args] of [
