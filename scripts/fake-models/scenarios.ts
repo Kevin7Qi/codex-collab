@@ -19,7 +19,7 @@ import { config, resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
 import { connectShared } from "../../src/shared-server";
-import { codexRulesInSync, codexSkillInstallDir, skillInstallDir } from "../../src/skill";
+import { codexRulesInSync } from "../../src/skill";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
 import { loadUpdateState, REPO_SLUG } from "../../src/update";
 import { toolCommand } from "./setup";
@@ -957,31 +957,42 @@ async function updateRelease() {
 }
 
 async function installState() {
-  const installed = join(skillInstallDir(), "SKILL.md");
-  mkdirSync(skillInstallDir(), { recursive: true });
+  const installHome = join(home, "install-home");
+  const codexHome = join(installHome, ".codex");
+  const dataDir = join(installHome, ".codex-collab");
+  const skillDir = join(installHome, ".claude", "skills", "codex-collab");
+  const env = {
+    HOME: installHome, USERPROFILE: installHome, APPDATA: installHome, LOCALAPPDATA: installHome,
+    XDG_CONFIG_HOME: installHome, XDG_DATA_HOME: installHome, XDG_CACHE_HOME: installHome,
+    CODEX_HOME: codexHome,
+  };
+  const runInstall = (...args: string[]) => command([...cli, ...args], env);
+  const install = (...args: string[]) => ok([...cli, ...args], env);
+  const installed = join(skillDir, "SKILL.md");
+  mkdirSync(skillDir, { recursive: true });
   writeFileSync(installed, "fixture stale skill\n");
-  const render = await ok([...cli, "skill", "render"]);
-  const codex = await ok([...cli, "skill", "render", "--codex"]);
+  const render = await install("skill", "render");
+  const codex = await install("skill", "render", "--codex");
   assert.notEqual(render, codex);
-  assert.match(await ok([...cli, "skill", "render", "--rules"]), /prefix_rule/);
-  const preview = await command([...cli, "skill", "sync"]);
+  assert.match(await install("skill", "render", "--rules"), /prefix_rule/);
+  const preview = await runInstall("skill", "sync");
   assert.equal(preview.code, 1, preview.output);
   assert.match(preview.output, /-fixture stale skill/);
   assert.equal(readFileSync(installed, "utf8"), "fixture stale skill\n");
-  await ok([...cli, "skill", "sync", "--yes"]);
+  await install("skill", "sync", "--yes");
   assert.equal(readFileSync(installed, "utf8"), render);
-  if (process.platform !== "win32") assert.equal(readFileSync(join(codexSkillInstallDir(), "SKILL.md"), "utf8"), codex);
-  assert.match(await ok([...cli, "skill", "sync"]), /already up to date/);
-  await ok([...cli, "config", "reasoning", "low"]);
-  const uninstall = await command([...cli, "uninstall"]);
+  if (process.platform !== "win32") assert.equal(readFileSync(join(codexHome, "skills", "claude-collab", "SKILL.md"), "utf8"), codex);
+  assert.match(await install("skill", "sync"), /already up to date/);
+  await install("config", "reasoning", "low");
+  const uninstall = await runInstall("uninstall");
   assert.equal(uninstall.code, 1, uninstall.output);
   assert.match(uninstall.stdout, /It removes:[\s\S]*Claude Code skill[\s\S]*These stay:/);
   assert(existsSync(installed));
-  assert.match(await ok([...cli, "uninstall", "--yes"]), /records stay/);
+  assert.match(await install("uninstall", "--yes"), /records stay/);
   assert(!existsSync(installed));
-  assert(existsSync(config.configFile));
-  assert.match(await ok([...cli, "uninstall", "--yes", "--purge"]), /is uninstalled/);
-  assert(!existsSync(config.dataDir));
+  assert(existsSync(join(dataDir, "config.json")));
+  assert.match(await install("uninstall", "--yes", "--purge"), /is uninstalled/);
+  assert(!existsSync(dataDir));
 }
 
 async function appServerProtocol() {
