@@ -51,39 +51,45 @@ function anthropic(body: RequestBody, log: (data: object) => void, gate: (marker
   const input = body.messages?.findLast(message => message.role === "user")?.content;
   const prompt = text(input);
   const result = Array.isArray(input) ? input.find(part => part.type === "tool_result") : undefined;
-  const incoming = prompt.match(/<cross-session-message[^>]* from-name="([^"]+)"[^>]*>\s*([\s\S]*?)<\/cross-session-message>/);
+  const incoming = Array.from(prompt.matchAll(/<cross-session-message[^>]* from-name="([^"]+)"[^>]*>\s*([\s\S]*?)<\/cross-session-message>/g), ([, from, content]) => {
+    const marker = fixtureMarkers(content)[0];
+    const reply = marker?.startsWith("FIXTURE_RESTART_") || marker?.startsWith("FIXTURE_GATE_SEND_") ? `${marker}_REPLY`
+      : content.includes("FIXTURE_SEND") ? "FIXTURE_MAILBOX_REPLY"
+      : content.startsWith("[consult]") ? "FIXTURE_CONSULT_ANSWER" : undefined;
+    return { from, content, marker, reply };
+  });
+  const reply = incoming.find(message => message.reply !== undefined);
+  const markers = incoming.flatMap(({ marker }) => marker ? [marker] : []);
   const peer = prompt.match(/FIXTURE_PEER(_DEFAULT)? (codex\([^\n)]+\))/);
   const topic = prompt.match(/(FIXTURE_TOPIC_(ALPHA|BETA)_(?:FIRST|NEXT)) (codex\([^\n)]+\))/);
-  const marker = fixtureMarkers(incoming?.[2] ?? "")[0];
-  const reply = marker?.startsWith("FIXTURE_RESTART_") || marker?.startsWith("FIXTURE_GATE_SEND_") ? `${marker}_REPLY`
-    : incoming?.[2].includes("FIXTURE_SEND") ? "FIXTURE_MAILBOX_REPLY"
-    : incoming?.[2].startsWith("[consult]") ? "FIXTURE_CONSULT_ANSWER" : undefined;
   const available = (name: string) => body.tools?.some(tool => tool.name === name);
   const call = (name: string, args: object) => ({ type: "tool_use" as const, id: id("toolu"), name, input: args });
   const say = (text: string) => ({ type: "text" as const, text });
   const block = result ? say(`Fixture tool returned: ${JSON.stringify(result.content)}`)
     : prompt.includes("FIXTURE_LIST") && available("ListAgents") ? call("ListAgents", {})
     : (peer || topic || reply) && available("SendMessage") ? call("SendMessage", {
-      to: reply ? incoming?.[1] : topic?.[3] ?? peer?.[2],
-      message: reply ?? (topic
+      to: reply?.from ?? topic?.[3] ?? peer?.[2],
+      message: reply?.reply ?? (topic
         ? `topic: fixture-${topic[2].toLowerCase()}\nmodel: gpt-5.4\neffort: low\nsandbox: read-only\n\n${topic[1]}`
         : peer?.[1] ? "FIXTURE_CONSULT_TASK" : "model: gpt-5.4\n\nFIXTURE_CONSULT_TASK"),
       summary: "Exercise the local peer fixture",
     })
-    : incoming?.[2].includes("FIXTURE_CODEX_REPLY") ? say("FIXTURE_CLAUDE_RECEIVED_CODEX_REPLY")
+    : incoming.some(message => message.content.includes("FIXTURE_CODEX_REPLY")) ? say("FIXTURE_CLAUDE_RECEIVED_CODEX_REPLY")
     : prompt.includes("Reply with the word OK and nothing else") ? say("OK")
     : say("FIXTURE_CLAUDE_OK");
   const usage = { input_tokens: 2, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
   const stop_reason = block.type === "tool_use" ? "tool_use" : "end_turn";
   const message = { id: id("msg"), type: "message", role: "assistant", model: body.model, content: [block], stop_reason, stop_sequence: null, usage };
-  const history = marker && body.messages?.filter(message => message.role === "user").slice(0, -1)
-    .flatMap(message => fixtureMarkers(text(message.content)));
-  log({ api: "messages", model: body.model, block, marker, history, ...(result ? { result } : {}) });
+  const history = markers.length > 0 ? body.messages?.filter(message => message.role === "user").slice(0, -1)
+    .flatMap(message => fixtureMarkers(text(message.content))) : undefined;
+  for (const marker of markers.length ? markers : [undefined]) {
+    log({ api: "messages", model: body.model, block, marker, history, ...(result ? { result } : {}) });
+  }
   if (!body.stream) return Response.json(message);
   return stream(async emit => {
-    if (marker?.startsWith("FIXTURE_GATE_") && !(await released(gate(marker)))) {
-      throw new Error(`Fixture gate ${marker} was not released`);
-    }
+    await Promise.all(markers.filter(marker => marker.startsWith("FIXTURE_GATE_")).map(async marker => {
+      if (!(await released(gate(marker)))) throw new Error(`Fixture gate ${marker} was not released`);
+    }));
     emit("message_start", { message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 0 } } });
     emit("content_block_start", { index: 0, content_block: block.type === "text" ? { ...block, text: "" } : { ...block, input: {} } });
     emit("content_block_delta", { index: 0, delta: block.type === "text" ? { type: "text_delta", text: block.text } : { type: "input_json_delta", partial_json: JSON.stringify(block.input) } });
