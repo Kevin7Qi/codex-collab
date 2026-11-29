@@ -19,10 +19,9 @@ import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpat
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { config, mailboxRoot } from "../config";
 import { codexHooksPath, forgetHookRuns, hooksAfterOurs, ourHooksPrint, removeCodexHooks } from "../codex-hooks";
-import { codexRulesInstallPath, codexSkillInstallDir, removeCodexRules, skillInstallDir } from "../skill";
+import { CODEX_SKILL_MARKER, codexRulesInstallPath, codexSkillInstallDir, ownsWindowsCodexSkill, removeCodexRules, skillInstallDir } from "../skill";
 import { listRuns } from "../threads";
 import { listTasks, settled } from "../claude-tasks";
 import { jobHasWorkInFlight, locateSpawnedSession, markSpawnedSessionStopped, readSpawnedSessions, stopSpawnedSession } from "../claude-sessions";
@@ -388,21 +387,6 @@ function installedFolder(name: string, dir: string, entries: string[]): Step {
       return left ? { said: `Removed ${name} from ${dir}; the folder stays, with files codex-collab did not put there.` } : null;
     },
   };
-}
-
-const CODEX_SKILL_MARKER = ".codex-collab-install.json";
-
-function ownsWindowsCodexSkill(dir: string): boolean {
-  const marker = join(dir, CODEX_SKILL_MARKER);
-  const path = join(dir, "SKILL.md");
-  try {
-    if (!lstatSync(dir).isDirectory() || !lstatSync(marker).isFile() || !lstatSync(path).isFile()) return false;
-    const record = JSON.parse(readFileSync(marker, "utf-8"));
-    return typeof record?.path === "string" && record.path.toLowerCase() === resolve(path).toLowerCase()
-      && record.sha256 === createHash("sha256").update(readFileSync(path)).digest("hex");
-  } catch {
-    return false;
-  }
 }
 
 /** The checkout a dev install runs from, which stays. */

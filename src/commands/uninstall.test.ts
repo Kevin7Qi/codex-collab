@@ -57,11 +57,13 @@ function makeHome(): Home {
   return { root, home, codexHome, temp, dataDir, workspace, env };
 }
 
-async function uninstall(h: Home, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(["bun", "run", CLI, "uninstall", ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function runCli(h: Home, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(["bun", "run", CLI, ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, stdout, stderr };
 }
+
+const uninstall = (h: Home, ...args: string[]) => runCli(h, "uninstall", ...args);
 
 /** The plan, and a check that everything it would remove is the test's. */
 async function plan(h: Home): Promise<string> {
@@ -267,6 +269,31 @@ describe("uninstall", () => {
     const done = await uninstall(h, "--yes");
     expect(done.code).toBe(0);
     expect(readFileSync(skill, "utf-8")).toBe(state === "edited" ? "my skill\n" : "codex skill\n");
+  });
+
+  test.skipIf(!windows).each(["missing", "owned", "unmarked", "edited"])("sync and uninstall respect ownership of a %s Windows Codex skill", async (state) => {
+    const h = makeHome();
+    install(h);
+    rmSync(join(h.dataDir, "config.json"));
+    const dir = join(h.codexHome, "skills", "claude-collab");
+    const skill = join(dir, "SKILL.md");
+    const marker = join(dir, ".codex-collab-install.json");
+    if (state === "missing") rmSync(dir, { recursive: true });
+    if (state === "unmarked") rmSync(marker);
+    if (state === "edited") writeFileSync(skill, "my skill\n");
+    const sync = await runCli(h, "skill", "sync", "--yes");
+    expect(sync.code).toBe(0);
+    expect(sync.stdout).toContain(`Updated ${skill}`);
+    const generated = readFileSync(skill, "utf-8");
+    expect(generated).toContain("name: claude-collab");
+    const done = await uninstall(h, "--yes");
+    expect(done.code).toBe(0);
+    if (state === "owned" || state === "missing") {
+      expect(existsSync(skill)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      expect(readFileSync(skill, "utf-8")).toBe(generated);
+    }
   });
 
   unixOnly("takes out a linked skill folder as a link, and leaves what it leads to", async () => {
