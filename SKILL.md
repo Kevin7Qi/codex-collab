@@ -140,7 +140,7 @@ The `--resume` flag accepts both ID formats:
 | Situation | Action |
 |-----------|--------|
 | Same project, new prompt | `codex-collab run --resume <id> "prompt"` |
-| Same project, want review | `codex-collab review` |
+| Same project, want review | `codex-collab review -d <project-path>` |
 | Different project | Start new thread |
 | Thread stuck / errored | `codex-collab kill <id>` then start new |
 
