@@ -95,8 +95,9 @@ function anthropic(body: RequestBody, log: (data: object) => void, gate: (marker
 
 function responses(body: RequestBody, log: (data: object) => void, brokerGate: Gate, gate: (marker: string) => Gate) {
   const input = typeof body.input === "string" ? [] : body.input ?? [];
-  const prompt = typeof body.input === "string" ? body.input : text(input.findLast(item => item.role === "user")?.content);
-  const returned = input.findLast(item => item.type === "function_call_output" || item.type === "custom_tool_call_output");
+  const userIndex = input.findLastIndex(item => item.role === "user");
+  const prompt = typeof body.input === "string" ? body.input : text(input[userIndex]?.content);
+  const returned = input.slice(userIndex + 1).findLast(item => item.type === "function_call_output" || item.type === "custom_tool_call_output");
   const additionalToolItems = input.filter(item => item.type === "additional_tools");
   const additionalTools = additionalToolItems.flatMap(item => item.tools ?? []);
   const tools = [...(body.tools ?? []), ...additionalTools];
@@ -111,18 +112,23 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: G
   const question = prompt.includes("FIXTURE_CONSULT_TASK") ? "FIXTURE_CONSULT_QUESTION?"
     : prompt.match(/\bCONTRACT-ARG-\d+\?/)?.[0];
   const args = JSON.stringify({ question });
-  const marker = fixtureMarkers(prompt)[0];
+  const promptMarkers = fixtureMarkers(prompt);
+  const marker = promptMarkers[0];
   const history = input.filter(item => item.role === "user").slice(0, -1)
     .flatMap(item => fixtureMarkers(text(item.content)));
   const part = { type: "output_text", text: returned ? `FIXTURE_CODEX_REPLY ${JSON.stringify(returned.output)}` : marker ? `${marker}_OK` : "FIXTURE_CODEX_OK", annotations: [] };
-  const item = question && !returned && consult
+  const approvalTool = marker === "FIXTURE_REAL_APPROVAL" && !returned && tools.find(tool => tool.name === "exec_command" || tool.name === "shell_command");
+  const approvalCommand = "printf fixture-approval";
+  const item = approvalTool
+    ? { id: id("fc"), type: "function_call" as const, call_id: id("call"), name: approvalTool.name, arguments: JSON.stringify({ [approvalTool.name === "exec_command" ? "cmd" : "command"]: approvalCommand, sandbox_permissions: "require_escalated", justification: "Test the approval prompt" }), status: "completed" }
+    : question && !returned && consult
     ? { id: id("fc"), type: "function_call" as const, call_id: id("call"), name: consult.name, ...(namespace ? { namespace: namespace.name } : {}), arguments: args, status: "completed" }
     : question && !returned && exec
     ? { id: id("ctc"), type: "custom_tool_call" as const, call_id: id("call"), name: exec.name, namespace: "functions", input: `text(await tools.collab__consult(${args}));`, status: "completed" }
     : { id: id("msg"), type: "message" as const, role: "assistant", status: "completed", content: [part] };
   const response = { id: id("resp"), object: "response", created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: "in_progress" };
   const usage = { input_tokens: 2, output_tokens: 3, total_tokens: 5, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
-  log({ api: "responses", model: body.model, effort: body.reasoning?.effort, marker, history, item,
+  log({ api: "responses", model: body.model, effort: body.reasoning?.effort, marker, promptMarkers, history, item,
     ...(question && !returned ? { consultRequest: true, hasAdditionalTools: additionalToolItems.length > 0 } : {}),
     ...(item.type === "custom_tool_call" ? { toolSource: additionalExec ? "additional_tools" : "tools" } : {}),
     ...(returned ? { returned: returned.output } : {}),
@@ -149,7 +155,7 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: G
       }
     }
     if (marker === "FIXTURE_DETACH") await Bun.sleep(1700);
-    if (marker?.startsWith("FIXTURE_GATE_") && !(await released(gate(marker)))) {
+    if (marker?.startsWith("FIXTURE_GATE_") && marker !== "FIXTURE_GATE_LIVE_PROGRESS" && !(await released(gate(marker)))) {
       return fail(`Fixture gate ${marker} was not released`);
     }
     const pos = { item_id: item.id, output_index: 0 };
@@ -165,6 +171,9 @@ function responses(body: RequestBody, log: (data: object) => void, brokerGate: G
       event("response.function_call_arguments.done", { ...pos, arguments: item.arguments });
     }
     event("response.output_item.done", { output_index: 0, item });
+    if (marker === "FIXTURE_GATE_LIVE_PROGRESS" && !(await released(gate(marker)))) {
+      return fail(`Fixture gate ${marker} was not released`);
+    }
     event("response.completed", { response: { ...response, status: "completed", output: [item], usage } });
   }, error => log({ error: String(error) }));
 }

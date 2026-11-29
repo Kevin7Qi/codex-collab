@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
+import { createConnection, createServer } from "node:net";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
 import { channelSocketPath, readHostClaim } from "../../src/claude-channel";
+import { buildEnvelope, parseEnvelope } from "../../src/claude-envelope";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
 import type { TaskRecord } from "../../src/claude-tasks";
 import { claudeTrusts } from "../../src/claude-trust";
-import { codexHooksInSync, hookCommand } from "../../src/codex-hooks";
+import { codexHooksInSync, hookCommand, hooksRunIn } from "../../src/codex-hooks";
 import { connectDirect, type AppServerClient } from "../../src/client";
 import { EXIT_CODES, getWorkspacePaths } from "../../src/commands/shared";
+import { readThreadLog } from "../../src/commands/threads";
 import { config, resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
+import { connectShared } from "../../src/shared-server";
 import { codexRulesInSync, codexSkillInstallDir, skillInstallDir } from "../../src/skill";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
 import { loadUpdateState, REPO_SLUG } from "../../src/update";
@@ -265,6 +269,77 @@ async function broker() {
   } finally { await a.close(); }
 }
 
+async function liveProgress() {
+  const marker = "FIXTURE_GATE_LIVE_PROGRESS";
+  const running = command(run(marker));
+  try {
+    await reachesModel(marker);
+    const active = (await listedThreads("--all")).find(entry => entry.preview === marker);
+    assert(active, "The gated run has no thread entry");
+    assert.equal(active.status, "running");
+    const { logsDir } = getWorkspacePaths(cwd);
+    await until(() => readThreadLog(stateDir, logsDir, active.shortId)?.includes(`${marker}_OK`) || undefined, "live output in the thread log");
+    const progress = await ok([...cli, "progress", active.shortId]);
+    assert.match(progress, /FIXTURE_GATE_LIVE_PROGRESS_OK/);
+    assert.doesNotMatch(progress, /Turn completed/);
+    const refused = await command(run("--resume", active.shortId, "FIXTURE_BUSY_RESUME"));
+    assert.equal(refused.code, EXIT_CODES.brokerBusy, refused.output);
+    assert.match(refused.output, /A turn is already running on this thread/);
+    assert.equal(modelEvent("FIXTURE_BUSY_RESUME"), undefined, "A refused run reached the model");
+  } finally {
+    await releaseModel(marker);
+    const finished = await running;
+    assert.equal(finished.code, 0, finished.output);
+    assert.match(finished.output, /FIXTURE_GATE_LIVE_PROGRESS_OK/);
+  }
+}
+
+async function steer() {
+  await stopBroker(stateDir);
+  const socketPath = join(home, "steer-real.sock");
+  const proc = Bun.spawn(toolCommand("codex", "app-server", "--listen", `unix://${socketPath}`),
+    { cwd, stdout: "ignore", stderr: "pipe" });
+  const stderr = new Response(proc.stderr).text();
+  let owner: AppServerClient | undefined;
+  const first = "FIXTURE_GATE_REAL_STEER";
+  const next = "FIXTURE_REAL_STEER_INPUT";
+  try {
+    await until(() => existsSync(socketPath) || undefined, "Codex's alternate Unix socket");
+    owner = await connectShared({ socketPath });
+    const { thread: { id } } = await thread(owner);
+    const done = waitForTurn(owner, id);
+    const started = await turn(owner, id, first) as { turn: { id: string } };
+    await reachesModel(first);
+    const env = {
+      CODEX_COLLAB_SERVER: "shared", CODEX_COLLAB_SERVER_SOCKET: socketPath,
+    };
+    const argv = [...cli, "run", "--resume", id, "--timeout", "12"];
+    const refused = await command([...argv, "--model", model, "FIXTURE_STEER_OVERRIDE"], env);
+    assert.equal(refused.code, EXIT_CODES.failed, refused.output);
+    assert.match(refused.output, /override cannot apply/);
+    assert.equal(modelEvent("FIXTURE_STEER_OVERRIDE"), undefined);
+    const result = await ok([...argv, next], env);
+    assert.match(result, /Joined the turn already running/);
+    assert.match(result, /FIXTURE_REAL_STEER_INPUT_OK/);
+    const completed = await done.wait();
+    assert.equal(completed.id, started.turn.id);
+    assert.equal(completed.status, "completed");
+    const read = await owner.request<{ thread: { turns: Array<{ id: string }> } }>("thread/read", { threadId: id, includeTurns: true });
+    assert.deepEqual(read.thread.turns.map(t => t.id), [started.turn.id]);
+    const received = await reachesModel(next);
+    assert(received.history.includes(first), "The owner turn did not receive the steered input");
+    assert(!received.history.includes("FIXTURE_STEER_OVERRIDE"), "The refused override prompt reached the thread");
+  } finally {
+    await releaseModel(first);
+    try { await stopBroker(stateDir); await owner?.close(); }
+    finally {
+      proc.kill();
+      await proc.exited;
+      appendFileSync(commandLog, await stderr);
+    }
+  }
+}
+
 async function sender() {
   const result = await ok(toolCommand("codex", "exec", "--json", "FIXTURE_SENDER"));
   const started = result.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line)).find(event => event.type === "thread.started");
@@ -379,6 +454,111 @@ async function delivery() {
   } finally {
     await releaseModel(marker);
     await ok(argv("config", "address-idle", "--unset"));
+  }
+}
+
+async function claudeRouting() {
+  claudeUsed = true;
+  const env = await sender();
+  const argv = (...args: string[]) => [...cli, "send", "--timeout", "20", ...args];
+  const alpha = "routing-alpha";
+  const beta = "routing-alphabet";
+  const active = (label: string) => readSpawnedSessions(stateDir).find(s => s.label === label && !s.stoppedAt);
+  const start = async (label: string, marker: string) => {
+    const output = await ok(argv("--new", "--name", label, marker), env);
+    const session = active(label);
+    const task = output.match(/\btask: ([0-9a-f]+)\b/)?.[1];
+    assert(session && task, output);
+    jobs.add(session.id);
+    return { session, task };
+  };
+  const first = await start(alpha, "FIXTURE_RESTART_ROUTING_FIRST");
+  try {
+    assert.match(await ok(argv("FIXTURE_RESTART_ROUTING_ONLY"), env), /the only Claude Code session/);
+    const next = await start(beta, "FIXTURE_RESTART_ROUTING_OTHER");
+    const implicit = await command(argv("FIXTURE_ROUTING_AMBIGUOUS_IMPLICIT"), env);
+    assert.equal(implicit.code, 1, implicit.output);
+    assert.match(implicit.output, /several|more than one/i);
+    const sharedPrefix = first.session.name.slice(0, first.session.name.indexOf(alpha) + alpha.length - 1);
+    assert(next.session.name.startsWith(sharedPrefix), "Fixture session names must share a prefix");
+    const prefix = await command(argv("--to", sharedPrefix, "FIXTURE_ROUTING_AMBIGUOUS_PREFIX"), env);
+    assert.equal(prefix.code, 1, prefix.output);
+    assert.match(prefix.output, /matches several sessions/);
+    assert.match(await ok(argv("--to", next.session.name.slice(0, -1), "FIXTURE_RESTART_ROUTING_PREFIX"), env), /FIXTURE_RESTART_ROUTING_PREFIX_REPLY/);
+    assert((await reachesModel("FIXTURE_RESTART_ROUTING_PREFIX")).history.includes("FIXTURE_RESTART_ROUTING_OTHER"));
+    const marker = "FIXTURE_GATE_SEND_BUSY";
+    await ok(argv("--to", first.session.name, "--no-wait", marker), env);
+    try {
+      await reachesModel(marker);
+      await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.pid === first.session.pid && s.status === "busy"), "Claude busy status");
+      const restart = await command(argv("--to", alpha, "--effort", "low", "FIXTURE_ROUTING_FORBIDDEN_RESTART"), env);
+      assert.equal(restart.code, 1, restart.output);
+      assert.match(restart.output, /cannot be restarted.*it is in a turn/);
+      const joined = await ok(argv("--to", first.task, "--no-wait", "FIXTURE_RESTART_ROUTING_JOIN"), env);
+      const id = joined.match(/\bas task ([0-9a-f]+)\b/)?.[1];
+      assert(id, joined);
+      const status = await command([...cli, "task", "status", id, "--json"], env);
+      assert.equal(status.code, 0, status.output);
+      const task = JSON.parse(status.stdout) as TaskRecord;
+      assert.equal(task.target.pid, first.session.pid);
+      assert.equal(task.joinedTurn, true);
+      await releaseModel(marker);
+      assert.match(await ok([...cli, "task", "wait", id, "--timeout", "15"], env), /FIXTURE_GATE_SEND_BUSY_REPLY/);
+      assert.equal(active(alpha)?.pid, first.session.pid);
+      assert.equal(active(beta)?.pid, next.session.pid);
+    } finally { await releaseModel(marker); }
+    const ownName = "fixture-user-owned";
+    const launched = await ok(claude("--bg", "-n", ownName, "--permission-mode", "default",
+      "--settings", '{"worktree":{"bgIsolation":"none"}}', "FIXTURE_ROUTING_USER_SESSION"));
+    const ownJob = parseBackgroundId(launched);
+    assert(ownJob, launched);
+    jobs.add(ownJob);
+    try {
+      const user = await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.name === ownName && s.status === "idle"), "user-owned Claude session");
+      assert.equal(user.spawned, null);
+      const attempt = await ok(argv("--to", ownName, "--model", "haiku", "FIXTURE_RESTART_ROUTING_USER"), env);
+      assert.match(attempt, /user's own session.*did not apply/);
+      assert.match(attempt, /FIXTURE_RESTART_ROUTING_USER_REPLY/);
+      const stop = await command([...cli, "peers", "stop", ownName]);
+      assert.equal(stop.code, 1, stop.output);
+      assert.match(stop.output, /not ours to stop/);
+      assert(listClaudeSessions({ cwd, stateDir }).some(s => s.name === ownName && s.pid === user.pid));
+    } finally { await ok(claude("stop", ownJob)); }
+  } finally {
+    for (const label of [alpha, beta]) if (active(label)) await ok([...cli, "peers", "stop", label]);
+  }
+}
+
+async function hookWake() {
+  const first = "FIXTURE_HOOK_WAKE_THREAD";
+  await ok(run(first));
+  const owned = (await listedThreads("--all")).find(entry => entry.preview === first);
+  assert(owned, "The private thread was not recorded");
+  await ok([...cli, "config", "codex-hook", "on"]);
+  try {
+    await stopBroker(stateDir);
+    assert.equal(hooksRunIn(owned.threadId), false);
+    const prompt = "FIXTURE_HOOK_WAKE_EXEC";
+    assert.match(await ok(toolCommand("codex", "exec", "resume", "--json", "--dangerously-bypass-hook-trust", owned.threadId, prompt)), /FIXTURE_HOOK_WAKE_EXEC_OK/);
+    assert(hooksRunIn(owned.threadId), "Real Codex did not record execution of the installed hook");
+    await ok([...cli, "config", "codex-wake", "on"]);
+    claudeUsed = true;
+    const env = { CODEX_THREAD_ID: owned.threadId, CODEX_COLLAB_SERVER: "private" };
+    const marker = "FIXTURE_RESTART_WAKE_MAIL";
+    const sent = await ok([...cli, "send", "--new", "--name", "hook-wake", "--no-wait", marker], env);
+    const id = sent.match(/\bas task ([0-9a-f]+)\b/)?.[1];
+    assert(id, sent);
+    const status = await command([...cli, "task", "status", id, "--json"], env);
+    assert.equal(status.code, 0, status.output);
+    const task = JSON.parse(status.stdout) as TaskRecord;
+    if (task.target.spawned?.id) jobs.add(task.target.spawned.id);
+    const reply = await until(() => modelEvent(marker, "responses"), "private wake model request");
+    assert(reply.promptMarkers.includes(`${marker}_REPLY`), "The wake prompt did not contain the actual Claude reply");
+    assert(reply.history.includes(first) && reply.history.includes(prompt), "The wake did not resume the private thread");
+    assert.match(await ok([...cli, "follow", owned.shortId]), new RegExp(`${marker}_OK`));
+  } finally {
+    await ok([...cli, "config", "codex-wake", "--unset"]);
+    await ok([...cli, "config", "codex-hook", "--unset"]);
   }
 }
 
@@ -533,6 +713,65 @@ async function failures() {
   const timeout = await command(run("--timeout", "1", "FIXTURE_TIMEOUT"));
   assert.equal(timeout.code, EXIT_CODES.timeout, timeout.output);
   assert.match(timeout.output, /timed out/i);
+}
+
+async function consultIsolation() {
+  const front = join(stateDir, "peer.sock");
+  const sender = async (name: string) => {
+    const socket = join(home, `${name}.sock`);
+    const registry = join(sessionsDir(), `${name}.json`);
+    const inbox: NonNullable<ReturnType<typeof parseEnvelope>>[] = [];
+    const server = createServer(conn => {
+      conn.setEncoding("utf8");
+      let buffer = "";
+      conn.on("data", data => { buffer += data; });
+      conn.on("end", () => {
+        for (const line of buffer.trim().split("\n")) {
+          const message = parseEnvelope(line);
+          if (message) inbox.push(message);
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
+    mkdirSync(sessionsDir(), { recursive: true });
+    writeFileSync(registry, JSON.stringify({ pid: process.pid, messagingSocketPath: socket }));
+    const say = (text: string, to = front) => new Promise<void>((resolve, reject) => {
+      const conn = createConnection(to, () => conn.end(buildEnvelope({ text, ourSocketPath: socket, ourName: name }), resolve));
+      conn.once("error", reject);
+    });
+    const wait = (text: RegExp, after = 0) => until(() => inbox.slice(after).find(msg => text.test(msg.text)), `${name} to receive ${text}`);
+    return { inbox, say, wait, close: () => { server.close(); rmSync(registry, { force: true }); } };
+  };
+  await ok([...cli, "peer", "up"]);
+  const origin = await sender("consult-origin");
+  const unrelated = await sender("consult-unrelated");
+  try {
+    const start = (topic: string, timeout: number) => origin.say(`topic: ${topic}\nmodel: ${model}\ntimeout: ${timeout}\n\nFIXTURE_CONSULT_TASK`);
+    await start("isolation-answered", 20);
+    const question = await origin.wait(/^\[consult\] FIXTURE_CONSULT_QUESTION/);
+    await unrelated.say("FIXTURE_UNRELATED_CONSULT_MESSAGE", question.replyPath);
+    await origin.say("FIXTURE_EXPECTED_CONSULT_ANSWER", question.replyPath);
+    await until(() => logs().split("\n").filter(Boolean).map(line => JSON.parse(line)).find(event =>
+      JSON.stringify(event.returned ?? "").includes("FIXTURE_EXPECTED_CONSULT_ANSWER")), "the expected sender's answer to reach Codex");
+    await unrelated.wait(/FIXTURE_EXPECTED_CONSULT_ANSWER|FIXTURE_UNRELATED_CONSULT_MESSAGE_OK/);
+    assert(!logs().split("\n").filter(line => line.includes('"returned"')).some(line => {
+      const event = JSON.parse(line);
+      return JSON.stringify(event.returned ?? "").includes("FIXTURE_UNRELATED_CONSULT_MESSAGE");
+    }), "The other sender's message resolved the consult");
+
+    const after = origin.inbox.length;
+    await start("isolation-unanswered", 3);
+    const waiting = await origin.wait(/^\[consult\] FIXTURE_CONSULT_QUESTION/, after);
+    await origin.wait(/3-second limit/, after);
+    await origin.say("FIXTURE_LATE_CONSULT_MESSAGE", waiting.replyPath);
+    const late = await reachesModel("FIXTURE_LATE_CONSULT_MESSAGE");
+    assert.equal(late.returned, undefined, "The late message appeared in a consult tool result");
+    assert(late.history.includes("FIXTURE_CONSULT_TASK"), "The late message did not continue the original thread");
+    await origin.wait(/FIXTURE_LATE_CONSULT_MESSAGE_OK/, after);
+  } finally {
+    unrelated.close();
+    origin.close();
+  }
 }
 
 async function held() {
@@ -768,8 +1007,15 @@ async function appServerProtocol() {
       } finally { await pending; }
     }
     const timeout = await command(rpcRun("--approval", "on-request", "--timeout", "2", "FIXTURE_RPC_APPROVAL_TIMEOUT"), env);
-    assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
     assert.match(timeout.output, /APPROVAL NEEDED/);
+    assert.match(timeout.output, /Turn timed out after 2s/);
+    if (timeout.code === EXIT_CODES.timeout) {
+      assert.match(timeout.output, /Approval .* cancelled/);
+      assert.deepEqual(readdirSync(approvalsDir), []);
+      console.log("  Scripted approval was cancelled before the CLI finalized (exit 3)");
+    } else {
+      assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
+    }
     if (readdirSync(approvalsDir).length > 0) {
       console.log("  Timed-out approval left a stale request file (exit 5 still returned)");
     }
@@ -781,9 +1027,19 @@ async function appServerProtocol() {
   } finally { await stopBroker(rpcState); }
 }
 
+async function realApproval() {
+  const { approvalsDir } = getWorkspacePaths(cwd);
+  const pending = await command(run("--approval", "on-request", "--timeout", "2", "FIXTURE_REAL_APPROVAL"));
+  assert.equal(pending.code, EXIT_CODES.approvalPending, pending.output);
+  assert.match(pending.output, /APPROVAL NEEDED/);
+  assert.match(pending.output, /Turn timed out after 2s/);
+  const leftovers = readdirSync(approvalsDir);
+  console.log(`  Real Codex approval timeout left ${leftovers.length} request file(s): ${leftovers.join(", ")}`);
+}
+
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
-  admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "install-state": installState,
+  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
+  "live-progress": liveProgress, steer, "hook-wake": hookWake, "consult-isolation": consultIsolation, admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "real-approval": realApproval, "install-state": installState,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -793,7 +1049,11 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { 
 try {
   for (const [name, scenario] of Object.entries(scenarios)) {
     if (interrupted || (selected && selected !== name)) continue;
-    if (process.platform === "win32" && ["send", "claude-sessions", "delivery", "claude-trust", "delivery-settings", "peer", "peer-default", "peer-topics"].includes(name)) {
+    if (process.platform === "win32" && name === "steer") {
+      console.log(`SKIP ${name} (shared app-server sockets unavailable on Windows)`);
+      continue;
+    }
+    if (process.platform === "win32" && ["send", "claude-sessions", "claude-routing", "hook-wake", "delivery", "claude-trust", "delivery-settings", "peer", "peer-default", "peer-topics", "consult-isolation"].includes(name)) {
       console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
       continue;
     }
