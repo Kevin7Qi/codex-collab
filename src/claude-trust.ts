@@ -10,7 +10,7 @@
 
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from "node:path";
 
 /** What `config spawn-trust` takes. */
 export const SPAWN_TRUST_SETTINGS = ["off", "codex"] as const;
@@ -78,13 +78,30 @@ export function codexTrust(folder: string, file = codexConfigFile()): "trusted" 
     return undefined;
   }
   const main = mainWorktreeRoot(folder);
-  for (const key of main ? [folder, main] : [folder]) {
-    const entry = projects[key];
-    if (!entry || typeof entry !== "object") continue;
-    const level = (entry as Record<string, unknown>).trust_level;
-    if (level === "trusted" || level === "untrusted") return level;
+  for (const dir of main ? [folder, main] : [folder]) {
+    let keys = [dir];
+    if (process.platform === "win32") {
+      try { keys.unshift(realpathSync(dir)); } catch { /* no canonical path */ }
+      keys = keys.map(asciiLowercase);
+    }
+    for (const key of keys) {
+      const entry = projects[key] ?? (process.platform === "win32"
+        ? projects[Object.keys(projects).sort().find(candidate => asciiLowercase(candidate) === key) ?? ""]
+        : undefined);
+      if (!entry || typeof entry !== "object") continue;
+      const level = (entry as Record<string, unknown>).trust_level;
+      if (level === "trusted" || level === "untrusted") return level;
+    }
   }
   return undefined;
+}
+
+function asciiLowercase(path: string): string {
+  return path.replace(/[A-Z]/g, char => char.toLowerCase());
+}
+
+function claudeProjectKey(path: string): string {
+  return process.platform === "win32" ? path.replaceAll("\\", "/") : path;
 }
 
 function readClaudeProjects(file: string): Record<string, unknown> | undefined {
@@ -104,7 +121,7 @@ function readClaudeProjects(file: string): Record<string, unknown> | undefined {
 export function claudeTrusts(folder: string, file = claudeConfigFile()): boolean | undefined {
   const projects = readClaudeProjects(file);
   if (!projects) return undefined;
-  const trusted = (key: string) => (projects[key] as Record<string, unknown> | undefined)?.hasTrustDialogAccepted === true;
+  const trusted = (dir: string) => (projects[claudeProjectKey(dir)] as Record<string, unknown> | undefined)?.hasTrustDialogAccepted === true;
   const repo = repoRootOf(folder);
   for (let dir = folder; ; dir = dirname(dir)) {
     if (trusted(dir)) return true;
@@ -191,8 +208,9 @@ export async function trustInClaudeCode(folder: string, file = claudeConfigFile(
     }
     if (!config || typeof config !== "object" || Array.isArray(config)) throw new Error(`${file} does not hold an object, so it was left as it is`);
     const projects = config.projects && typeof config.projects === "object" ? config.projects as Record<string, Record<string, unknown>> : {};
-    if (projects[folder]?.hasTrustDialogAccepted === true) return false;
-    config.projects = { ...projects, [folder]: { ...projects[folder], hasTrustDialogAccepted: true } };
+    const key = claudeProjectKey(folder);
+    if (projects[key]?.hasTrustDialogAccepted === true) return false;
+    config.projects = { ...projects, [key]: { ...projects[key], hasTrustDialogAccepted: true } };
     const tmp = `${target}.tmp.${process.pid}.${Date.now()}`;
     try {
       // Private from the start: the file holds the account's details, and
@@ -224,6 +242,10 @@ export function realHome(): string {
  *  home directory one interactive session at a time and never keeps that,
  *  so no trust is carried over to either. */
 export function trustReachesHome(folder: string, home = realHome()): boolean {
+  if (process.platform === "win32") {
+    folder = asciiLowercase(win32.normalize(folder));
+    home = asciiLowercase(win32.normalize(home));
+  }
   return folder === home || home.startsWith(folder.endsWith(sep) ? folder : folder + sep);
 }
 
