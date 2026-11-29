@@ -156,8 +156,10 @@ describe.skipIf(!ENABLED)("codex app-server contracts", () => {
     try {
       let sawPlaintext = false;
       client.onRequest("item/tool/call", (params: unknown) => {
-        const p = params as { arguments?: unknown };
-        sawPlaintext = JSON.stringify(p?.arguments ?? "").includes(MARK);
+        // The callback is the contract, whether the model calls the function
+        // directly or reaches it through the Responses Lite exec tool.
+        const p = params as { tool?: string; arguments?: { question?: string } } | null;
+        if (p?.tool === "consult" && typeof p.arguments?.question === "string" && p.arguments.question.includes(MARK)) sawPlaintext = true;
         return { contentItems: [{ type: "inputText", text: ANSWER }], success: true };
       });
       const start = await client.request("thread/start", {
@@ -417,8 +419,11 @@ describe.skipIf(!ENABLED || registryBlocked !== null)("claude background-session
       // Settled: nothing it holds is work.
       expect(jobState(id)?.tempo).not.toBe("active");
       expect(jobHasWorkInFlight(id)).toBe(false);
-      // The turn ended on the error, with the API's status and reason.
-      expect(turnEndedOnError(sessionId)).toEqual(expect.objectContaining({ status: 404, reason: "model_not_found" }));
+      // The turn ended on the error, with the API's status and reason. The
+      // job can read failed a moment before the error is in the transcript,
+      // so wait for it as codex-collab does (it polls).
+      const ended = await until(() => turnEndedOnError(sessionId), 15_000, "the API error to be in the transcript");
+      expect(ended).toEqual(expect.objectContaining({ status: 404, reason: "model_not_found" }));
       // Claude Code made that reply up; it names no model the session ran on.
       expect(ranOn(sessionId)).toBeNull();
     } finally {

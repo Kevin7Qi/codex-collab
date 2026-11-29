@@ -18,6 +18,8 @@ import { spawnedSessionName } from "../claude-sessions";
 import { choiceNotAppliedNote, composeMessage, nextExpiryLook, senderName, splitTarget, sweepDeadReceivers, watchForBlocked, watchForLost, watchForStalledTurn } from "./send";
 import { formatSessions, unverifiedNotice, whereItLives } from "./peers";
 import { channelName, writeMessage } from "../claude-channel";
+import { createRun, registerThread } from "../threads";
+import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
 import type { TaskRecord } from "../claude-tasks";
 import { buildRegistryEntry, procStartOf, workspaceSuffix } from "../claude-registry";
@@ -397,6 +399,26 @@ function taskIdOf(stdout: string): string {
   return m[1];
 }
 
+/** What a channel host said it did, and the task it should have seen, for
+ *  a failure that only shows on a CI runner: the host's log is the one
+ *  place that says why an address was closed. */
+function hostEvidence(taskId: string): string {
+  const root = join(TEST_HOME, ".codex-collab", "workspaces");
+  const out: string[] = [];
+  try {
+    for (const d of readdirSync(root)) {
+      if (!existsSync(join(root, d, "tasks", `${taskId}.json`))) continue;
+      const log = join(root, d, "channels", "host.log");
+      out.push(`host.log of ${d}:`, existsSync(log) ? readFileSync(log, "utf-8").split("\n").slice(-40).join("\n") : "(none)");
+      const tasks = readdirSync(join(root, d, "tasks"));
+      // A record being written shows as `<id>.json.tmp-<pid>`; receivers keep their logs here too.
+      out.push(`tasks directory: ${tasks.length} entries; not records: ${tasks.filter((f) => !/^[0-9a-f]{8}\.json$/.test(f)).join(", ") || "none"}`);
+    }
+  } catch (e) { out.push(`could not read the state: ${e instanceof Error ? e.message : String(e)}`); }
+  out.push(`task ${taskId} at ${new Date().toISOString()}: ${JSON.stringify(taskRecord(taskId))}`);
+  return out.join("\n");
+}
+
 /** The CLI's task records, under the test HOME. */
 function taskRecord(id: string): Record<string, unknown> | null {
   const root = join(TEST_HOME, ".codex-collab", "workspaces");
@@ -508,7 +530,7 @@ afterEach(() => {
   fakes = [];
   for (const s of sleepers) { try { s.kill(); } catch { /* gone */ } }
   sleepers.length = 0;
-  for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+  for (const f of readdirSync(REGISTRY)) rmSync(join(REGISTRY, f), { force: true });
   // A test that ran the hook leaves its note that Codex runs it in THREAD,
   // which would change what `send` tells the next test's Codex.
   rmSync(HOOK_RUNS, { recursive: true, force: true });
@@ -3329,6 +3351,67 @@ describeUnix("a Codex thread's address", () => {
     }
   });
 
+  test("with codex-wake on, a second reply that comes while a thread of our own is being resumed starts no second run: the hooks hand it over", async () => {
+    // No shared app-server: the thread is one `run` has had a turn on, so
+    // the host resumes it as a detached run, by the CLI it was started
+    // from. Here that is a stand-in which is the CLI for everything but
+    // `run`: there it notes what it was given, and is slow to start.
+    rmSync(join(TEST_HOME, ".codex", "app-server-control"), { recursive: true, force: true });
+    const host = hostState();
+    if (host) {
+      try { process.kill(host.pid, "SIGTERM"); } catch { /* gone */ }
+      await waitFor(() => hostState() === null, 5000);
+    }
+    const resumed = join(TEST_HOME, `resumed-${THREAD}.jsonl`);
+    const standIn = join(TEST_HOME, `wake-cli-${THREAD}.ts`);
+    writeFileSync(standIn, `import { appendFileSync } from "node:fs";
+if (process.argv[2] === "run") {
+  const text = await Bun.stdin.text();
+  appendFileSync(${JSON.stringify(resumed)}, JSON.stringify({ args: process.argv.slice(2), text }) + "\\n");
+  await new Promise((r) => setTimeout(r, 3000));
+} else {
+  await import(${JSON.stringify(CLI)});
+}
+`);
+    const runs = (): Array<{ args: string[]; text: string }> => {
+      try { return readFileSync(resumed, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+    };
+    const restore = hooksRunning({ "codex-wake": "on" });
+    try {
+      const fake = startFake("twice-claude", { reply: null });
+      registerFake(fake);
+      const sent = spawnSync("bun", ["run", standIn, "send", "long job", "--no-wait"], { cwd: WS, env: cliEnv({}), encoding: "utf-8" });
+      expect(sent.status).toBe(0);
+      await got(fake, 1);
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      const state = readdirSync(root).map((d) => join(root, d)).find((d) => existsSync(join(d, "channels", THREAD)))!;
+      const shortId = registerThread(state, THREAD, { cwd: WS });
+      createRun(state, {
+        runId: "run-1", threadId: THREAD, shortId, kind: "task", phase: null, status: "completed", pid: null,
+        sessionId: null, logFile: "logs/x.log", logOffset: 0, prompt: "p", model: null,
+        startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), elapsed: null,
+        output: null, filesChanged: null, commandsRun: null, error: null,
+      } as RunRecord);
+      speak(fake, fake.received[0].replyPath, "the first reply");
+      await waitFor(() => runs().length === 1, 10_000);
+      // The run is starting: the second reply lands now.
+      speak(fake, fake.received[0].replyPath, "the second reply");
+      await waitFor(() => inboxTexts().includes("the second reply"));
+      // Past the host's wait before a wake, and the stand-in's start.
+      await new Promise((r) => setTimeout(r, 6000));
+      expect(runs()).toHaveLength(1);
+      expect(runs()[0].args).toEqual(["run", "-", "--resume", shortId, "--detach"]);
+      expect(runs()[0].text).toContain("the first reply");
+      expect(runs()[0].text).not.toContain("the second reply");
+      // The second is the hooks' to hand over, once; the first was handed over.
+      const hooked = spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+      expect(hooked.stdout).toContain("the second reply");
+      expect(hooked.stdout).not.toContain("the first reply");
+    } finally {
+      restore();
+    }
+  });
+
   test.skipIf(process.platform === "win32")("a host started again under another TMPDIR listens where the thread's address always has, which is where Claude replies", async () => {
     // Short temp roots of their own: a socket path has a ~104-byte ceiling.
     const [a, b] = [mkdtempSync("/tmp/cca-"), mkdtempSync("/tmp/ccb-")];
@@ -3391,6 +3474,7 @@ describeUnix("a Codex thread's address", () => {
       writeConfig({ "address-idle": 1 });
       // Past the idle limit twice over, between two of the receiver's asks.
       await new Promise((r) => setTimeout(r, 2500));
+      if (!existsSync(socket)) console.error(hostEvidence(id));
       expect(existsSync(socket)).toBe(true);
       speak(slow, socket, "still here");
       await waitFor(() => taskRecord(id)?.status === "replied", 10_000);
