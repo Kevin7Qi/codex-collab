@@ -399,6 +399,26 @@ function taskIdOf(stdout: string): string {
   return m[1];
 }
 
+/** What a channel host said it did, and the task it should have seen, for
+ *  a failure that only shows on a CI runner: the host's log is the one
+ *  place that says why an address was closed. */
+function hostEvidence(taskId: string): string {
+  const root = join(TEST_HOME, ".codex-collab", "workspaces");
+  const out: string[] = [];
+  try {
+    for (const d of readdirSync(root)) {
+      if (!existsSync(join(root, d, "tasks", `${taskId}.json`))) continue;
+      const log = join(root, d, "channels", "host.log");
+      out.push(`host.log of ${d}:`, existsSync(log) ? readFileSync(log, "utf-8").split("\n").slice(-40).join("\n") : "(none)");
+      const tasks = readdirSync(join(root, d, "tasks"));
+      // A record being written shows as `<id>.json.tmp-<pid>`; receivers keep their logs here too.
+      out.push(`tasks directory: ${tasks.length} entries; not records: ${tasks.filter((f) => !/^[0-9a-f]{8}\.json$/.test(f)).join(", ") || "none"}`);
+    }
+  } catch (e) { out.push(`could not read the state: ${e instanceof Error ? e.message : String(e)}`); }
+  out.push(`task ${taskId} at ${new Date().toISOString()}: ${JSON.stringify(taskRecord(taskId))}`);
+  return out.join("\n");
+}
+
 /** The CLI's task records, under the test HOME. */
 function taskRecord(id: string): Record<string, unknown> | null {
   const root = join(TEST_HOME, ".codex-collab", "workspaces");
@@ -3454,6 +3474,7 @@ if (process.argv[2] === "run") {
       writeConfig({ "address-idle": 1 });
       // Past the idle limit twice over, between two of the receiver's asks.
       await new Promise((r) => setTimeout(r, 2500));
+      if (!existsSync(socket)) console.error(hostEvidence(id));
       expect(existsSync(socket)).toBe(true);
       speak(slow, socket, "still here");
       await waitFor(() => taskRecord(id)?.status === "replied", 10_000);
