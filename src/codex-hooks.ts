@@ -81,7 +81,8 @@ export function stableCliPath(cli: string = process.argv[1], links: Array<string
   return cli;
 }
 
-const POWERSHELL_ARGS = " -NoProfile -NonInteractive -EncodedCommand ";
+const WINDOWS_HOOK_PREFIX = /^[a-z]:\\[\w.\\-]+\\cmd\.exe \/d \/c echo --% >nul & /i;
+const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)" "([^"%!\r\n]+)" hook$/;
 
 /** The command each hook runs: Bun and this CLI by absolute path, since a
  *  hook the Codex app starts on macOS has a PATH with neither. */
@@ -90,11 +91,11 @@ export function hookCommand(bun: string = process.execPath, cli: string = stable
     if (/["%!\r\n]/.test(bun) || /["%!\r\n]/.test(cli)) {
       throw new Error("Codex hook paths cannot contain cmd.exe expansion characters (quotes, %, or !)");
     }
-    const powershell = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    if (!/^[a-z]:\\[\w.\\-]+$/i.test(powershell)) throw new Error("Cannot safely invoke PowerShell from the Windows system directory");
-    const quote = (path: string) => `'${path.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
-    const script = `& ${quote(bun)} ${quote(cli)} hook; exit $LASTEXITCODE`;
-    return powershell + POWERSHELL_ARGS + Buffer.from(script, "utf16le").toString("base64");
+    const cmd = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+    if (!/^[a-z]:\\[\w.\\-]+$/i.test(cmd)) throw new Error("Cannot safely invoke cmd.exe from the Windows system directory");
+    // PowerShell passes everything after --% to cmd literally. In cmd, the
+    // outer shell runs Bun after the silenced echo instead.
+    return `${cmd} /d /c echo --% >nul & "${bun}" "${cli}" hook`;
   }
   return `${shQuote(bun)} ${shQuote(cli)} hook`;
 }
@@ -112,14 +113,20 @@ export function isOurHandler(h: unknown, current: string = currentHookCommand())
   const command = (h as { command?: unknown } | null)?.command;
   if (typeof command !== "string") return false;
   if (current && command === current) return true;
+  const activeWindowsPaths = WINDOWS_HOOK_PATHS.exec(current.replace(WINDOWS_HOOK_PREFIX, ""));
+  const matchesWindows = (bun: string, cli: string) =>
+    (activeWindowsPaths?.[1] === bun && activeWindowsPaths[2] === cli) || /codex-collab/.test(cli);
   const powershell = /^[a-z]:\\[\w.\\-]+\\powershell\.exe -NoProfile -NonInteractive -EncodedCommand ([a-z0-9+/]+={0,2})$/i.exec(command);
   if (powershell) {
     const script = Buffer.from(powershell[1], "base64").toString("utf16le");
     const quoted = "(?:[^'‘’‚‛]|''|‘‘|’’|‚‚|‛‛)+";
-    const match = new RegExp(`^& '${quoted}' '(${quoted})' hook; exit \\$LASTEXITCODE$`).exec(script);
-    return !!match && /codex-collab/.test(match[1]);
+    const match = new RegExp(`^& '(${quoted})' '(${quoted})' hook; exit \\$LASTEXITCODE$`).exec(script);
+    const unquote = (path: string) => path.replace(/(['‘’‚‛])\1/g, "$1");
+    return !!match && matchesWindows(unquote(match[1]), unquote(match[2]));
   }
-  const m = /^'(?:[^']|'\\'')+' '((?:[^']|'\\'')+)' hook$/.exec(command) ?? /^"[^"%!\r\n]+" "([^"%!\r\n]+)" hook$/.exec(command);
+  const windowsPaths = WINDOWS_HOOK_PATHS.exec(command.replace(WINDOWS_HOOK_PREFIX, ""));
+  if (windowsPaths) return matchesWindows(windowsPaths[1], windowsPaths[2]);
+  const m = /^'(?:[^']|'\\'')+' '((?:[^']|'\\'')+)' hook$/.exec(command);
   return !!m && /codex-collab/.test(m[1]);
 }
 

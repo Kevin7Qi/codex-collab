@@ -5,7 +5,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HOOK_CONTEXT_LIMIT, HOOK_TIMEOUT_SEC, RECENT_HOOK_RUN_MS, codexHooksInSync, forgetHookRuns, hookCommand, hooksAfterOurs, hooksRunIn, installCodexHooks, isOurHandler, lastHookRun, noteHookRan, removeCodexHooks, restoreCodexHooks, snapshotCodexHooks, stableCliPath } from "./codex-hooks";
@@ -43,29 +43,39 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
     expect(isOurHandler({ command: other }, other)).toBe(true);
   });
 
-  test("Windows hooks invoke Bun through PowerShell and recognize prior installs", () => {
+  test("Windows hooks invoke Bun without PowerShell and recognize prior installs", () => {
     const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
-    const script = Buffer.from(command.split(" ").at(-1)!, "base64").toString("utf16le");
-    expect(script).toBe("& 'C:\\Program Files\\Bun\\bun.exe' 'C:\\my repo\\codex-collab\\src\\cli.ts' hook; exit $LASTEXITCODE");
+    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
-    const curly = hookCommand("C:\\Bun’s\\bun.exe", "C:\\‘codex-collab’‚‛\\cli.ts", "win32");
-    expect(Buffer.from(curly.split(" ").at(-1)!, "base64").toString("utf16le"))
-      .toBe("& 'C:\\Bun’’s\\bun.exe' 'C:\\‘‘codex-collab’’‚‚‛‛\\cli.ts' hook; exit $LASTEXITCODE");
+    const legacy = (script: string) => "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand " +
+      Buffer.from(script, "utf16le").toString("base64");
+    const curly = legacy("& 'C:\\Bun’’s\\bun.exe' 'C:\\‘‘codex-collab’’‚‚‛‛\\cli.ts' hook; exit $LASTEXITCODE");
     expect(isOurHandler({ command: curly }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);
+
+    const path = fresh();
+    const old = legacy("& 'C:\\Bun’’s\\bun.exe' 'C:\\other repo\\src\\cli.ts' hook; exit $LASTEXITCODE");
+    const upgraded = hookCommand("C:\\Bun’s\\bun.exe", "C:\\other repo\\src\\cli.ts", "win32");
+    installCodexHooks(old, path);
+    expect(codexHooksInSync(upgraded, path)).toBe(false);
+    installCodexHooks(upgraded, path);
+    expect(codexHooksInSync(upgraded, path)).toBe(true);
+    expect(readFileSync(path, "utf-8")).not.toContain(old);
   });
 
   test.skipIf(process.platform !== "win32")("the Windows hook receives stdin and returns stdout from cmd and PowerShell", () => {
     const dir = dirname(fresh());
-    const file = join(dir, "hook fixture's ‘curly’‚‛ script.ts");
+    const file = join(dir, "hook fixture's ‘curly’‚‛ & ^ ($name) `n script.ts");
+    const bun = join(dir, "Bun’s bun.exe");
+    copyFileSync(process.execPath, bun);
     writeFileSync(file, 'console.log(await Bun.stdin.text());');
-    const command = hookCommand(process.execPath, file);
-    for (const [shell, args] of [
-      ["cmd.exe", ["/d", "/c", command]],
-      ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]],
+    const command = hookCommand(bun, file);
+    for (const [shell, args, windowsVerbatimArguments] of [
+      ["cmd.exe", ["/d", "/s", "/c", `"${command}"`], true],
+      ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], false],
     ] as const) {
-      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000 });
+      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000, windowsVerbatimArguments });
       expect(child.stderr).toBe("");
       expect(child.status).toBe(0);
       expect(child.stdout.trim()).toBe("fixture hook JSON");
