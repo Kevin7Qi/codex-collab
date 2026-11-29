@@ -17,7 +17,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { config } from "./config";
 import { isThreadId } from "./claude-channel";
 
@@ -81,15 +81,20 @@ export function stableCliPath(cli: string = process.argv[1], links: Array<string
   return cli;
 }
 
+const POWERSHELL_ARGS = " -NoProfile -NonInteractive -EncodedCommand ";
+
 /** The command each hook runs: Bun and this CLI by absolute path, since a
  *  hook the Codex app starts on macOS has a PATH with neither. */
 export function hookCommand(bun: string = process.execPath, cli: string = stableCliPath(), platform: string = process.platform): string {
   if (platform === "win32") {
-    // Codex wraps the entire command in quotes for cmd.exe /C.
     if (/["%!\r\n]/.test(bun) || /["%!\r\n]/.test(cli)) {
       throw new Error("Codex hook paths cannot contain cmd.exe expansion characters (quotes, %, or !)");
     }
-    return `"${bun}" "${cli}" hook`;
+    const powershell = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    if (!/^[a-z]:\\[\w.\\-]+$/i.test(powershell)) throw new Error("Cannot safely invoke PowerShell from the Windows system directory");
+    const quote = (path: string) => `'${path.replaceAll("'", "''")}'`;
+    const script = `& ${quote(bun)} ${quote(cli)} hook; exit $LASTEXITCODE`;
+    return powershell + POWERSHELL_ARGS + Buffer.from(script, "utf16le").toString("base64");
   }
   return `${shQuote(bun)} ${shQuote(cli)} hook`;
 }
@@ -107,6 +112,12 @@ export function isOurHandler(h: unknown, current: string = currentHookCommand())
   const command = (h as { command?: unknown } | null)?.command;
   if (typeof command !== "string") return false;
   if (current && command === current) return true;
+  const powershell = /^[a-z]:\\[\w.\\-]+\\powershell\.exe -NoProfile -NonInteractive -EncodedCommand ([a-z0-9+/]+={0,2})$/i.exec(command);
+  if (powershell) {
+    const script = Buffer.from(powershell[1], "base64").toString("utf16le");
+    const match = /^& '(?:[^']|'')+' '((?:[^']|'')+)' hook; exit \$LASTEXITCODE$/.exec(script);
+    return !!match && /codex-collab/.test(match[1]);
+  }
   const m = /^'(?:[^']|'\\'')+' '((?:[^']|'\\'')+)' hook$/.exec(command) ?? /^"[^"%!\r\n]+" "([^"%!\r\n]+)" hook$/.exec(command);
   return !!m && /codex-collab/.test(m[1]);
 }

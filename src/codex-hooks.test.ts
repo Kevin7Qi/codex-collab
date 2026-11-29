@@ -4,6 +4,7 @@
 // the user's own hooks where they were.
 
 import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -42,12 +43,30 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
     expect(isOurHandler({ command: other }, other)).toBe(true);
   });
 
-  test("Windows hooks quote both paths for cmd and recognize prior installs", () => {
+  test("Windows hooks invoke Bun through PowerShell and recognize prior installs", () => {
     const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
-    expect(command).toBe('"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
+    const script = Buffer.from(command.split(" ").at(-1)!, "base64").toString("utf16le");
+    expect(script).toBe("& 'C:\\Program Files\\Bun\\bun.exe' 'C:\\my repo\\codex-collab\\src\\cli.ts' hook; exit $LASTEXITCODE");
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
+    expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);
   });
+
+  test.skipIf(process.platform !== "win32")("the Windows hook receives stdin and returns stdout from cmd and PowerShell", () => {
+    const dir = dirname(fresh());
+    const file = join(dir, "hook fixture's script.ts");
+    writeFileSync(file, 'console.log(await Bun.stdin.text());');
+    const command = hookCommand(process.execPath, file);
+    for (const [shell, args] of [
+      ["cmd.exe", ["/d", "/c", command]],
+      ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]],
+    ] as const) {
+      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000 });
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(0);
+      expect(child.stdout.trim()).toBe("fixture hook JSON");
+    }
+  }, 45_000);
 
   test.skipIf(process.platform !== "win32")("hook status and removal work from a path that cannot install hooks", () => {
     const path = fresh();
