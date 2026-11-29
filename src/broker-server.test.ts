@@ -54,11 +54,12 @@ afterEach(async () => {
     try { proc.kill(); } catch {}
   }
   // Wait for them to actually be gone before touching the directory they
-  // live in — see removeDirWithRetry. Killing only sends the signal.
+  // live in — see removeDirWithRetry. On Unix, SIGTERM can wait through the
+  // app-server shutdown grace periods, which exceed Bun's default 5s hook timeout.
   await Promise.all(spawnedProcesses.map((p) => p.exited.catch(() => undefined)));
   spawnedProcesses.length = 0;
   await removeDirWithRetry(tempDir);
-});
+}, 15_000);
 
 const spawnedProcesses: Subprocess[] = [];
 
