@@ -1089,14 +1089,11 @@ async function appServerProtocol() {
     assert.match(timeout.output, /Turn timed out after 2s/);
     if (timeout.code === EXIT_CODES.timeout) {
       assert.match(timeout.output, /Approval .* cancelled/);
-      assert.deepEqual(readdirSync(approvalsDir), []);
       console.log("  Scripted approval was cancelled before the CLI finalized (exit 3)");
     } else {
       assert.equal(timeout.code, EXIT_CODES.approvalPending, timeout.output);
     }
-    if (readdirSync(approvalsDir).length > 0) {
-      console.log("  Timed-out approval left a stale request file (exit 5 still returned)");
-    }
+    assert.deepEqual(readdirSync(approvalsDir), []);
 
     assert.match(await ok(rpcRun("--approval", "auto", "--timeout", "10", "FIXTURE_RPC_GUARDIAN"), env), /Guardian denied/);
     assert.match(await ok(path("approve", "--guardian"), env), /fixture-review/);
@@ -1111,8 +1108,7 @@ async function realApproval() {
   assert.equal(pending.code, EXIT_CODES.approvalPending, pending.output);
   assert.match(pending.output, /APPROVAL NEEDED/);
   assert.match(pending.output, /Turn timed out after 2s/);
-  const leftovers = readdirSync(approvalsDir);
-  console.log(`  Real Codex approval timeout left ${leftovers.length} request file(s): ${leftovers.join(", ")}`);
+  assert.deepEqual(readdirSync(approvalsDir), []);
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
