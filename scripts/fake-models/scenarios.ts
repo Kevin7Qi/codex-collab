@@ -1211,7 +1211,7 @@ try {
       console.log(`SKIP ${name} (alternate shared socket fixture is not ported to Windows)`);
       continue;
     }
-    if (process.platform === "win32" && ["claude-sessions", "claude-routing", "hook-wake", "delivery", "delivery-settings", "peer-topics", "consult-isolation"].includes(name)) {
+    if (process.platform === "win32" && ["claude-sessions", "claude-routing", "hook-wake", "delivery", "peer-topics", "consult-isolation"].includes(name)) {
       console.log(`SKIP ${name} (scenario fixture is not ported to Windows)`);
       continue;
     }
