@@ -448,7 +448,7 @@ export async function handleSend(args: string[]): Promise<void> {
     die(`Invalid effort for a Claude Code session: ${askedEffort}\nValid: ${CLAUDE_EFFORTS.join(", ")} (\`codex-collab models --claude\` lists the models)`);
   }
 
-  const sessions = listClaudeSessions({ cwd, stateDir });
+  const sessions = await listClaudeSessions({ cwd, stateDir });
   let targetName: string | null;
   let message: string;
   if (options.file !== null) {
@@ -634,7 +634,7 @@ export async function handleSend(args: string[]): Promise<void> {
     // first's session live and uses it.
     await takeLock();
     try {
-      const again = listClaudeSessions({ cwd, stateDir });
+      const again = await listClaudeSessions({ cwd, stateDir });
       // `--new` cannot start a second session under one name — live before
       // this `send`, or started by another while it waited.
       const ownMeanwhile = how === "new" ? again.find((s) => s.name === startName) : undefined;
@@ -727,7 +727,7 @@ export async function handleSend(args: string[]): Promise<void> {
   if (target.spawned && !held) {
     await takeLock();
     const bound = liveConversation;
-    const now = listClaudeSessions({ cwd, stateDir }).find((s) => s.name === target.name && !!s.spawned);
+    const now = (await listClaudeSessions({ cwd, stateDir })).find((s) => s.name === target.name && !!s.spawned);
     if (!now) fail(`${target.name} stopped just now, before the message was sent. Send again: it is resumed by its name.`);
     if (bound && !holdsConversation(now.spawned!, bound.sessionId)) {
       fail(`Task ${bound.taskId} went to ${target.name}, and a new conversation was started under that name just now. Nothing was sent.`);
@@ -772,7 +772,7 @@ export async function handleSend(args: string[]): Promise<void> {
         try {
           target = await spawnClaudeSession({ cwd, stateDir, lingerSec: set.lingerSec, model, effort, autocompact: set.autocompact, spawnTrust: set.spawnTrust, resume: record });
         } catch (e) {
-          fail(`${record.name} was stopped to restart it on ${choice}, and could not be resumed: ${(e instanceof Error ? e.message : String(e)).split("\n")[0]}\nIts conversation is kept: \`codex-collab send ${JSON.stringify(addressOf(record, listClaudeSessions({ cwd, stateDir })))} "…"\` tries again. Nothing was sent.`);
+          fail(`${record.name} was stopped to restart it on ${choice}, and could not be resumed: ${(e instanceof Error ? e.message : String(e)).split("\n")[0]}\nIts conversation is kept: \`codex-collab send ${JSON.stringify(addressOf(record, await listClaudeSessions({ cwd, stateDir })))} "…"\` tries again. Nothing was sent.`);
         }
         notes.push(`Restarted ${target.name} on ${choice} (its conversation so far is intact; it ran on ${was}; it stops after ${formatDuration(set.lingerSec * 1000)} idle).`);
         startedHere = true;

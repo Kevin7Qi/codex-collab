@@ -25,6 +25,7 @@ import { outstandingTasksFor } from "./claude-tasks";
 import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
 import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
+import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
 
 /** A live Claude Code session as the registry describes it. */
 export interface ClaudeSession {
@@ -170,8 +171,7 @@ export function setProcProbesForTests(p: ProcProbes | null): void {
  *  exits. It is evidence enough to LIST a session and to try delivering to
  *  it; it is never enough to signal its pid. `send` runs outside the
  *  sandbox and gets the full check before it delivers. */
-function entryLiveness(entry: Record<string, unknown>): "verified" | "socket" | "dead" {
-  const identity = procIdentity(entry, probes);
+function entryLiveness(entry: Record<string, unknown>, identity = procIdentity(entry, probes)): "verified" | "socket" | "dead" {
   if (identity === "live") return "verified";
   if (identity === "dead") return "dead";
   const socket = entry.messagingSocketPath;
@@ -186,7 +186,7 @@ function entryLiveness(entry: Record<string, unknown>): "verified" | "socket" | 
  *  left out. With `stateDir` (the caller's workspace's), a session
  *  codex-collab started is marked from the records of the workspace it was
  *  started for; another workspace's are found by `stateDirOf` (a test seam). */
-export function listClaudeSessions(opts: { cwd: string; all?: boolean; stateDir?: string; name?: string; stateDirOf?: (cwd: string) => string }): ClaudeSession[] {
+export async function listClaudeSessions(opts: { cwd: string; all?: boolean; stateDir?: string; name?: string; stateDirOf?: (cwd: string) => string }): Promise<ClaudeSession[]> {
   const dir = sessionsDir();
   let files: string[];
   try {
@@ -217,7 +217,7 @@ export function listClaudeSessions(opts: { cwd: string; all?: boolean; stateDir?
     if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
     const entry = readEntry(join(dir, file));
     if (!entry || entry.pid !== pid) continue;
-    // Cheap filters before the liveness check, which shells out to ps.
+    // Cheap filters before probing the process or pipe.
     if (opts.name !== undefined && entry.name !== opts.name) continue;
     const socketPath = entry.messagingSocketPath;
     if (typeof socketPath !== "string" || socketPath.length === 0) continue;
@@ -228,7 +228,10 @@ export function listClaudeSessions(opts: { cwd: string; all?: boolean; stateDir?
       if (!cwd || !existsSync(cwd)) continue;
       if (resolveWorkspaceDir(cwd) !== ours) continue;
     }
-    const liveness = entryLiveness(entry);
+    const identity = procIdentity(entry, probes);
+    const liveness = process.platform === "win32" && identity === "unverifiable"
+      ? isLocalWindowsPipe(socketPath) && await localSocketAcceptsConnections(socketPath) ? "socket" : "dead"
+      : entryLiveness(entry, identity);
     if (liveness === "dead") continue;
     const status = entry.status === "idle" || entry.status === "busy" || entry.status === "shell" || entry.status === "waiting" ? entry.status : "unknown";
     sessions.push({
@@ -914,7 +917,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
   let session: ClaudeSession | undefined;
   while (Date.now() < deadline) {
     const sessionId = jobSessionId(id);
-    session = listClaudeSessions({ cwd: opts.cwd, all: true, name }).find((s) => !sessionId || s.sessionId === sessionId);
+    session = (await listClaudeSessions({ cwd: opts.cwd, all: true, name })).find((s) => !sessionId || s.sessionId === sessionId);
     if (session) break;
     await new Promise((r) => setTimeout(r, 250));
   }

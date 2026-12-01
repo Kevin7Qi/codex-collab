@@ -59,10 +59,10 @@ function claude(...args: string[]) {
   return toolCommand("claude", ...args);
 }
 
-async function until<T>(look: () => T | undefined, label: string, timeout = 8000): Promise<T> {
+async function until<T>(look: () => T | undefined | Promise<T | undefined>, label: string, timeout = 8000): Promise<T> {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const value = look();
+    const value = await look();
     if (value !== undefined) return value;
     await Bun.sleep(75);
   }
@@ -493,7 +493,7 @@ async function claudeSessions() {
   const env = await sender();
   const send = (...args: string[]) => ok([...cli, "send", "--timeout", "20", ...args], env);
   const active = () => readSpawnedSessions(stateDir).find(session => session.label === label && !session.stoppedAt);
-  const idle = (pid: number) => until(() => listClaudeSessions({ cwd, stateDir })
+  const idle = (pid: number) => until(async () => (await listClaudeSessions({ cwd, stateDir }))
     .find(session => session.pid === pid && session.status === "idle"), `Claude pid ${pid} to become idle`, 12000);
   const started = await send("--fresh", "--name", label, "--model", "opus", "--effort", "high", first);
   assert.match(started, /FIXTURE_RESTART_FIRST_REPLY/);
@@ -637,7 +637,7 @@ async function claudeRouting() {
     await ok(argv("--to", first.session.name, "--no-wait", marker), env);
     try {
       await reachesModel(marker);
-      await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.pid === first.session.pid && s.status === "busy"), "Claude busy status");
+      await until(async () => (await listClaudeSessions({ cwd, stateDir })).find(s => s.pid === first.session.pid && s.status === "busy"), "Claude busy status");
       const restart = await command(argv("--to", alpha, "--effort", "low", "FIXTURE_ROUTING_FORBIDDEN_RESTART"), env);
       assert.equal(restart.code, 1, restart.output);
       assert.match(restart.output, /cannot be restarted.*it is in a turn/);
@@ -661,7 +661,7 @@ async function claudeRouting() {
     assert(ownJob, launched);
     jobs.add(ownJob);
     try {
-      const user = await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.name === ownName && s.status === "idle"), "user-owned Claude session");
+      const user = await until(async () => (await listClaudeSessions({ cwd, stateDir })).find(s => s.name === ownName && s.status === "idle"), "user-owned Claude session");
       assert.equal(user.spawned, null);
       const attempt = await ok(argv("--to", ownName, "--model", "haiku", "FIXTURE_RESTART_ROUTING_USER"), env);
       assert.match(attempt, /user's own session.*did not apply/);
@@ -669,7 +669,7 @@ async function claudeRouting() {
       const stop = await command([...cli, "peers", "stop", ownName]);
       assert.equal(stop.code, 1, stop.output);
       assert.match(stop.output, /not ours to stop/);
-      assert(listClaudeSessions({ cwd, stateDir }).some(s => s.name === ownName && s.pid === user.pid));
+      assert((await listClaudeSessions({ cwd, stateDir })).some(s => s.name === ownName && s.pid === user.pid));
     } finally { await ok(claude("stop", ownJob)); }
   } finally {
     for (const label of [alpha, beta]) if (active(label)) await ok([...cli, "peers", "stop", label]);

@@ -10,6 +10,8 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import net from "node:net";
 import { config, mailboxRoot, resolveWorkspaceDir } from "./config";
 import { createTask, updateTask } from "./claude-tasks";
 import {
@@ -160,40 +162,40 @@ function clearRegistry(): void {
 }
 
 describeUnix("listClaudeSessions", () => {
-  test("lists a live session in the workspace, and hides it from another workspace", () => {
+  test("lists a live session in the workspace, and hides it from another workspace", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, {});
-    const inA = listClaudeSessions({ cwd: wsA });
+    const inA = await listClaudeSessions({ cwd: wsA });
     expect(inA.map((s) => s.name)).toEqual(["live-a"]);
     expect(inA[0].socketPath).toBe("/tmp/cc-socks/1.sock");
     expect(inA[0].status).toBe("idle");
-    expect(listClaudeSessions({ cwd: wsB })).toEqual([]);
-    expect(listClaudeSessions({ cwd: wsB, all: true }).map((s) => s.name)).toEqual(["live-a"]);
+    expect(await listClaudeSessions({ cwd: wsB })).toEqual([]);
+    expect((await listClaudeSessions({ cwd: wsB, all: true })).map((s) => s.name)).toEqual(["live-a"]);
   });
 
-  test("a subdirectory of the workspace sees the session at its root", () => {
+  test("a subdirectory of the workspace sees the session at its root", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, {});
-    expect(listClaudeSessions({ cwd: join(wsA, "sub") }).map((s) => s.name)).toEqual(["live-a"]);
+    expect((await listClaudeSessions({ cwd: join(wsA, "sub") })).map((s) => s.name)).toEqual(["live-a"]);
   });
 
-  test("where ps cannot run (Codex's sandbox), a session whose socket is still in place lists", () => {
+  test("where ps cannot run (Codex's sandbox), a session whose socket is still in place lists", async () => {
     clearRegistry();
     const socket = join(root, "live.sock");
     writeFileSync(socket, "");
     register(`${sleeper.pid}.json`, { messagingSocketPath: socket });
     setProcStartReaderForTests(() => { throw new Error("Operation not permitted"); });
     try {
-      expect(listClaudeSessions({ cwd: wsA }).map((s) => s.name)).toEqual(["live-a"]);
+      expect((await listClaudeSessions({ cwd: wsA })).map((s) => s.name)).toEqual(["live-a"]);
       // The session exited and took its socket with it.
       rmSync(socket);
-      expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+      expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     } finally {
       setProcStartReaderForTests(null);
     }
   });
 
-  test("a session Claude Code registered on Linux (start time in clock ticks) lists, and a recycled pid does not", () => {
+  test("a session Claude Code registered on Linux (start time in clock ticks) lists, and a recycled pid does not", async () => {
     clearRegistry();
     // What Claude Code writes for its own sessions on Linux: field 22 of
     // /proc/<pid>/stat, not `ps -o lstart=`. Probed through the seam so the
@@ -204,19 +206,19 @@ describeUnix("listClaudeSessions", () => {
     });
     try {
       register(`${sleeper.pid}.json`, { procStart: "236353382" });
-      const [s] = listClaudeSessions({ cwd: wsA });
+      const [s] = await listClaudeSessions({ cwd: wsA });
       expect(s.name).toBe("live-a");
       expect(s.verified).toBe(true);
       expect(s.procStart).toBe("236353382");
       // Same pid, another start time: the pid was recycled.
       register(`${sleeper.pid}.json`, { procStart: "111" });
-      expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+      expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     } finally {
       setProcProbesForTests(null);
     }
   });
 
-  test("from another pid domain (Codex's sandbox from 0.154), a session lists on its socket, unverified", () => {
+  test("from another pid domain (Codex's sandbox from 0.154), a session lists on its socket, unverified", async () => {
     clearRegistry();
     const socket = join(root, "foreign.sock");
     writeFileSync(socket, "");
@@ -228,38 +230,38 @@ describeUnix("listClaudeSessions", () => {
       signal: () => { throw Object.assign(new Error("No such process"), { code: "ESRCH" }); },
     });
     try {
-      const [s] = listClaudeSessions({ cwd: wsA });
+      const [s] = await listClaudeSessions({ cwd: wsA });
       expect(s.name).toBe("live-a");
       expect(s.verified).toBe(false);
       rmSync(socket);
-      expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+      expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     } finally {
       setProcProbesForTests(null);
     }
   });
 
-  test("entries that cannot be messaged are left out", () => {
+  test("entries that cannot be messaged are left out", async () => {
     clearRegistry();
     // No socket: an older Claude Code, or a record of another kind.
     register(`${sleeper.pid}.json`, { messagingSocketPath: undefined });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     // codex-collab's own registrations (a broker, a thread peer, a task's receiver).
     register(`${sleeper.pid}.json`, { messagingSocketPath: join(config.dataDir, "workspaces", "x", "peer.sock") });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     register(`${sleeper.pid}.json`, { messagingSocketPath: join(mailboxRoot(), "task-abc12345.sock") });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     // A dead pid, a filename that does not match, a recycled pid.
     register("999999.json", { pid: 999999 });
     register(`${sleeper.pid}.json`, { pid: sleeper.pid! + 1 });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     register(`${sleeper.pid}.json`, { procStart: "Mon Jan  1 00:00:00 2001" });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     // Our own pid is where a send registers itself — never a peer.
     register(`${process.pid}.json`, { pid: process.pid, procStart: procStartOf(process.pid) });
-    expect(listClaudeSessions({ cwd: wsA })).toEqual([]);
+    expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
   });
 
-  test("interactive sessions sort before background ones, then by name", () => {
+  test("interactive sessions sort before background ones, then by name", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "zed", kind: "interactive" });
     // A second live process for a second entry.
@@ -267,37 +269,37 @@ describeUnix("listClaudeSessions", () => {
     try {
       const start = procStartOf(other.pid!);
       register(`${other.pid}.json`, { pid: other.pid, procStart: start, name: "alpha", kind: "bg" });
-      const names = listClaudeSessions({ cwd: wsA }).map((s) => `${s.name}:${s.kind}`);
+      const names = (await listClaudeSessions({ cwd: wsA })).map((s) => `${s.name}:${s.kind}`);
       expect(names).toEqual(["zed:interactive", "alpha:bg"]);
     } finally {
       other.kill();
     }
   });
 
-  test("a session codex-collab started is marked from the workspace's records", () => {
+  test("a session codex-collab started is marked from the workspace's records", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "claude(ws-a-abc123)", kind: "bg" });
     const stateDir = join(root, "state-spawned");
     recordSpawnedSession(stateDir, { id: "abc12345", pid: sleeper.pid!, name: "claude(ws-a-abc123)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60, sessionId: "00000000-0000-4000-8000-000000000001" });
-    const [s] = listClaudeSessions({ cwd: wsA, stateDir });
+    const [s] = await listClaudeSessions({ cwd: wsA, stateDir });
     expect(s.spawned?.id).toBe("abc12345");
-    expect(listClaudeSessions({ cwd: wsA })[0].spawned).toBeNull();
+    expect((await listClaudeSessions({ cwd: wsA }))[0].spawned).toBeNull();
   });
 
-  test("listed from every workspace, a session codex-collab started is marked from its own workspace's records", () => {
+  test("listed from every workspace, a session codex-collab started is marked from its own workspace's records", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "claude(ws-b-def456)", kind: "bg", cwd: wsB });
     const stateA = join(root, "state-a");
     const stateB = join(root, "state-b");
     recordSpawnedSession(stateB, { id: "def45678", pid: sleeper.pid!, name: "claude(ws-b-def456)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60, sessionId: "00000000-0000-4000-8000-000000000001" });
     const stateDirOf = (cwd: string) => (resolveWorkspaceDir(cwd) === resolveWorkspaceDir(wsB) ? stateB : join(root, "state-other"));
-    const [s] = listClaudeSessions({ cwd: wsA, all: true, stateDir: stateA, stateDirOf });
+    const [s] = await listClaudeSessions({ cwd: wsA, all: true, stateDir: stateA, stateDirOf });
     expect(s.spawned?.id).toBe("def45678");
     // From its own workspace, its records are the caller's own.
-    expect(listClaudeSessions({ cwd: wsB, stateDir: stateB })[0].spawned?.id).toBe("def45678");
+    expect((await listClaudeSessions({ cwd: wsB, stateDir: stateB }))[0].spawned?.id).toBe("def45678");
   });
 
-  test("a pid a started session once had, now the user's session, is not ours", () => {
+  test("a pid a started session once had, now the user's session, is not ours", async () => {
     clearRegistry();
     // The user's own session, under a pid a started session had before its
     // reaper died: another start time, another session id.
@@ -307,16 +309,16 @@ describeUnix("listClaudeSessions", () => {
       id: "abc12346", pid: sleeper.pid!, name: "claude(ws-a-abc123)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60,
       procStart: "Mon Jan  1 00:00:00 2001", sessionId: "11111111-1111-4111-8111-111111111111",
     });
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned).toBeNull();
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned).toBeNull();
     // The same pid AND the same start time is the same process.
     recordSpawnedSession(stateDir, {
       id: "abc12347", pid: sleeper.pid!, name: "claude(ws-a-abc123)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60,
       procStart: sleeperStart, sessionId: "11111111-1111-4111-8111-111111111111",
     });
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned?.id).toBe("abc12347");
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("abc12347");
   });
 
-  test("a started session Claude Code brought back under a new pid is still ours, under that pid", () => {
+  test("a started session Claude Code brought back under a new pid is still ours, under that pid", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "claude(ws-a-abc123)", kind: "bg" });
     const stateDir = join(root, "state-respawned");
@@ -325,17 +327,17 @@ describeUnix("listClaudeSessions", () => {
       id: "abc12348", pid: 4242, name: "claude(ws-a-abc123)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60,
       procStart: "123", sessionId: "00000000-0000-4000-8000-000000000001",
     });
-    const [s] = listClaudeSessions({ cwd: wsA, stateDir });
+    const [s] = await listClaudeSessions({ cwd: wsA, stateDir });
     expect(s.spawned).toEqual(expect.objectContaining({ id: "abc12348", pid: sleeper.pid, procStart: sleeperStart }));
     // Naming its job, it is the same job.
     register(`${sleeper.pid}.json`, { name: "claude(ws-a-abc123)", kind: "bg", jobId: "abc12348" });
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned?.id).toBe("abc12348");
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("abc12348");
     // Another job under the same session id is not it.
     register(`${sleeper.pid}.json`, { name: "claude(ws-a-abc123)", kind: "bg", jobId: "ffff0000" });
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned).toBeNull();
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned).toBeNull();
   });
 
-  test("the user's own session continuing a started session's conversation is theirs", () => {
+  test("the user's own session continuing a started session's conversation is theirs", async () => {
     clearRegistry();
     // `claude --resume <id>` in a terminal keeps the session id: same id,
     // an interactive session, the user's.
@@ -345,8 +347,42 @@ describeUnix("listClaudeSessions", () => {
       id: "abc12349", pid: 4242, name: "claude(ws-a-abc123)", startedAt: "2026-09-13T00:00:00.000Z", lingerSec: 60,
       procStart: "123", sessionId: "00000000-0000-4000-8000-000000000001",
     });
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned).toBeNull();
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned).toBeNull();
   });
+});
+
+test.skipIf(!onWindows)("lists a Windows session with an unreadable start time only while its local pipe listens", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cc-session-pipe-"));
+  const previous = process.env.CODEX_COLLAB_SESSIONS_DIR;
+  const pipe = `\\\\.\\pipe\\LOCAL\\claude-test-${randomUUID()}`;
+  const pid = process.pid + 1;
+  const entry = { pid, cwd: dir, name: "unverified-claude", messagingSocketPath: pipe, procStartFt: "134000000000000000" };
+  const file = join(dir, `${pid}.json`);
+  const server = net.createServer(socket => socket.end());
+  const accepted = new Promise<boolean>(resolve => server.once("connection", () => resolve(true)));
+  const scan = () => listClaudeSessions({ cwd: dir, all: true });
+  const probe = () => { throw Object.assign(new Error("Access denied"), { code: "EPERM" }); };
+  try {
+    process.env.CODEX_COLLAB_SESSIONS_DIR = dir;
+    setProcProbesForTests({ signal: probe, lstartOf: probe });
+    writeFileSync(file, JSON.stringify(entry));
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(pipe, resolve));
+    expect(await scan()).toEqual([expect.objectContaining({ pid, socketPath: pipe, verified: false })]);
+    expect(await Promise.race([accepted, Bun.sleep(500).then(() => false)])).toBe(true);
+
+    setProcProbesForTests({ signal: probe, lstartOf: () => "134000000000000001" });
+    expect(await scan()).toEqual([]);
+
+    setProcProbesForTests({ signal: probe, lstartOf: probe });
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    expect(await scan()).toEqual([]);
+  } finally {
+    server.close();
+    setProcProbesForTests(null);
+    if (previous === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR;
+    else process.env.CODEX_COLLAB_SESSIONS_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test.skipIf(!onWindows)("reads the same Windows FILETIME as PowerShell without rounding it", async () => {
@@ -547,15 +583,15 @@ describeUnix("stopped sessions and resuming", () => {
     expect(readSpawnedSessions(stateDir).map((s) => s.id).sort()).toEqual(["cccc3333", "dddd4444", "eeee5555"]);
   });
 
-  test("a stopped record's pid never marks a live session as ours", () => {
+  test("a stopped record's pid never marks a live session as ours", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "someone-elses" });
     const stateDir = join(root, "state-stale-pid");
     // The pid a stopped session once had now belongs to another session.
     recordSpawnedSession(stateDir, rec("dddd4444", { pid: sleeper.pid!, procStart: sleeperStart }));
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned?.id).toBe("dddd4444");
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("dddd4444");
     markSpawnedSessionStopped(stateDir, "dddd4444");
-    expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned).toBeNull();
+    expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned).toBeNull();
   });
 
   test("resuming continues the recorded conversation: `claude --bg --resume <session-id>`, a brief that says so, and the stopped record replaced", async () => {
@@ -846,7 +882,7 @@ describeUnix("spawnClaudeSession", () => {
       expect(reaped[0].cwd).toBe(wsA);
       expect(reaped[0].session.id).toBe("deadbeef");
       // The workspace's listing now shows it as ours.
-      expect(listClaudeSessions({ cwd: wsA, stateDir })[0].spawned?.id).toBe("deadbeef");
+      expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("deadbeef");
       // Started to do work: a mode that lets it act with nobody attached,
       // and — for this session alone — edits in the tree it shares with
       // Codex rather than parked in a worktree of its own, and compaction
@@ -1247,7 +1283,7 @@ describeUnix("reaper", () => {
     recordSpawnedSession(stateDir, session);
     register(`${users.pid}.json`, { pid: users.pid, procStart: procStartOf(users.pid!), sessionId: sid, name: "the-users-own", kind: "interactive", status: "idle", statusUpdatedAt: Date.now() - 600_000 });
     try {
-      expect(listClaudeSessions({ cwd: wsA, stateDir }).find((s) => s.name === "the-users-own")?.spawned).toBeNull();
+      expect((await listClaudeSessions({ cwd: wsA, stateDir })).find((s) => s.name === "the-users-own")?.spawned).toBeNull();
       // Ours is gone; theirs is left alone.
       expect(await runReaper(session, stateDir, { pollMs: 10, claudeBin: fake.bin, maxRounds: 6 })).toBe("gone");
       expect(existsSync(fake.stopLog)).toBe(false);

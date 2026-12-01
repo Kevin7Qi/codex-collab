@@ -104,7 +104,7 @@ async function handlePeersStop(name: string | undefined, cwd: string): Promise<v
     );
   }
   const stateDir = resolveStateDir(cwd);
-  const sessions = listClaudeSessions({ cwd, stateDir });
+  const sessions = await listClaudeSessions({ cwd, stateDir });
   let session: ClaudeSession | undefined;
   if (name) {
     // A name or label in full that is a stopped session's is that session,
@@ -159,7 +159,7 @@ export async function handlePeers(args: string[]): Promise<void> {
   if (positional[0] === "stop") return handlePeersStop(positional[1], options.dir);
   const cwd = options.dir;
   const stateDir = resolveStateDir(cwd);
-  const sessions = listClaudeSessions({ cwd, all: options.all, stateDir });
+  const sessions = await listClaudeSessions({ cwd, all: options.all, stateDir });
 
   if (options.json) {
     console.log(JSON.stringify(sessions.map((s) => ({
