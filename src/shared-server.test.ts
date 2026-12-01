@@ -47,6 +47,32 @@ test.skipIf(!onWindows)("Windows app-server launcher resolves only from absolute
   }
 });
 
+test.skipIf(!onWindows)("Windows launcher lookup allows per-user installs when launched from the profile", () => {
+  const dir = shortTempDir();
+  const previousCwd = process.cwd();
+  try {
+    const profile = join(dir, "profile");
+    const workspace = join(dir, "workspace");
+    const installs = join(profile, "AppData", "Roaming", "npm");
+    mkdirSync(installs, { recursive: true });
+    mkdirSync(workspace);
+    const codex = join(installs, "codex.cmd");
+    const claude = join(installs, "claude.exe");
+    writeFileSync(codex, "");
+    writeFileSync(claude, "");
+    writeFileSync(join(workspace, "codex.exe"), "");
+    process.chdir(profile);
+    const path = `.;${workspace};${installs}`;
+    expect(findWindowsLauncher("codex", path)).toBe(join(workspace, "codex.exe"));
+    expect(findWindowsLauncher("codex", path, workspace)).toBe(codex);
+    expect(findWindowsLauncher("claude.exe", path, workspace)).toBe(claude);
+    expect(findWindowsLauncher("codex", installs)).toBe(codex);
+  } finally {
+    process.chdir(previousCwd);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Unix socket paths have a ~104-byte ceiling; macOS's TMPDIR is long, so
 // keep the tail short and let the per-test dir carry the uniqueness.
 function shortTempDir(): string {

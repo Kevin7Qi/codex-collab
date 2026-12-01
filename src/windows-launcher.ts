@@ -5,29 +5,28 @@ function canonical(path: string): string {
   try { return realpathSync(path); } catch { return win32.normalize(path); }
 }
 
-function within(root: string, path: string): boolean {
-  const rel = win32.relative(root, path);
-  return rel === "" || (rel !== ".." && !rel.startsWith("..\\") && !win32.isAbsolute(rel));
+function searchDirs(path: string | undefined, isWorkspace: (path: string) => boolean): string[] {
+  return (path ?? "").split(";").map(dir => dir.replace(/^"(.*)"$/, "$1")).filter(dir =>
+    /^[a-z]:[\\/]|^\\\\[^\\]/i.test(dir) && !isWorkspace(dir) && !isWorkspace(canonical(dir)));
 }
 
-function searchDirs(path: string | undefined, cwd?: string): string[] {
-  const workspaces = [process.cwd(), ...(cwd ? [win32.resolve(cwd)] : [])].flatMap(dir => [dir, canonical(dir)]);
-  return (path ?? "").split(";").map(dir => dir.replace(/^"(.*)"$/, "$1")).filter(dir =>
-    /^[a-z]:[\\/]|^\\\\[^\\]/i.test(dir) &&
-    !workspaces.some(root => within(root, dir) || within(root, canonical(dir))));
+function workspaceMatcher(cwd = process.cwd()): (dir: string) => boolean {
+  const workspace = win32.resolve(cwd);
+  const realWorkspace = canonical(workspace);
+  return (dir) =>
+    win32.relative(workspace, dir) === "" || win32.relative(realWorkspace, dir) === "";
 }
 
 export function findWindowsLauncher(name: string, path: string | undefined, cwd?: string): string | undefined {
   const names = win32.extname(name) ? [name] : [`${name}.exe`, `${name}.cmd`, `${name}.bat`];
-  const dirs = searchDirs(path, cwd);
-  const workspaces = [process.cwd(), ...(cwd ? [win32.resolve(cwd)] : [])].flatMap(dir => [dir, canonical(dir)]);
-  for (const dir of dirs) {
+  const isWorkspace = workspaceMatcher(cwd);
+  for (const dir of searchDirs(path, isWorkspace)) {
     for (const candidate of names) {
       const file = win32.join(dir, candidate);
       try {
         if (!statSync(file).isFile()) continue;
         const resolved = realpathSync(file);
-        if (!workspaces.some(root => within(root, resolved))) return resolved;
+        if (!isWorkspace(win32.dirname(resolved))) return resolved;
       } catch { /* not a usable launcher */ }
     }
   }
@@ -44,7 +43,7 @@ export function windowsLaunch(
   for (const key of Object.keys(env)) {
     if (/^(path|nodefaultcurrentdirectoryinexepath|codex_collab_launcher_\d+)$/i.test(key)) delete env[key];
   }
-  env.PATH = searchDirs(path, cwd).join(";");
+  env.PATH = searchDirs(path, workspaceMatcher(cwd)).join(";");
   env.NoDefaultCurrentDirectoryInExePath = "1";
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args, env };
 
