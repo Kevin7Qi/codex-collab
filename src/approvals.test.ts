@@ -294,6 +294,30 @@ describe("pending-approval observer (onPending)", () => {
     expect(events[1]).toBeNull();
   });
 
+  test("keeps the older approval pending when the newer approval resolves first", async () => {
+    const events: Array<unknown> = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (p) => events.push(p),
+    });
+
+    const older = handler.handleCommandApproval(mockCommandRequest);
+    const newer = handler.handleFileChangeApproval(mockFileChangeRequest);
+    writeFileSync(join(TEST_APPROVALS_DIR, "item2.decision"), "accept");
+    expect(await newer).toBe("accept");
+    const olderRequestExists = existsSync(join(TEST_APPROVALS_DIR, "appr-001.json"));
+
+    writeFileSync(join(TEST_APPROVALS_DIR, "appr-001.decision"), "decline");
+    expect(await older).toBe("decline");
+    expect(olderRequestExists).toBe(true);
+    expect(events).toEqual([
+      expect.objectContaining({ id: "appr-001" }),
+      expect.objectContaining({ id: "item2" }),
+      expect.objectContaining({ id: "appr-001" }),
+      null,
+    ]);
+  });
+
   test("leaves the run's pending approval for finalization after an aborted poll settles", async () => {
     const events: Array<unknown> = [];
     const handler = new InteractiveApprovalHandler(
@@ -328,6 +352,31 @@ describe("pending-approval observer (onPending)", () => {
     expect(await older.catch((e: unknown) => e)).toMatchObject({ message: "Approval appr-001 cancelled" });
     expect(await newer.catch((e: unknown) => e)).toMatchObject({ message: "Approval appr-002 cancelled" });
     expect(events).toEqual([expect.objectContaining({ id: "appr-001" }), expect.objectContaining({ id: "appr-002" })]);
+  });
+
+  test("turn completion clears all its approvals but keeps another turn's approval pending", async () => {
+    const events: Array<unknown> = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (p) => events.push(p),
+    });
+    const first = new AbortController();
+    const older = handler.handleCommandApproval(mockCommandRequest, first.signal);
+    const other = handler.handleCommandApproval({ ...mockCommandRequest, turnId: "turn2", approvalId: "appr-002" });
+    const newest = handler.handleFileChangeApproval(mockFileChangeRequest, first.signal);
+    const cancellations = Promise.allSettled([older, newest]);
+    first.abort(APPROVAL_TURN_COMPLETED);
+
+    expect(await cancellations).toMatchObject([{ status: "rejected" }, { status: "rejected" }]);
+    writeFileSync(join(TEST_APPROVALS_DIR, "appr-002.decision"), "accept");
+    expect(await other).toBe("accept");
+    expect(events).toEqual([
+      expect.objectContaining({ id: "appr-001" }),
+      expect.objectContaining({ id: "appr-002" }),
+      expect.objectContaining({ id: "item2" }),
+      expect.objectContaining({ id: "appr-002" }),
+      null,
+    ]);
   });
 
   test("does not publish a pending approval for an already-aborted turn", async () => {

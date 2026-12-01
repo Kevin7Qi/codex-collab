@@ -45,9 +45,9 @@ export interface InteractiveApprovalOptions {
   workspaceDir?: string;
   /** Decision-file poll interval in ms (default 1000; tests use small values). */
   pollIntervalMs?: number;
-  /** Fired with the request when an approval starts blocking, and with null
-   *  when it resolves or its turn completes successfully. On abnormal turn
-   *  abort, run finalization reads and clears the flag to classify the exit.
+  /** Mirrors the latest pending request, or null when no approval remains.
+   *  On abnormal turn abort, run finalization reads and clears the flag to
+   *  classify the exit.
    *  Exceptions are swallowed; a broken observer must not break approvals. */
   onPending?: (pending: PendingApproval | null) => void;
 }
@@ -58,7 +58,8 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   private workspaceDir?: string;
   private pollIntervalMs: number;
   private onPending?: (pending: PendingApproval | null) => void;
-  private pending?: PendingApproval;
+  private readonly pending = new Map<string, PendingApproval>();
+  private mirroredPending: PendingApproval | null = null;
 
   constructor(
     private approvalsDir: string,
@@ -72,6 +73,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   }
 
   private notifyPending(pending: PendingApproval | null): void {
+    this.mirroredPending = pending;
     try {
       this.onPending?.(pending);
     } catch (e) {
@@ -152,9 +154,11 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     const requestPath = join(this.approvalsDir, `${id}.json`);
     const deadline = Date.now() + APPROVAL_TIMEOUT_MS;
     const clearPending = () => {
-      if (this.pending !== pending) return;
-      this.pending = undefined;
-      this.notifyPending(null);
+      if (this.pending.get(id) !== pending) return;
+      this.pending.delete(id);
+      if (this.mirroredPending === pending) {
+        this.notifyPending([...this.pending.values()].at(-1) ?? null);
+      }
     };
 
     let filesRemoved = false;
@@ -180,7 +184,8 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      this.pending = pending;
+      this.pending.delete(id);
+      this.pending.set(id, pending);
       this.notifyPending(pending);
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
