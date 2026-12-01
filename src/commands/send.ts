@@ -72,6 +72,7 @@ import { acquireLockAsync } from "../lock";
 import { isSpawnTrustSetting, trustReachesHome, type SpawnTrustSetting } from "../claude-trust";
 import { codexThreadCwd, insideCodexSandbox, underCodex, codexThreadId, sandboxHint } from "../codex-session";
 import { wakeThread } from "../codex-wake";
+import { WorkspaceLauncherError } from "../windows-launcher";
 import { isThreadId, messageIdsSince, openChannel, wakeThroughHost, watchInbox, writeNotice, type ChannelMessage, type Contact } from "../claude-channel";
 import { MAX_TIMEOUT_SECONDS, die, loadUserConfig, parseOptions, type UserConfig, resumeWindowSec } from "./shared";
 import { buildRegistryEntry, ownPidDomain, procIdentity, procStartOf, procStartTicksOf, registryProcStart, sessionsDir, sniffRegistryVersion, workspaceSuffix } from "../claude-registry";
@@ -706,7 +707,7 @@ export async function handleSend(args: string[]): Promise<void> {
           try {
             target = await spawnClaudeSession({ cwd, stateDir, lingerSec, model, effort, autocompact, spawnTrust, label: startLabel });
           } catch (e) {
-            if (e instanceof WorkspaceNotTrustedError) fail(e.message);
+            if (e instanceof WorkspaceNotTrustedError || e instanceof WorkspaceLauncherError) fail(e.message);
             fail((e instanceof Error ? e.message : String(e)) + sandboxHint());
           }
           notes.push(`Started ${target.name} (a background Claude Code session on ${describeModelChoice(model, effort)}; it stops after ${formatDuration(lingerSec * 1000)} idle).`);

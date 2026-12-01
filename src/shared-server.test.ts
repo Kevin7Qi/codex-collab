@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import net from "node:net";
 import { wakeThread } from "./codex-wake";
+import { connectDirect } from "./client";
 import { findWindowsLauncher, windowsLaunch } from "./windows-launcher";
 import {
   acceptKeyFor,
@@ -168,6 +169,33 @@ function fakeServer(socketPath: string | null, onRequest: Handler, opts: { silen
     stop: () => server.stop(true),
   };
 }
+
+test.skipIf(!onWindows)("Codex attach, private launch and wake explain when the launcher is excluded", async () => {
+  const workspace = shortTempDir();
+  const bin = join(workspace, "AppData", "Roaming", "npm");
+  const launcher = join(bin, "codex.cmd");
+  const socketPath = join(workspace, "control.sock");
+  const overrides = { PATH: bin, CODEX_COLLAB_SERVER: "shared", CODEX_COLLAB_SERVER_SOCKET: socketPath };
+  const previous = Object.keys(overrides).map(key => [key, process.env[key]] as const);
+  try {
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(socketPath, "");
+    Object.assign(process.env, overrides);
+    await expect(connectDirect({ cwd: workspace })).rejects.toThrow("codex is not on PATH.");
+    writeFileSync(launcher, "");
+    const detail = `Skipped launcher "${launcher}" because it is inside the target workspace and could be written by sandboxed processes. Install it outside the workspace, or use a project directory instead of your Windows profile as the workspace.`;
+    await expect(connectDirect({ cwd: workspace })).rejects.toThrow(detail);
+    await expect(connectAppServer({ cwd: workspace })).rejects.toThrow(`Could not attach to the Codex app-server at ${socketPath}: ${detail}`);
+    expect(await wakeThread("01a0985a-445b-7ee2-85b5-52e2b36a6ba4", { cwd: workspace, hooksRun: true, own: () => null }))
+      .toEqual({ woke: false, why: detail });
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
 
 test.skipIf(!onWindows)("Codex wake finds the shared-server proxy outside its target workspace", async () => {
   const dir = shortTempDir();

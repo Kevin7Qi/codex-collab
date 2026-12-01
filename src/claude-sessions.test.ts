@@ -1093,6 +1093,28 @@ describeUnix("spawnClaudeSession", () => {
   });
 });
 
+test.skipIf(process.platform !== "win32")("Windows Claude startup distinguishes an excluded launcher from a missing launcher", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "cc-launcher-"));
+  const cwd = join(dir, "profile");
+  const bin = join(cwd, "AppData", "Roaming", "npm");
+  const launcher = join(bin, "claude.cmd");
+  const previousPath = process.env.PATH;
+  try {
+    mkdirSync(bin, { recursive: true });
+    process.env.PATH = bin;
+    const opts = { cwd, stateDir: join(dir, "state-spawn-excluded") };
+    await expect(spawnClaudeSession(opts)).rejects.toThrow("Could not start a Claude Code session: `claude` is not on PATH.");
+    writeFileSync(launcher, "");
+    await expect(spawnClaudeSession(opts)).rejects.toThrow(
+      `Could not start a Claude Code session: Skipped launcher "${launcher}" because it is inside the target workspace and could be written by sandboxed processes. Install it outside the workspace, or use a project directory instead of your Windows profile as the workspace.`,
+    );
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describeUnix("reaper", () => {
   const idleEntry = (pid: number, extra: Record<string, unknown>) => ({
     pid, procStart: sleeperStart, status: "idle", ...extra,

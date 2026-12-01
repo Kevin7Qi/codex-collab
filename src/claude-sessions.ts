@@ -26,6 +26,7 @@ import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
 import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
 import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
+import { WorkspaceLauncherError } from "./windows-launcher";
 
 /** A live Claude Code session as the registry describes it. */
 export interface ClaudeSession {
@@ -848,8 +849,12 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
   const label = opts.resume ? opts.resume.label : opts.label;
   const name = spawnedSessionName(opts.cwd, label);
   const lingerSec = opts.lingerSec ?? DEFAULT_SPAWN_LINGER_SEC;
-  const bin = opts.claudeBin ?? claudeExecutable(process.env.PATH, wsRoot);
-  if (!bin) throw new Error("Could not start a Claude Code session: `claude` is not on PATH.");
+  let skipped: string | undefined;
+  const bin = opts.claudeBin ?? claudeExecutable(process.env.PATH, wsRoot, candidate => { skipped ??= candidate; });
+  if (!bin) {
+    if (skipped) throw new WorkspaceLauncherError(skipped, "Could not start a Claude Code session: ");
+    throw new Error("Could not start a Claude Code session: `claude` is not on PATH.");
+  }
   // The model and effort are the caller's to choose, because the user pays
   // for them: a lookup has no need of the most capable model thinking hard.
   // Whatever is not chosen stays Claude Code's own default.

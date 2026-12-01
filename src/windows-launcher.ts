@@ -5,9 +5,9 @@ function canonical(path: string): string {
   try { return realpathSync(path); } catch { return win32.normalize(path); }
 }
 
-function searchDirs(path: string | undefined, isWorkspace: (path: string) => boolean): string[] {
+function searchDirs(path: string | undefined): string[] {
   return (path ?? "").split(";").map(dir => dir.replace(/^"(.*)"$/, "$1")).filter(dir =>
-    /^[a-z]:[\\/]|^\\\\[^\\]/i.test(dir) && !isWorkspace(dir) && !isWorkspace(canonical(dir)));
+    /^[a-z]:[\\/]|^\\\\[^\\]/i.test(dir));
 }
 
 function workspaceMatcher(cwd = process.cwd()): (dir: string) => boolean {
@@ -19,18 +19,36 @@ function workspaceMatcher(cwd = process.cwd()): (dir: string) => boolean {
   });
 }
 
-export function findWindowsLauncher(name: string, path: string | undefined, cwd?: string): string | undefined {
+export function findWindowsLauncher(
+  name: string, path: string | undefined, cwd?: string, onSkipped?: (file: string) => void,
+): string | undefined {
   const names = win32.extname(name) ? [name] : [`${name}.exe`, `${name}.cmd`, `${name}.bat`];
   const isWorkspace = workspaceMatcher(cwd);
-  for (const dir of searchDirs(path, isWorkspace)) {
+  for (const dir of searchDirs(path)) {
+    const resolvedDir = isWorkspace(dir) ? dir : canonical(dir);
+    const insideWorkspace = isWorkspace(resolvedDir);
+    if (insideWorkspace && !onSkipped) continue;
     for (const candidate of names) {
       const file = win32.join(dir, candidate);
       try {
         if (!statSync(file).isFile()) continue;
-        const resolved = realpathSync(file);
-        if (!isWorkspace(win32.dirname(resolved))) return resolved;
+        if (insideWorkspace) {
+          onSkipped?.(win32.join(resolvedDir, candidate));
+        } else {
+          const resolved = realpathSync(file);
+          if (!isWorkspace(win32.dirname(resolved))) return resolved;
+          onSkipped?.(resolved);
+        }
       } catch { /* not a usable launcher */ }
     }
+  }
+}
+
+export class WorkspaceLauncherError extends Error {
+  readonly code = "ENOENT";
+
+  constructor(file: string, prefix = "") {
+    super(`${prefix}Skipped launcher "${file}" because it is inside the target workspace and could be written by sandboxed processes. Install it outside the workspace, or use a project directory instead of your Windows profile as the workspace.`);
   }
 }
 
@@ -62,8 +80,12 @@ export function windowsLaunch(
     env[pathOverride[0]] = pathOverride[1];
   }
   const path = pathOverride ? pathOverride[1] : process.env.PATH;
-  const file = win32.isAbsolute(name) ? name : findWindowsLauncher(name, path, cwd);
-  if (!file) throw Object.assign(new Error(`Cannot find ${name} on PATH outside the workspace`), { code: "ENOENT" });
+  let skipped: string | undefined;
+  const file = win32.isAbsolute(name) ? name : findWindowsLauncher(name, path, cwd, candidate => { skipped ??= candidate; });
+  if (!file) {
+    if (skipped) throw new WorkspaceLauncherError(skipped);
+    throw Object.assign(new Error(`${name} is not on PATH.`), { code: "ENOENT" });
+  }
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args, env };
 
   if (win32.basename(name, win32.extname(name)).toLowerCase() === "codex") {

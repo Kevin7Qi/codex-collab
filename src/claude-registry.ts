@@ -46,14 +46,14 @@ export function sessionsDir(): string {
   return process.env.CODEX_COLLAB_SESSIONS_DIR ?? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
 }
 
-export function claudeExecutable(path = process.env.PATH, cwd?: string): string | undefined {
+export function claudeExecutable(path = process.env.PATH, cwd?: string, onSkipped?: (file: string) => void): string | undefined {
   if (process.platform !== "win32") return "claude";
-  const exe = findWindowsLauncher("claude.exe", path, cwd);
+  const exe = findWindowsLauncher("claude.exe", path, cwd, onSkipped);
   if (exe) return exe;
-  const shim = findWindowsLauncher("claude.cmd", path, cwd);
+  const shim = findWindowsLauncher("claude.cmd", path, cwd, onSkipped);
   if (shim) {
     const npmBin = join(dirname(shim), "node_modules", "@anthropic-ai", "claude-code", "bin");
-    return findWindowsLauncher("claude.exe", npmBin, cwd);
+    return findWindowsLauncher("claude.exe", npmBin, cwd, onSkipped);
   }
 }
 
