@@ -1287,7 +1287,7 @@ export async function handleRecvTask(args: string[]): Promise<void> {
     try { wakeOn = loadUserConfig()["codex-wake"] === "on"; } catch { /* unreadable: off */ }
     if (!wakeOn) return;
     try {
-      const outcome = await wakeThread(threadId);
+      const outcome = await wakeThread(threadId, { cwd: task.cwd });
       console.log(outcome.woke ? `Woke Codex thread ${threadId} with the notice.` : `Did not wake Codex thread ${threadId}: ${outcome.why}`);
     } catch (e) {
       console.log(`Could not wake Codex thread ${threadId}: ${e instanceof Error ? e.message : String(e)}`);

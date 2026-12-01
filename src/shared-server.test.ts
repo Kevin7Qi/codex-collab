@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import net from "node:net";
+import { wakeThread } from "./codex-wake";
 import { findWindowsLauncher, windowsLaunch } from "./windows-launcher";
 import {
   acceptKeyFor,
@@ -167,6 +168,40 @@ function fakeServer(socketPath: string | null, onRequest: Handler, opts: { silen
     stop: () => server.stop(true),
   };
 }
+
+test.skipIf(!onWindows)("Codex wake finds the shared-server proxy outside its target workspace", async () => {
+  const dir = shortTempDir();
+  const workspace = join(dir, "workspace");
+  const localBin = join(workspace, "node_modules", ".bin");
+  const socketPath = join(dir, "control.sock");
+  const overrides = {
+    PATH: `${localBin};${dir};${process.env.PATH}`,
+    CODEX_COLLAB_SERVER_SOCKET: socketPath,
+    FIXTURE_BUN: process.execPath,
+  };
+  const previous = Object.keys(overrides).map(key => [key, process.env[key]] as const);
+  const fake = fakeServer(null, (msg, reply) => reply({ id: msg.id, result: { thread: { status: { type: "active" } } } }));
+  try {
+    mkdirSync(localBin, { recursive: true });
+    writeFileSync(join(localBin, "codex.cmd"), "");
+    writeFileSync(socketPath, "");
+    writeFileSync(join(dir, "codex.cmd"), '@echo off\r\n"%FIXTURE_BUN%" "%~dp0proxy.cjs"\r\n');
+    writeFileSync(join(dir, "proxy.cjs"), `
+      const socket = require("node:net").connect(${fake.server.port}, "127.0.0.1");
+      process.stdin.pipe(socket).pipe(process.stdout);
+    `);
+    Object.assign(process.env, overrides);
+    expect(await wakeThread("01a0985a-445b-7ee2-85b5-52e2b36a6ba4", { cwd: workspace, hooksRun: true, own: () => null }))
+      .toEqual({ woke: false, why: "in a turn" });
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fake.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
 
 test.skipIf(!onWindows)("shared-server attaches through a Windows Codex cmd shim", async () => {
   const dir = shortTempDir();

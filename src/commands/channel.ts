@@ -230,7 +230,7 @@ export async function handleChannelHost(args: string[]): Promise<void> {
         if (taken.length > 0) claimedByWake.set(threadId, taken);
         else claimedByWake.delete(threadId);
       };
-      void wakeThread(threadId, { onTaken }).then((outcome) => {
+      void wakeThread(threadId, { cwd: wsRoot, onTaken }).then((outcome) => {
         if (outcome.woke) {
           notWoken.delete(threadId);
           log(`woke Codex thread ${threadId} with ${outcome.messages === 1 ? "a message" : `${outcome.messages} messages`}`);

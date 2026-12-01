@@ -111,6 +111,7 @@ export async function wakeThread(
   threadId: string,
   opts: {
     connect?: () => Promise<Client>;
+    cwd?: string;
     root?: string;
     onTaken?: (taken: Taken[]) => void;
     hooksRun?: boolean;
@@ -144,8 +145,9 @@ export async function wakeThread(
     if (opts.connect) {
       client = await opts.connect();
     } else {
-      if (!existsSync(controlSocketPath())) return unheld("no shared app-server");
-      client = await connectShared({ socketPath: controlSocketPath() });
+      const socketPath = controlSocketPath();
+      if (!existsSync(socketPath)) return unheld("no shared app-server");
+      client = await connectShared({ socketPath, cwd: opts.cwd });
     }
   } catch {
     return unheld("no shared app-server");
