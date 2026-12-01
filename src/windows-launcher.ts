@@ -37,15 +37,22 @@ export function windowsLaunch(
 ): { file: string; args: string[]; env: NodeJS.ProcessEnv; windowsVerbatimArguments?: boolean } {
   const [name, ...args] = command;
   const env = { ...process.env, ...overrides };
-  const path = (overrides && Object.entries(overrides).find(([key]) => /^path$/i.test(key))?.[1]) ?? process.env.PATH;
+  const pathOverride = Object.entries(overrides ?? {}).find(([key]) => /^path$/i.test(key));
+  if (pathOverride) {
+    for (const key of Object.keys(env)) {
+      if (/^path$/i.test(key)) delete env[key];
+    }
+    env[pathOverride[0]] = pathOverride[1];
+  }
+  const path = pathOverride ? pathOverride[1] : process.env.PATH;
   const file = win32.isAbsolute(name) ? name : findWindowsLauncher(name, path, cwd);
   if (!file) throw Object.assign(new Error(`Cannot find ${name} on PATH outside the workspace`), { code: "ENOENT" });
-  for (const key of Object.keys(env)) {
-    if (/^(path|nodefaultcurrentdirectoryinexepath|codex_collab_launcher_\d+)$/i.test(key)) delete env[key];
-  }
-  env.PATH = searchDirs(path, workspaceMatcher(cwd)).join(";");
-  env.NoDefaultCurrentDirectoryInExePath = "1";
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args, env };
+
+  for (const key of Object.keys(env)) {
+    if (/^(nodefaultcurrentdirectoryinexepath|codex_collab_launcher_\d+)$/i.test(key)) delete env[key];
+  }
+  env.NoDefaultCurrentDirectoryInExePath = "1";
 
   const values = [file, ...args];
   if (values.some(value => /["\r\n\0]/.test(value))) throw new Error("Invalid Windows launcher argument");

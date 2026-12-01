@@ -38,10 +38,29 @@ test.skipIf(!onWindows)("Windows app-server launcher resolves only from absolute
     expect(launch.args).toEqual(["/d", "/s", "/v:off", "/c",
       '""%CODEX_COLLAB_LAUNCHER_0%" "%CODEX_COLLAB_LAUNCHER_1%" "%CODEX_COLLAB_LAUNCHER_2%" "%CODEX_COLLAB_LAUNCHER_3%" "%CODEX_COLLAB_LAUNCHER_4%""',
     ]);
-    expect(launch.env.PATH).toBe(trusted);
+    expect(launch.env.PATH).toBe(`.;${workspace};"${trusted}"`);
     expect(launch.env.NoDefaultCurrentDirectoryInExePath).toBe("1");
     expect(launch.env.CODEX_COLLAB_LAUNCHER_0).toBe(launcher);
     expect(launch.env.CODEX_COLLAB_LAUNCHER_4).toBe("C:\\a & b\\100%!.sock");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!onWindows)("Windows app-server launcher leaves the workspace's tools on the child PATH", () => {
+  const dir = shortTempDir();
+  try {
+    const workspace = join(dir, "workspace");
+    const venv = join(workspace, ".venv", "Scripts");
+    const installed = join(dir, "installed");
+    mkdirSync(venv, { recursive: true });
+    mkdirSync(installed);
+    const launcher = join(installed, "codex.exe");
+    writeFileSync(launcher, "");
+    const path = `.;${workspace};${venv};"${installed}"`;
+    const launch = windowsLaunch(["codex", "app-server"], { Path: path }, workspace);
+    expect(launch.file).toBe(launcher);
+    expect(Object.entries(launch.env).filter(([key]) => /^path$/i.test(key))).toEqual([["Path", path]]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
