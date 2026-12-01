@@ -963,6 +963,12 @@ describe("approval wiring", () => {
     const request = new AbortController();
     const started = Promise.withResolvers<void>();
     const prompted = Promise.withResolvers<void>();
+    const repliesDuringPause: unknown[] = [];
+    let approval: Promise<unknown>;
+    const approveMethod = "item/commandExecution/requestApproval";
+    const approvalParams = {
+      threadId: "thr-1", turnId: "turn-1", itemId: "appr-remote", command: "echo fixture",
+    };
     let pendingId: string | null = null;
     const approvalsDir = join(TEST_LOG_DIR, "approvals");
     const approvalHandler = new InteractiveApprovalHandler(approvalsDir, () => {}, {
@@ -986,15 +992,17 @@ describe("approval wiring", () => {
       killSignalsDir: TEST_KILL_DIR,
       timeoutMs: 200,
       onTurnId: () => started.resolve(),
+      onBeforeInterrupt: async () => {
+        repliesDuringPause.push(await approval);
+        repliesDuringPause.push(await requestHandlers.get(approveMethod)?.({ ...approvalParams, itemId: "appr-late" }));
+      },
     }).catch((e: unknown) => e);
     await started.promise;
-    const approval = Promise.resolve(requestHandlers.get("item/commandExecution/requestApproval")!({
-      threadId: "thr-1", turnId: "turn-1", itemId: "appr-remote", command: "echo fixture",
-    }, 0, request.signal)).catch((e: unknown) => e);
+    approval = Promise.resolve(requestHandlers.get(approveMethod)!(approvalParams, 0, request.signal)).catch((e: unknown) => e);
     await prompted.promise;
     if (resolvedBeforeTimeout) request.abort(SERVER_REQUEST_RESOLVED);
     expect(await turn).toMatchObject({ message: expect.stringMatching(/^Turn timed out/) });
-    expect(await approval).toMatchObject({ message: "Approval appr-remote cancelled" });
+    expect(repliesDuringPause).toEqual([NO_RESPONSE, NO_RESPONSE]);
     expect<string | null>(pendingId).toBe(resolvedBeforeTimeout ? null : "appr-remote");
     expect(existsSync(join(approvalsDir, "appr-remote.json"))).toBe(false);
   });
@@ -1267,7 +1275,7 @@ describe("runTurnWithGoalFollow", () => {
     // The app-server proceeds after another client answers, without a local decision file.
     emit("turn/completed", completedTurn(approvalTurnId));
     emit("turn/started", startedTurn(approvalTurnId === "turn-1" ? "turn-2" : "turn-3"));
-    expect(await cancelled).toMatchObject({ message: "Approval appr-remote cancelled" });
+    expect(await cancelled).toBe(NO_RESPONSE);
     expect(await failure).toMatchObject({ message: expect.stringMatching(/Goal did not complete.*paused/) });
     expect(pendingApproval).toBe(false);
   });

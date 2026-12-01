@@ -12,7 +12,7 @@ import {
   type TurnResult, type ItemStartedParams, type ItemCompletedParams, type DeltaParams,
   type ErrorNotificationParams, type AutoApprovalReviewParams,
   type CommandApprovalRequest, type FileChangeApprovalRequest,
-  type ApprovalPolicy, type ApprovalsReviewer, type ReasoningEffort,
+  type ApprovalDecision, type ApprovalPolicy, type ApprovalsReviewer, type ReasoningEffort,
 } from "./types";
 import type { EventDispatcher } from "./events";
 import { APPROVAL_TURN_COMPLETED, type ApprovalHandler } from "./approvals";
@@ -769,7 +769,7 @@ export async function runTurnWithGoalFollow(
           if (killed) break;
           if (connectionDown !== null) throw connectionDown;
           if (Date.now() >= deadlineMs) {
-            approvals.close();
+            approvals.stop();
             await pauseAndInterrupt(null, "on timeout");
             throw new TurnTimeoutError(
               `Goal did not complete within ${Math.round(opts.timeoutMs / 1000)}s — goal paused (resume with a new turn, or kill --clear to abandon)`,
@@ -783,7 +783,7 @@ export async function runTurnWithGoalFollow(
           await new Promise((r) => setTimeout(r, GOAL_CONTINUATION_POLL_MS));
         }
         if (killed) {
-          approvals.close();
+          approvals.stop();
           return await finishKilled(turnId);
         }
         if (turnId === null) { goal = await readGoal(); continue; }
@@ -804,7 +804,7 @@ export async function runTurnWithGoalFollow(
           lastTurnError = completed.turn.error?.message;
           lastTurnErrorInfo = completed.turn.error?.codexErrorInfo ?? null;
         } catch (e) {
-          approvals.close();
+          approvals.stop();
           if (e instanceof KillSignalError) {
             return await finishKilled(turnId);
           }
@@ -1288,7 +1288,7 @@ async function executeTurn(
       durationMs: Date.now() - startTime,
     };
   } catch (e) {
-    approvals.close();
+    approvals.stop();
     // Both branches need to stop the server-side turn. Without this, the
     // client closes but the turn keeps running on the app-server: the broker
     // stream stays busy until the orphan watchdog (~30 min) fires, blocking
@@ -1480,6 +1480,25 @@ function registerApprovalHandlers(
     }
     return requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
   };
+  const answerApproval = async (
+    signal: AbortSignal | undefined, decide: (signal: AbortSignal) => Promise<ApprovalDecision>,
+  ) => {
+    if (!signal || signal.aborted) return NO_RESPONSE;
+    try {
+      const decision = await decide(signal);
+      return signal.aborted ? NO_RESPONSE : { decision };
+    } catch (e) {
+      if (signal.aborted) return NO_RESPONSE;
+      throw e;
+    }
+  };
+  // Keep the handlers installed during shutdown so a new approval request
+  // doesn't fall through to the catch-all, which would decline it.
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    for (const controller of controllers.values()) controller.abort();
+  };
 
   // Approval requests (server -> client requests expecting a response).
   // The AppServerClient.onRequest handler returns the result directly;
@@ -1493,9 +1512,7 @@ function registerApprovalHandlers(
       async (params, _id, requestSignal) => {
         const request = params as CommandApprovalRequest;
         const signal = await signalFor(request, requestSignal);
-        if (!signal || signal.aborted) return NO_RESPONSE;
-        const decision = await approvalHandler.handleCommandApproval(request, signal);
-        return { decision };
+        return answerApproval(signal, (s) => approvalHandler.handleCommandApproval(request, s));
       },
     ),
   );
@@ -1506,9 +1523,7 @@ function registerApprovalHandlers(
       async (params, _id, requestSignal) => {
         const request = params as FileChangeApprovalRequest;
         const signal = await signalFor(request, requestSignal);
-        if (!signal || signal.aborted) return NO_RESPONSE;
-        const decision = await approvalHandler.handleFileChangeApproval(request, signal);
-        return { decision };
+        return answerApproval(signal, (s) => approvalHandler.handleFileChangeApproval(request, s));
       },
     ),
   );
@@ -1521,10 +1536,9 @@ function registerApprovalHandlers(
       controllers.get(group)?.abort(APPROVAL_TURN_COMPLETED);
       controllers.delete(group);
     },
+    stop,
     close(): void {
-      if (closed) return;
-      closed = true;
-      for (const controller of controllers.values()) controller.abort();
+      stop();
       for (const unsub of unsubs) unsub();
     },
   };
