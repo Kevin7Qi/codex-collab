@@ -12,9 +12,11 @@ function searchDirs(path: string | undefined, isWorkspace: (path: string) => boo
 
 function workspaceMatcher(cwd = process.cwd()): (dir: string) => boolean {
   const workspace = win32.resolve(cwd);
-  const realWorkspace = canonical(workspace);
-  return (dir) =>
-    win32.relative(workspace, dir) === "" || win32.relative(realWorkspace, dir) === "";
+  const roots = [workspace, canonical(workspace)];
+  return dir => roots.some(root => {
+    const relative = win32.relative(root, dir);
+    return relative !== ".." && !relative.startsWith("..\\") && !win32.isAbsolute(relative);
+  });
 }
 
 export function findWindowsLauncher(name: string, path: string | undefined, cwd?: string): string | undefined {

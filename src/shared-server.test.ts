@@ -24,21 +24,27 @@ test.skipIf(!onWindows)("Windows app-server launcher resolves only from absolute
   const dir = shortTempDir();
   try {
     const workspace = join(dir, "workspace");
+    const venv = join(workspace, ".venv", "Scripts");
+    const localBin = join(workspace, "node_modules", ".bin");
     const trusted = join(dir, "installed & tools");
-    mkdirSync(workspace);
+    mkdirSync(venv, { recursive: true });
+    mkdirSync(localBin, { recursive: true });
     mkdirSync(trusted);
     writeFileSync(join(workspace, "codex.exe"), "");
+    writeFileSync(join(venv, "codex.exe"), "");
+    writeFileSync(join(localBin, "claude.cmd"), "");
     const launcher = join(trusted, "codex.cmd");
     writeFileSync(launcher, "");
-    expect(findWindowsLauncher("codex", `.;${workspace}`, workspace)).toBeUndefined();
+    expect(findWindowsLauncher("codex", `.;${workspace};${venv}`, workspace)).toBeUndefined();
+    expect(findWindowsLauncher("claude", localBin, workspace)).toBeUndefined();
     const launch = windowsLaunch(["codex", "app-server", "proxy", "--sock", "C:\\a & b\\100%!.sock"], {
-      PATH: `.;${workspace};"${trusted}"`,
+      PATH: `.;${workspace};${venv};"${trusted}"`,
     }, workspace);
     expect(launch.file).toMatch(/\\System32\\cmd\.exe$/i);
     expect(launch.args).toEqual(["/d", "/s", "/v:off", "/c",
       '""%CODEX_COLLAB_LAUNCHER_0%" "%CODEX_COLLAB_LAUNCHER_1%" "%CODEX_COLLAB_LAUNCHER_2%" "%CODEX_COLLAB_LAUNCHER_3%" "%CODEX_COLLAB_LAUNCHER_4%""',
     ]);
-    expect(launch.env.PATH).toBe(`.;${workspace};"${trusted}"`);
+    expect(launch.env.PATH).toBe(`.;${workspace};${venv};"${trusted}"`);
     expect(launch.env.NoDefaultCurrentDirectoryInExePath).toBe("1");
     expect(launch.env.CODEX_COLLAB_LAUNCHER_0).toBe(launcher);
     expect(launch.env.CODEX_COLLAB_LAUNCHER_4).toBe("C:\\a & b\\100%!.sock");
@@ -85,7 +91,7 @@ test.skipIf(!onWindows)("Windows launcher lookup allows per-user installs when l
     expect(findWindowsLauncher("codex", path)).toBe(join(workspace, "codex.exe"));
     expect(findWindowsLauncher("codex", path, workspace)).toBe(codex);
     expect(findWindowsLauncher("claude.exe", path, workspace)).toBe(claude);
-    expect(findWindowsLauncher("codex", installs)).toBe(codex);
+    expect(findWindowsLauncher("codex", installs)).toBeUndefined();
   } finally {
     process.chdir(previousCwd);
     rmSync(dir, { recursive: true, force: true });
