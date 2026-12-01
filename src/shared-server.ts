@@ -29,6 +29,7 @@ import { createRpcEndpoint, NO_RESPONSE } from "./rpc";
 import { terminateProcessTree } from "./process";
 import { connectDirectWithRetry, type AppServerClient, type ConnectOptions } from "./client";
 import type { InitializeParams, InitializeResponse } from "./types";
+import { windowsLaunch } from "./windows-launcher";
 
 /** How a connection reaches the app-server. Reported by `health` and by the
  *  broker's handshake, so a user can always tell whether Codex's own server
@@ -81,6 +82,7 @@ export function serverPreference(
 
 export interface SharedConnectOptions {
   socketPath: string;
+  cwd?: string;
   env?: NodeJS.ProcessEnv;
   /** Request timeout in ms. Defaults to config.requestTimeout. */
   requestTimeout?: number;
@@ -96,10 +98,10 @@ function sharedTransport(opts: SharedConnectOptions): { socket: Duplex; connect:
     const socket = new net.Socket();
     return { socket, connect: (ready) => { socket.connect({ path: opts.socketPath }, ready); } };
   }
-  if (/["\r\n]/.test(opts.socketPath)) throw new Error("Invalid Windows Codex socket path");
-  const child = spawn("cmd.exe", ["/d", "/s", "/v:off", "/c", '"codex app-server proxy --sock "%CODEX_COLLAB_PROXY_SOCKET%""'], {
-    env: { ...process.env, ...opts.env, CODEX_COLLAB_PROXY_SOCKET: opts.socketPath },
-    stdio: ["pipe", "pipe", "pipe"], windowsHide: true, windowsVerbatimArguments: true,
+  const launch = windowsLaunch(["codex", "app-server", "proxy", "--sock", opts.socketPath], opts.env, opts.cwd);
+  const child = spawn(launch.file, launch.args, {
+    env: launch.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
+    windowsVerbatimArguments: launch.windowsVerbatimArguments,
   });
   const socket = Duplex.from({ readable: child.stdout, writable: child.stdin });
   let stderr = "";
@@ -470,7 +472,7 @@ export async function connectAppServer(opts?: ConnectOptions): Promise<AppServer
     const socketPath = controlSocketPath(env);
     if (existsSync(socketPath)) {
       try {
-        return await connectShared({ socketPath, requestTimeout: opts?.requestTimeout, env });
+        return await connectShared({ socketPath, requestTimeout: opts?.requestTimeout, env: opts?.env, cwd: opts?.cwd });
       } catch (e) {
         const detail = e instanceof Error ? e.message : String(e);
         if (preference === "shared") throw attachRequiredError(socketPath, detail);

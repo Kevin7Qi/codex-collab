@@ -14,6 +14,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
+import { findWindowsLauncher } from "./windows-launcher";
 
 let readWindowsProcessStart: ((pid: number) => string) | undefined;
 
@@ -45,16 +46,15 @@ export function sessionsDir(): string {
   return process.env.CODEX_COLLAB_SESSIONS_DIR ?? join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
 }
 
-export function claudeExecutable(path = process.env.PATH): string {
+export function claudeExecutable(path = process.env.PATH, cwd?: string): string | undefined {
   if (process.platform !== "win32") return "claude";
-  const exe = Bun.which("claude.exe", { PATH: path });
+  const exe = findWindowsLauncher("claude.exe", path, cwd);
   if (exe) return exe;
-  const shim = Bun.which("claude.cmd", { PATH: path });
+  const shim = findWindowsLauncher("claude.cmd", path, cwd);
   if (shim) {
-    const npmExe = join(dirname(shim), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
-    if (existsSync(npmExe)) return npmExe;
+    const npmBin = join(dirname(shim), "node_modules", "@anthropic-ai", "claude-code", "bin");
+    return findWindowsLauncher("claude.exe", npmBin, cwd);
   }
-  return "claude";
 }
 
 /** Windows FILETIME (100 ns ticks), or the exact UTC/C `ps -o lstart=`
@@ -272,12 +272,13 @@ export function claudeCodeVersion(): string | null {
   let value: string | null = null;
   try {
     // `claude --version` prints e.g. "2.1.241 (Claude Code)".
-    const out = execFileSync(claudeExecutable(), ["--version"], {
+    const bin = claudeExecutable();
+    const out = bin && execFileSync(bin, ["--version"], {
       encoding: "utf-8",
       timeout: 5000,
       stdio: ["ignore", "pipe", "ignore"],
     });
-    value = /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null;
+    value = out ? /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null : null;
   } catch { /* absent, not executable, or too slow — treat as unknown */ }
   claudeVersionCache = { value };
   return value;

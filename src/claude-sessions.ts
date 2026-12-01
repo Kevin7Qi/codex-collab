@@ -845,7 +845,8 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
   const label = opts.resume ? opts.resume.label : opts.label;
   const name = spawnedSessionName(opts.cwd, label);
   const lingerSec = opts.lingerSec ?? DEFAULT_SPAWN_LINGER_SEC;
-  const bin = opts.claudeBin ?? claudeExecutable();
+  const bin = opts.claudeBin ?? claudeExecutable(process.env.PATH, wsRoot);
+  if (!bin) throw new Error("Could not start a Claude Code session: `claude` is not on PATH.");
   // The model and effort are the caller's to choose, because the user pays
   // for them: a lookup has no need of the most capable model thinking hard.
   // Whatever is not chosen stays Claude Code's own default.
@@ -966,8 +967,10 @@ function entryIdentity(entry: Record<string, unknown>, pid: number): EntryIdenti
  *  and only for a process verified to be that session. */
 export function stopClaudeSession(session: SpawnedSession, claudeBin = claudeExecutable()): "asked" | "signalled" | "untouched" {
   try {
-    execFileSync(claudeBin, ["stop", session.id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
-    return "asked";
+    if (claudeBin) {
+      execFileSync(claudeBin, ["stop", session.id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
+      return "asked";
+    }
   } catch { /* fall through to the signal */ }
   if (!isVerifiablyOurs(session)) return "untouched";
   try {

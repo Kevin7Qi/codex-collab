@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import net from "node:net";
+import { findWindowsLauncher, windowsLaunch } from "./windows-launcher";
 import {
   acceptKeyFor,
   connectAppServer,
@@ -18,6 +19,33 @@ import {
 } from "./shared-server";
 
 const onWindows = process.platform === "win32";
+
+test.skipIf(!onWindows)("Windows app-server launcher resolves only from absolute PATH entries outside the workspace", () => {
+  const dir = shortTempDir();
+  try {
+    const workspace = join(dir, "workspace");
+    const trusted = join(dir, "installed & tools");
+    mkdirSync(workspace);
+    mkdirSync(trusted);
+    writeFileSync(join(workspace, "codex.exe"), "");
+    const launcher = join(trusted, "codex.cmd");
+    writeFileSync(launcher, "");
+    expect(findWindowsLauncher("codex", `.;${workspace}`, workspace)).toBeUndefined();
+    const launch = windowsLaunch(["codex", "app-server", "proxy", "--sock", "C:\\a & b\\100%!.sock"], {
+      PATH: `.;${workspace};"${trusted}"`,
+    }, workspace);
+    expect(launch.file).toMatch(/\\System32\\cmd\.exe$/i);
+    expect(launch.args).toEqual(["/d", "/s", "/v:off", "/c",
+      '""%CODEX_COLLAB_LAUNCHER_0%" "%CODEX_COLLAB_LAUNCHER_1%" "%CODEX_COLLAB_LAUNCHER_2%" "%CODEX_COLLAB_LAUNCHER_3%" "%CODEX_COLLAB_LAUNCHER_4%""',
+    ]);
+    expect(launch.env.PATH).toBe(trusted);
+    expect(launch.env.NoDefaultCurrentDirectoryInExePath).toBe("1");
+    expect(launch.env.CODEX_COLLAB_LAUNCHER_0).toBe(launcher);
+    expect(launch.env.CODEX_COLLAB_LAUNCHER_4).toBe("C:\\a & b\\100%!.sock");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 // Unix socket paths have a ~104-byte ceiling; macOS's TMPDIR is long, so
 // keep the tail short and let the per-test dir carry the uniqueness.

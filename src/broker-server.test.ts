@@ -19,9 +19,11 @@ import type { FileSink, Subprocess } from "bun";
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 let tempDir: string;
+let tempTools: string | undefined;
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), "broker-server-test-"));
+  tempTools = process.platform === "win32" ? mkdtempSync(join(tmpdir(), "broker-server-tools-")) : undefined;
 });
 
 /**
@@ -59,6 +61,7 @@ afterEach(async () => {
   await Promise.all(spawnedProcesses.map((p) => p.exited.catch(() => undefined)));
   spawnedProcesses.length = 0;
   await removeDirWithRetry(tempDir);
+  if (tempTools) await removeDirWithRetry(tempTools);
 }, 15_000);
 
 const spawnedProcesses: Subprocess[] = [];
@@ -229,7 +232,8 @@ function createMockCodex(dir: string, opts?: {
   const staleCompletionReplay = opts?.staleCompletionReplay ?? false;
   const activeTurnId = opts?.activeTurnId ?? null;
 
-  const interruptLog = join(dir, "interrupts.log");
+  const tools = tempTools ?? dir;
+  const interruptLog = join(tools, "interrupts.log");
   const script = `#!/usr/bin/env bun
 import { appendFileSync } from "node:fs";
 // Mock codex app-server for broker-server tests
@@ -632,8 +636,8 @@ process.stdin.on("end", () => process.exit(0));
 process.stdin.on("error", () => process.exit(1));
 `;
 
-  writeMockCodexScript(dir, script);
-  return dir; // The dir to prepend to PATH
+  writeMockCodexScript(tools, script);
+  return tools;
 }
 
 /**
