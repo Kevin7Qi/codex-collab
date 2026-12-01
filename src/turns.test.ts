@@ -1,6 +1,6 @@
 import { describe, expect, test, beforeEach } from "bun:test";
 import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn } from "./turns";
-import { NO_RESPONSE } from "./rpc";
+import { NO_RESPONSE, SERVER_REQUEST_RESOLVED, type ServerRequestHandler } from "./rpc";
 import { EventDispatcher } from "./events";
 import { autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
 import type { ApprovalHandler } from "./approvals";
@@ -33,7 +33,7 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 type NotificationMap = Map<string, Set<(params: unknown) => void>>;
-type RequestHandlerMap = Map<string, (params: unknown) => unknown | Promise<unknown>>;
+type RequestHandlerMap = Map<string, ServerRequestHandler>;
 
 interface MockClientKit {
   client: AppServerClient;
@@ -88,7 +88,7 @@ function buildMockClient(
       // the wildcard path.
       return () => {};
     },
-    onRequest(method: string, handler: (params: unknown) => unknown | Promise<unknown>): () => void {
+    onRequest(method: string, handler: ServerRequestHandler): () => void {
       requestHandlers.set(method, handler);
       return () => { requestHandlers.delete(method); };
     },
@@ -959,6 +959,46 @@ describe("updateThreadStatus", () => {
 });
 
 describe("approval wiring", () => {
+  test.each([true, false])("pending approval after timeout depends on whether it was resolved before cleanup (%s)", async (resolvedBeforeTimeout) => {
+    const request = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const prompted = Promise.withResolvers<void>();
+    let pendingId: string | null = null;
+    const approvalsDir = join(TEST_LOG_DIR, "approvals");
+    const approvalHandler = new InteractiveApprovalHandler(approvalsDir, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (approval) => {
+        pendingId = approval?.id ?? null;
+        if (approval) prompted.resolve();
+      },
+    });
+    const { client, requestHandlers } = buildMockClient((method) => {
+      if (method === "turn/start") return inProgressTurn("turn-1");
+      if (method === "turn/interrupt") {
+        request.abort(SERVER_REQUEST_RESOLVED);
+        return {};
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    const turn = runTurn(client, "thr-1", [{ type: "text", text: "go" }], {
+      dispatcher: new EventDispatcher(join(TEST_LOG_DIR, "approval-resolution.log"), () => {}),
+      approvalHandler,
+      killSignalsDir: TEST_KILL_DIR,
+      timeoutMs: 200,
+      onTurnId: () => started.resolve(),
+    }).catch((e: unknown) => e);
+    await started.promise;
+    const approval = Promise.resolve(requestHandlers.get("item/commandExecution/requestApproval")!({
+      threadId: "thr-1", turnId: "turn-1", itemId: "appr-remote", command: "echo fixture",
+    }, 0, request.signal)).catch((e: unknown) => e);
+    await prompted.promise;
+    if (resolvedBeforeTimeout) request.abort(SERVER_REQUEST_RESOLVED);
+    expect(await turn).toMatchObject({ message: expect.stringMatching(/^Turn timed out/) });
+    expect(await approval).toMatchObject({ message: "Approval appr-remote cancelled" });
+    expect<string | null>(pendingId).toBe(resolvedBeforeTimeout ? null : "appr-remote");
+    expect(existsSync(join(approvalsDir, "appr-remote.json"))).toBe(false);
+  });
+
   test("approval requests are routed through the handler", async () => {
     const approvalCalls: string[] = [];
     const mockApprovalHandler: ApprovalHandler = {

@@ -10,6 +10,7 @@ import type {
 } from "./types";
 import { validateId } from "./config";
 import { sanitizeForTerminal } from "./questions";
+import { SERVER_REQUEST_RESOLVED } from "./rpc";
 
 export interface ApprovalHandler {
   handleCommandApproval(req: CommandApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision>;
@@ -180,7 +181,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     // Keep the flag on abnormal abort so finalization can classify the exit.
     const onAbort = () => {
       removeFiles();
-      if (signal?.reason === APPROVAL_TURN_COMPLETED) clearPending();
+      if (signal?.reason === APPROVAL_TURN_COMPLETED || signal?.reason === SERVER_REQUEST_RESOLVED) clearPending();
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {

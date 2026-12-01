@@ -769,6 +769,7 @@ export async function runTurnWithGoalFollow(
           if (killed) break;
           if (connectionDown !== null) throw connectionDown;
           if (Date.now() >= deadlineMs) {
+            approvals.close();
             await pauseAndInterrupt(null, "on timeout");
             throw new TurnTimeoutError(
               `Goal did not complete within ${Math.round(opts.timeoutMs / 1000)}s — goal paused (resume with a new turn, or kill --clear to abandon)`,
@@ -781,7 +782,10 @@ export async function runTurnWithGoalFollow(
           }
           await new Promise((r) => setTimeout(r, GOAL_CONTINUATION_POLL_MS));
         }
-        if (killed) return await finishKilled(turnId);
+        if (killed) {
+          approvals.close();
+          return await finishKilled(turnId);
+        }
         if (turnId === null) { goal = await readGoal(); continue; }
 
         continuationTurns++;
@@ -800,6 +804,7 @@ export async function runTurnWithGoalFollow(
           lastTurnError = completed.turn.error?.message;
           lastTurnErrorInfo = completed.turn.error?.codexErrorInfo ?? null;
         } catch (e) {
+          approvals.close();
           if (e instanceof KillSignalError) {
             return await finishKilled(turnId);
           }
@@ -1283,6 +1288,7 @@ async function executeTurn(
       durationMs: Date.now() - startTime,
     };
   } catch (e) {
+    approvals.close();
     // Both branches need to stop the server-side turn. Without this, the
     // client closes but the turn keeps running on the app-server: the broker
     // stream stays busy until the orphan watchdog (~30 min) fires, blocking
@@ -1462,8 +1468,8 @@ function registerApprovalHandlers(
   const completed = new Set<string | null>();
   let closed = false;
   const approvalGroup = (turnId: string): string | null => perTurn ? turnId : null;
-  const signalFor = async (request: CommandApprovalRequest | FileChangeApprovalRequest): Promise<AbortSignal | undefined> => {
-    if (!(await ours()) || closed) return;
+  const signalFor = async (request: CommandApprovalRequest | FileChangeApprovalRequest, requestSignal?: AbortSignal): Promise<AbortSignal | undefined> => {
+    if (!(await ours()) || closed || requestSignal?.aborted) return;
     if (client.server.kind === "shared" && !withinScope(request, scope())) return;
     const group = approvalGroup(request.turnId);
     if (completed.has(group)) return;
@@ -1472,7 +1478,7 @@ function registerApprovalHandlers(
       controller = new AbortController();
       controllers.set(group, controller);
     }
-    return controller.signal;
+    return requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
   };
 
   // Approval requests (server -> client requests expecting a response).
@@ -1484,9 +1490,9 @@ function registerApprovalHandlers(
   unsubs.push(
     client.onRequest(
       "item/commandExecution/requestApproval",
-      async (params) => {
+      async (params, _id, requestSignal) => {
         const request = params as CommandApprovalRequest;
-        const signal = await signalFor(request);
+        const signal = await signalFor(request, requestSignal);
         if (!signal || signal.aborted) return NO_RESPONSE;
         const decision = await approvalHandler.handleCommandApproval(request, signal);
         return { decision };
@@ -1497,9 +1503,9 @@ function registerApprovalHandlers(
   unsubs.push(
     client.onRequest(
       "item/fileChange/requestApproval",
-      async (params) => {
+      async (params, _id, requestSignal) => {
         const request = params as FileChangeApprovalRequest;
-        const signal = await signalFor(request);
+        const signal = await signalFor(request, requestSignal);
         if (!signal || signal.aborted) return NO_RESPONSE;
         const decision = await approvalHandler.handleFileChangeApproval(request, signal);
         return { decision };
@@ -1516,6 +1522,7 @@ function registerApprovalHandlers(
       controllers.delete(group);
     },
     close(): void {
+      if (closed) return;
       closed = true;
       for (const controller of controllers.values()) controller.abort();
       for (const unsub of unsubs) unsub();
