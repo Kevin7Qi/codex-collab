@@ -72,6 +72,35 @@ test.skipIf(!onWindows)("Windows app-server launcher leaves the workspace's tool
   }
 });
 
+test.skipIf(!onWindows)("Windows npm Codex launcher prioritizes a trusted Node runtime without dropping project tools", () => {
+  const dir = shortTempDir();
+  try {
+    const workspace = join(dir, "workspace");
+    const venv = join(workspace, ".venv", "Scripts");
+    const npm = join(dir, "npm");
+    const node = join(dir, "Node runtime");
+    mkdirSync(venv, { recursive: true });
+    mkdirSync(npm);
+    mkdirSync(node);
+    writeFileSync(join(npm, "codex.cmd"), [
+      '@IF EXIST "%~dp0node.exe" (SET "_prog=%~dp0node.exe") ELSE (SET "_prog=node")',
+      '@"%_prog%" "%~dp0node_modules\\@openai\\codex\\bin\\codex.js" %*',
+    ].join("\r\n"));
+    writeFileSync(join(venv, "node.exe"), "");
+    writeFileSync(join(node, "node.exe"), "");
+    const path = `${venv};${npm};${node}`;
+    const launch = windowsLaunch(["codex", "app-server"], { Path: path }, workspace);
+    expect(launch.env.Path).toBe(`${node};${path}`);
+    expect(() => windowsLaunch(["codex", "app-server"], { Path: `${venv};${npm}` }, workspace))
+      .toThrow("Cannot find a trusted node.exe");
+
+    writeFileSync(join(npm, "node.exe"), "");
+    expect(windowsLaunch(["codex", "app-server"], { Path: path }, workspace).env.Path).toBe(path);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(!onWindows)("Windows launcher lookup allows per-user installs when launched from the profile", () => {
   const dir = shortTempDir();
   const previousCwd = process.cwd();

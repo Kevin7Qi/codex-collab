@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { win32 } from "node:path";
 
 function canonical(path: string): string {
@@ -34,6 +34,21 @@ export function findWindowsLauncher(name: string, path: string | undefined, cwd?
   }
 }
 
+function npmCodexNodeDir(shim: string, path: string | undefined, cwd?: string): string | undefined {
+  if (!/[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.js\b/i.test(readFileSync(shim, "utf8"))) return;
+  const dir = win32.dirname(shim);
+  if (existsSync(win32.join(dir, "node.exe"))) {
+    if (findWindowsLauncher("node.exe", dir, cwd)) return;
+    throw new Error("Cannot use the Codex shim's adjacent node.exe outside the workspace");
+  }
+  const node = findWindowsLauncher("node.exe", path, cwd);
+  const nodeDir = node && win32.dirname(node);
+  if (!nodeDir || nodeDir.includes(";")) {
+    throw Object.assign(new Error("Cannot find a trusted node.exe on PATH for the Codex npm shim"), { code: "ENOENT" });
+  }
+  return nodeDir;
+}
+
 export function windowsLaunch(
   command: string[], overrides?: NodeJS.ProcessEnv, cwd?: string,
 ): { file: string; args: string[]; env: NodeJS.ProcessEnv; windowsVerbatimArguments?: boolean } {
@@ -50,6 +65,14 @@ export function windowsLaunch(
   const file = win32.isAbsolute(name) ? name : findWindowsLauncher(name, path, cwd);
   if (!file) throw Object.assign(new Error(`Cannot find ${name} on PATH outside the workspace`), { code: "ENOENT" });
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args, env };
+
+  if (win32.basename(name, win32.extname(name)).toLowerCase() === "codex") {
+    const nodeDir = npmCodexNodeDir(file, path, cwd);
+    if (nodeDir) {
+      const pathKey = Object.keys(env).find(key => /^path$/i.test(key)) ?? "PATH";
+      env[pathKey] = `${nodeDir};${path ?? ""}`;
+    }
+  }
 
   for (const key of Object.keys(env)) {
     if (/^(nodefaultcurrentdirectoryinexepath|codex_collab_launcher_\d+)$/i.test(key)) delete env[key];
