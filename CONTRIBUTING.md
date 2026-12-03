@@ -29,6 +29,8 @@ bun run test:ci       # typecheck + tests the way CI runs them: no `claude` on P
 
 RUN_INTEGRATION=1 bun test   # include integration tests (requires codex CLI + credentials)
 RUN_UPDATE_E2E=1 bun test src/update-e2e.test.ts   # self-update E2E against a local mock release host (POSIX, requires codex CLI)
+CODEX_COLLAB_CONTRACTS=1 bun test contracts/   # contract tests against the live codex and claude CLIs (signed in; spends a few trivial model turns)
+bun run test:fake-models   # real CLIs against scripted loopback model APIs, no sign-in (see scripts/fake-models/README.md)
 ```
 
 All tests must pass and type checking must be clean before submitting a PR.
