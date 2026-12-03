@@ -155,6 +155,10 @@ export async function waitForTask(stateDir: string, id: string, timeoutMs: numbe
     const record = loadTask(stateDir, id);
     if (!record) return null;
     const now = settled(record);
+    if (now !== record && record.receiver && now.status === "failed") {
+      const latest = loadTask(stateDir, id);
+      if (latest && FINAL_STATUSES.has(latest.status)) return latest;
+    }
     if (FINAL_STATUSES.has(now.status) || Date.now() >= deadline) return now;
     await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))));
   }

@@ -27,7 +27,7 @@ import {
   writeTask,
   type TaskRecord,
 } from "./claude-tasks";
-import { exitCodeFor, statusLine } from "./commands/task-outcome";
+import { exitCodeFor, statusLine, waitForTask } from "./commands/task-outcome";
 
 const ROOT = mkdtempSync(join(tmpdir(), "codex-collab-tasks-"));
 let n = 0;
@@ -113,6 +113,32 @@ describe("task records", () => {
     expect(loadTask(stateDir, "cafecafe")).toBeNull();
     expect(listTasks(stateDir).map((t) => t.id)).toEqual([task.id]);
     expect(listTasks(freshStateDir())).toEqual([]);
+  });
+
+  test.each(["replied", "failed", "running"] as const)("waiting rechecks the record when the receiver exits and the record is %s", async (status) => {
+    const stateDir = freshStateDir();
+    const task = createTask(stateDir, fields);
+    const pid = 4242;
+    updateTask(stateDir, task.id, { status: "running", receiver: { pid, procStart: null, pidDomain: null } });
+    const error = Object.assign(new Error("no such process"), { code: "ESRCH" });
+    const kill = process.kill;
+    const signal = spyOn(process, "kill").mockImplementation((target, sig) => {
+      if (target !== pid || sig !== 0) return kill(target, sig);
+      updateTask(stateDir, task.id, { status, ...(status === "replied" ? { reply: { text: "done", fromName: "fake-claude" } } : {}) });
+      throw error;
+    });
+    try {
+      const result = await waitForTask(stateDir, task.id, 1000);
+      expect(signal).toHaveBeenCalledWith(pid, 0);
+      if (status === "running") {
+        expect(result).toEqual(expect.objectContaining({ status: "failed", error: expect.stringContaining("the process collecting the reply is gone") }));
+      } else {
+        expect(result).toEqual(loadTask(stateDir, task.id));
+        expect(result?.status).toBe(status);
+      }
+    } finally {
+      signal.mockRestore();
+    }
   });
 
   test("tasks list newest first, and an id resolves exactly or by a unique prefix", () => {
