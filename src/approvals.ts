@@ -10,11 +10,14 @@ import type {
 } from "./types";
 import { validateId } from "./config";
 import { sanitizeForTerminal } from "./questions";
+import { SERVER_REQUEST_RESOLVED } from "./rpc";
 
 export interface ApprovalHandler {
   handleCommandApproval(req: CommandApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision>;
   handleFileChangeApproval(req: FileChangeApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision>;
 }
+
+export const APPROVAL_TURN_COMPLETED = Symbol("approval turn completed");
 
 /** Auto-approve all requests immediately. */
 export const autoApproveHandler: ApprovalHandler = {
@@ -43,9 +46,9 @@ export interface InteractiveApprovalOptions {
   workspaceDir?: string;
   /** Decision-file poll interval in ms (default 1000; tests use small values). */
   pollIntervalMs?: number;
-  /** Fired with the request when an approval starts blocking, and with null
-   *  on every resolution path (decision, abort, timeout, error) — callers
-   *  mirror this into the run record so observers can see a blocked run.
+  /** Mirrors the latest pending request, or null when no approval remains.
+   *  On abnormal turn abort, run finalization reads and clears the flag to
+   *  classify the exit.
    *  Exceptions are swallowed; a broken observer must not break approvals. */
   onPending?: (pending: PendingApproval | null) => void;
 }
@@ -56,6 +59,8 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   private workspaceDir?: string;
   private pollIntervalMs: number;
   private onPending?: (pending: PendingApproval | null) => void;
+  private readonly pending = new Map<string, PendingApproval>();
+  private mirroredPending: PendingApproval | null = null;
 
   constructor(
     private approvalsDir: string,
@@ -69,6 +74,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   }
 
   private notifyPending(pending: PendingApproval | null): void {
+    this.mirroredPending = pending;
     try {
       this.onPending?.(pending);
     } catch (e) {
@@ -78,6 +84,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
 
   async handleCommandApproval(req: CommandApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
     const id = validateId(req.approvalId ?? req.itemId);
+    if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.cwd;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
     this.onProgress(`APPROVAL NEEDED`);
@@ -99,18 +106,17 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       threadId: req.threadId,
       turnId: req.turnId,
     });
-    this.notifyPending({
+    return this.pollForDecision({
       id,
       kind: "commandExecution",
       summary: req.command ?? req.reason ?? null,
       requestedAt: new Date().toISOString(),
-    });
-
-    return this.pollForDecision(id, APPROVAL_TIMEOUT_MS, signal);
+    }, signal);
   }
 
   async handleFileChangeApproval(req: FileChangeApprovalRequest, signal?: AbortSignal): Promise<ApprovalDecision> {
     const id = validateId(req.itemId);
+    if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.grantRoot;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
     this.onProgress(`APPROVAL NEEDED (file change)`);
@@ -126,14 +132,12 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       threadId: req.threadId,
       turnId: req.turnId,
     });
-    this.notifyPending({
+    return this.pollForDecision({
       id,
       kind: "fileChange",
       summary: req.reason ?? null,
       requestedAt: new Date().toISOString(),
-    });
-
-    return this.pollForDecision(id, APPROVAL_TIMEOUT_MS, signal);
+    }, signal);
   }
 
   private writeRequestFile(id: string, data: unknown): void {
@@ -145,10 +149,18 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     }
   }
 
-  private async pollForDecision(id: string, timeoutMs: number, signal?: AbortSignal): Promise<ApprovalDecision> {
+  private async pollForDecision(pending: PendingApproval, signal?: AbortSignal): Promise<ApprovalDecision> {
+    const { id } = pending;
     const decisionPath = join(this.approvalsDir, `${id}.decision`);
     const requestPath = join(this.approvalsDir, `${id}.json`);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Date.now() + APPROVAL_TIMEOUT_MS;
+    const clearPending = () => {
+      if (this.pending.get(id) !== pending) return;
+      this.pending.delete(id);
+      if (this.mirroredPending === pending) {
+        this.notifyPending([...this.pending.values()].at(-1) ?? null);
+      }
+    };
 
     let filesRemoved = false;
     const removeFiles = () => {
@@ -165,11 +177,17 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
       }
     };
 
-    // Turn finalization can exit before the poll wakes. Remove the IPC
-    // files on abort, but leave the run's pending flag for finalization
-    // to read when choosing the exit code.
-    signal?.addEventListener("abort", removeFiles, { once: true });
+    // Remove the IPC files before turn finalization or follow can proceed.
+    // Keep the flag on abnormal abort so finalization can classify the exit.
+    const onAbort = () => {
+      removeFiles();
+      if (signal?.reason === APPROVAL_TURN_COMPLETED || signal?.reason === SERVER_REQUEST_RESOLVED) clearPending();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
+      this.pending.delete(id);
+      this.pending.set(id, pending);
+      this.notifyPending(pending);
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
         if (existsSync(decisionPath)) {
@@ -189,11 +207,11 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
         }
         await new Promise((r) => setTimeout(r, this.pollIntervalMs));
       }
-      throw new Error(`Approval ${id} timed out waiting for decision after ${timeoutMs / 1000}s`);
+      throw new Error(`Approval ${id} timed out waiting for decision after ${APPROVAL_TIMEOUT_MS / 1000}s`);
     } finally {
-      signal?.removeEventListener("abort", removeFiles);
+      signal?.removeEventListener("abort", onAbort);
       removeFiles();
-      this.notifyPending(null);
+      if (!signal?.aborted) clearPending();
     }
   }
 }

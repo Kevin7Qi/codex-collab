@@ -299,6 +299,11 @@ process.stdin.on("data", (chunk) => {
         respond({ id: msg.id, result: { unsubscribed: [...unsubscribed], calls: [...calls], approvalAnswers: [...approvalAnswers] } });
         break;
 
+      case "mock/resolveApproval":
+        respond({ method: "serverRequest/resolved", params: { threadId: msg.params.threadId, requestId: "approval-" + (approvalIdCounter - 1) } });
+        respond({ id: msg.id, result: {} });
+        break;
+
       case "mock/foreignApproval": {
         // A server request for a thread the caller names (default: one no
         // broker client ever claimed) — what a shared app-server sends every
@@ -2408,6 +2413,30 @@ setInterval(() => {}, 1000);
   });
 
   describe("approval forwarding", () => {
+    test("a remotely resolved approval identifies the forwarded request", async () => {
+      const sockPath = testSocketPath(tempDir);
+      const mockDir = createMockCodex(tempDir, { sendTurnCompleted: false, sendApproval: true });
+      const proc = spawnBroker(endpointFor(sockPath), mockDir);
+      await waitForSocket(sockPath);
+
+      try {
+        const client = await TestClient.connectAndInit(sockPath);
+        try {
+          const threadId = "thread-001";
+          await client.request("turn/start", { threadId, input: [{ type: "text", text: "hello" }] });
+          await waitFor(() => client.messages.some(m => m.method === "item/commandExecution/requestApproval"), 3000);
+          const request = client.messages.find(m => m.method === "item/commandExecution/requestApproval");
+          await client.request("mock/resolveApproval", { threadId });
+          const resolved = client.messages.filter(m => m.method === "serverRequest/resolved");
+          expect(resolved.map(m => m.params)).toEqual([{ threadId, requestId: request?.id }]);
+        } finally {
+          await client.close();
+        }
+      } finally {
+        proc.kill();
+      }
+    }, 15_000);
+
     test("client receives forwarded approval request and responds — round-trip", async () => {
 
       const sockPath = testSocketPath(tempDir);

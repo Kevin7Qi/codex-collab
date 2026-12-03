@@ -99,18 +99,6 @@ export interface ThreadStartResponse {
   reasoningEffort?: string;
 }
 
-export interface ThreadForkParams {
-  threadId: string;
-  model?: string;
-  cwd?: string;
-  approvalPolicy?: ApprovalPolicy;
-  approvalsReviewer?: ApprovalsReviewer;
-  sandbox?: string | null;
-  config?: Record<string, unknown>;
-  ephemeral?: boolean;
-  excludeTurns?: boolean;
-}
-
 // --- Turns ---
 
 export interface UserInput {

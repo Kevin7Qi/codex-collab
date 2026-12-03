@@ -210,7 +210,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `-m, --model <model>` | 模型名称（默认: 自动选择最新可用模型） |
 | `-r, --reasoning <level>` | none, minimal, low, medium, high, xhigh, max, ultra（默认: 自动选择模型支持的最高级别，上限为 `xhigh`） |
 | `-s, --sandbox <mode>` | read-only, workspace-write, danger-full-access（默认: workspace-write）。`review` 不接受此参数：审查始终以 read-only 运行 |
-| `--resume <id>` | 恢复已有会话 |
+| `--resume <id>` | （仅 `run`）恢复已有会话 |
 | `--approval <policy>` | 审批策略: never, on-request, on-failure, untrusted, auto（默认: never）。`auto`: Codex 的 Guardian 审查器自主批准或拒绝每个请求，绝不阻塞等待人工；决策以 Guardian 进度行的形式实时展示。`review` 不接受此参数：Codex 将审查子代理的审批策略锁定为 `never`，该参数不可能生效 |
 | `--memory` | 允许 Codex 的记忆功能学习本次运行创建的会话。默认: 创建的会话会执行 `thread/memoryMode/set mode=disabled`；恢复的会话永不改动（该标记按会话持久保存，你自己创建的会话应继续进入你的记忆）。只作用于 Codex 的*本地*记忆整合（`~/.codex/memories`）；`personality` 属于显式用户配置（非学习所得），不受影响。持久化设置: `config memory true` |
 | `--timeout <sec>` | 单轮超时时间，单位秒（默认: 3600，最大 2147483）。存在进行中的 goal 时，该时限约束整个 goal，超时会先暂停 goal 再退出。用于 `ask` 时为回答等待时限（默认 600）；用于 `next` 时为等待上限（默认无限期等待） |
@@ -274,7 +274,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `1` | 失败 |
 | `3` | 超时；进行中的 goal 会先被暂停（可恢复） |
 | `4` | 被中断（`kill`） |
-| `5` | 因等待审批而中止；该审批请求已失效，请用更长的 `--timeout` 恢复，或改用 `--approval auto` |
+| `5` | 因等待审批而中止，审批请求已失效。请用更长的 `--timeout` 恢复任务或重新运行审查；`run` 也可用 `--approval auto`。 |
 | `6` | broker 占用且无可用回退；瞬态问题，可重试 |
 | `7` | goal 因受阻或用量/预算达到上限而结束；用 `run --resume` 恢复并给出指引，或用 `kill --clear` 放弃 |
 | `8` | 该线程被其他 Codex 进程持有（桌面应用或终端会话）——等其释放或在相应界面关闭即可，不会丢失数据 |
