@@ -6,7 +6,7 @@
 // a real `claude`.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -62,9 +62,22 @@ import {
 } from "./claude-sessions";
 import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
 
-// Sleepers, ps and sh fakes: Unix only, like the messaging this serves.
 const onWindows = process.platform === "win32";
-const describeUnix = onWindows ? describe.skip : describe;
+const claudeProjectKey = (path: string) => onWindows ? path.replaceAll("\\", "/") : path;
+const deadChild = () => spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+const fakeClaudeSource = join(import.meta.dir, "session-fixture.ts");
+const claudeAddress = (name: string) => onWindows ? `\\\\.\\pipe\\LOCAL\\claude-test-${name}-${randomUUID()}` : join(root, `${name}.sock`);
+let defaultAddress: string;
+
+async function listeningAddress(name: string) {
+  const address = claudeAddress(name);
+  const server = net.createServer(socket => socket.end());
+  await new Promise<void>((resolve, reject) => server.once("error", reject).listen(address, resolve));
+  return {
+    address,
+    close: () => new Promise<void>(resolve => server.close(() => resolve())),
+  };
+}
 
 test("job state follows the Claude profile unless explicitly overridden", () => {
   const env = process.env;
@@ -96,8 +109,13 @@ const previousClaudeConfig = process.env.CODEX_COLLAB_CLAUDE_CONFIG;
 let jobs: string;
 
 beforeAll(async () => {
-  if (onWindows) return;
-  root = mkdtempSync(join(tmpdir(), "cc-sessions-"));
+  root = realpathSync(mkdtempSync(join(tmpdir(), "cc-sessions-")));
+  defaultAddress = claudeAddress("default");
+  if (onWindows) {
+    const build = Bun.spawn([process.execPath, "build", fakeClaudeSource, "--compile", "--outfile", join(root, "claude.exe")], { cwd: root, stderr: "pipe" });
+    const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
+    if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
+  }
   registry = join(root, "sessions");
   jobs = join(root, "jobs");
   wsA = join(root, "ws-a");
@@ -119,14 +137,13 @@ beforeAll(async () => {
   process.env.CODEX_COLLAB_CLAUDE_CONFIG = join(root, "claude.json");
   // A live process that is not this one: listClaudeSessions skips our own pid
   // (that is where a `send` registers itself).
-  sleeper = spawn("sleep", ["300"], { stdio: "ignore" });
+  sleeper = spawnRegistryHolder();
   await new Promise((r) => setTimeout(r, 50));
   sleeperStart = procStartOf(sleeper.pid!);
-});
+}, 20_000);
 
 afterAll(() => {
-  if (onWindows) return;
-  try { sleeper.kill(); } catch { /* gone */ }
+  try { sleeper?.kill(); } catch { /* gone */ }
   if (previousRegistry === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR;
   else process.env.CODEX_COLLAB_SESSIONS_DIR = previousRegistry;
   if (previousJobs === undefined) delete process.env.CODEX_COLLAB_JOBS_DIR;
@@ -137,7 +154,7 @@ afterAll(() => {
   else process.env.CODEX_HOME = previousCodexHome;
   if (previousClaudeConfig === undefined) delete process.env.CODEX_COLLAB_CLAUDE_CONFIG;
   else process.env.CODEX_COLLAB_CLAUDE_CONFIG = previousClaudeConfig;
-  rmSync(root, { recursive: true, force: true });
+  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 function register(file: string, overrides: Record<string, unknown>): void {
@@ -146,12 +163,13 @@ function register(file: string, overrides: Record<string, unknown>): void {
       pid: sleeper.pid!,
       cwd: wsA,
       name: "live-a",
-      socketPath: "/tmp/cc-socks/1.sock",
+      socketPath: defaultAddress,
       version: "2.1.261",
       procStart: sleeperStart,
       sessionId: "00000000-0000-4000-8000-000000000001",
     }),
     ...overrides,
+    ...(onWindows && "procStart" in overrides ? { procStartFt: overrides.procStart } : {}),
   };
   writeFileSync(join(registry, file), JSON.stringify(entry));
 }
@@ -161,13 +179,13 @@ function clearRegistry(): void {
   mkdirSync(registry, { recursive: true });
 }
 
-describeUnix("listClaudeSessions", () => {
+describe("listClaudeSessions", () => {
   test("lists a live session in the workspace, and hides it from another workspace", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, {});
     const inA = await listClaudeSessions({ cwd: wsA });
     expect(inA.map((s) => s.name)).toEqual(["live-a"]);
-    expect(inA[0].socketPath).toBe("/tmp/cc-socks/1.sock");
+    expect(inA[0].socketPath).toBe(defaultAddress);
     expect(inA[0].status).toBe("idle");
     expect(await listClaudeSessions({ cwd: wsB })).toEqual([]);
     expect((await listClaudeSessions({ cwd: wsB, all: true })).map((s) => s.name)).toEqual(["live-a"]);
@@ -181,16 +199,16 @@ describeUnix("listClaudeSessions", () => {
 
   test("where ps cannot run (Codex's sandbox), a session whose socket is still in place lists", async () => {
     clearRegistry();
-    const socket = join(root, "live.sock");
-    writeFileSync(socket, "");
-    register(`${sleeper.pid}.json`, { messagingSocketPath: socket });
+    const socket = await listeningAddress("live");
+    register(`${sleeper.pid}.json`, { messagingSocketPath: socket.address });
     setProcStartReaderForTests(() => { throw new Error("Operation not permitted"); });
     try {
       expect((await listClaudeSessions({ cwd: wsA })).map((s) => s.name)).toEqual(["live-a"]);
       // The session exited and took its socket with it.
-      rmSync(socket);
+      await socket.close();
       expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     } finally {
+      await socket.close();
       setProcStartReaderForTests(null);
     }
   });
@@ -220,9 +238,8 @@ describeUnix("listClaudeSessions", () => {
 
   test("from another pid domain (Codex's sandbox from 0.154), a session lists on its socket, unverified", async () => {
     clearRegistry();
-    const socket = join(root, "foreign.sock");
-    writeFileSync(socket, "");
-    register(`${sleeper.pid}.json`, { messagingSocketPath: socket, pidDomain: "linux:m:pid:[4026531836]", procStart: "236353382" });
+    const socket = await listeningAddress("foreign");
+    register(`${sleeper.pid}.json`, { messagingSocketPath: socket.address, pidDomain: "linux:m:pid:[4026531836]", procStart: "236353382" });
     // In another PID namespace every host pid answers ESRCH — which must
     // not be read as "the session is dead": the domain is checked first.
     setProcProbesForTests({
@@ -233,9 +250,10 @@ describeUnix("listClaudeSessions", () => {
       const [s] = await listClaudeSessions({ cwd: wsA });
       expect(s.name).toBe("live-a");
       expect(s.verified).toBe(false);
-      rmSync(socket);
+      await socket.close();
       expect(await listClaudeSessions({ cwd: wsA })).toEqual([]);
     } finally {
+      await socket.close();
       setProcProbesForTests(null);
     }
   });
@@ -265,7 +283,7 @@ describeUnix("listClaudeSessions", () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "zed", kind: "interactive" });
     // A second live process for a second entry.
-    const other = spawn("sleep", ["300"], { stdio: "ignore" });
+    const other = spawnRegistryHolder();
     try {
       const start = procStartOf(other.pid!);
       register(`${other.pid}.json`, { pid: other.pid, procStart: start, name: "alpha", kind: "bg" });
@@ -411,7 +429,7 @@ test.skipIf(!onWindows)("reads the same Windows FILETIME as PowerShell without r
   }
 }, 20_000);
 
-describeUnix("process identity", () => {
+describe("process identity", () => {
   test.skipIf(process.platform !== "linux")("procStartTicksOf counts fields from the last parenthesis, whatever the process is called", () => {
     const stat = join(root, "stat-fixture");
     // comm holds spaces AND parentheses; starttime (field 22) is 236353382.
@@ -458,7 +476,7 @@ describeUnix("process identity", () => {
   });
 });
 
-describeUnix("resolveSession", () => {
+describe("resolveSession", () => {
   const sessions = ["Explore messaging", "explore-two", "claude(ws-a-abc123)"].map((name) => ({
     pid: 1, name, status: "idle" as const, kind: "interactive", cwd: "/", entrypoint: "cli", tmux: null, socketPath: "/s", sessionId: null, procStart: null, verified: true, statusUpdatedAt: null, spawned: null,
   }));
@@ -487,7 +505,7 @@ describeUnix("resolveSession", () => {
   });
 });
 
-describeUnix("spawned-session records", () => {
+describe("spawned-session records", () => {
   test("record, read, replace by pid, forget", () => {
     const stateDir = join(root, "state-records");
     const a: SpawnedSession = { id: "aaaaaaaa", pid: 11, name: "a", startedAt: "t", lingerSec: 1 };
@@ -509,7 +527,7 @@ describeUnix("spawned-session records", () => {
   });
 });
 
-describeUnix("stopped sessions and resuming", () => {
+describe("stopped sessions and resuming", () => {
   const rec = (id: string, extra: Partial<SpawnedSession> = {}): SpawnedSession =>
     ({ id, pid: 4242, name: "claude(ws-a-x)", startedAt: "t", lingerSec: 60, sessionId: `sess-${id}`, ...extra });
 
@@ -634,7 +652,7 @@ describeUnix("stopped sessions and resuming", () => {
   });
 });
 
-describeUnix("spawn helpers", () => {
+describe("spawn helpers", () => {
   test("parseBackgroundId reads claude --bg's announcement", () => {
     expect(parseBackgroundId("Starting background service…\nbackgrounded · f1c306d5 · codex-probe\n  claude agents")).toBe("f1c306d5");
     expect(parseBackgroundId("something else")).toBeNull();
@@ -787,10 +805,10 @@ describeUnix("spawn helpers", () => {
 
 /** A fake `claude` on PATH: `--bg` announces an id and registers a live
  *  entry (backed by a sleeper it starts); `stop <id>` records the call.
- *  `onStop` runs after the record — what a real stop would do to the session,
- *  such as removing its entry. `jobSessionId` is written to the job's state
+ *  `removeOnStop` removes the session's entry after logging the stop.
+ *  `jobSessionId` is written to the job's state
  *  file, as Claude Code writes the session a job runs. */
-function installFakeClaude(dir: string, opts: { register: boolean; ticks?: boolean; onStop?: string; jobSessionId?: string; refuseAutocompact?: string; refuse?: string; trustGate?: boolean }): { bin: string; stopLog: string; pidFile: string; argsLog: string; bgLog: string } {
+function installFakeClaude(dir: string, opts: { register: boolean; ticks?: boolean; removeOnStop?: string; jobSessionId?: string; refuseAutocompact?: string; refuse?: string; trustGate?: boolean }): { bin: string; stopLog: string; pidFile: string; argsLog: string; bgLog: string } {
   const stopLog = join(dir, "stop.log");
   // One line per `--bg`, refused or not.
   const bgLog = join(dir, "bg.log");
@@ -805,7 +823,12 @@ function installFakeClaude(dir: string, opts: { register: boolean; ticks?: boole
   const pidFile = join(dir, "sleeper.pid");
   // One argument per line, as `--bg` received them.
   const argsLog = join(dir, "args.log");
-  const bin = join(dir, "claude");
+  const bin = join(dir, onWindows ? "claude.exe" : "claude");
+  if (onWindows) {
+    linkSync(join(root, "claude.exe"), bin);
+    writeFileSync(join(dir, "fake-claude.json"), JSON.stringify(opts));
+    return { bin, stopLog, pidFile, argsLog, bgLog };
+  }
   // `ticks`: the start time as Claude Code records it on Linux — field 22
   // of /proc/<pid>/stat, counted from the last ")" as the reader does.
   const startLine = opts.ticks
@@ -836,7 +859,7 @@ case "$1" in
     ;;
   stop)
     echo "stop $2" >> "${stopLog}"
-    ${opts.onStop ?? ""}
+    ${opts.removeOnStop ? `rm -f '${opts.removeOnStop}'` : ""}
     ;;
 esac
 `);
@@ -861,7 +884,7 @@ function killSleeper(pidFile: string): void {
   try { process.kill(Number(readFileSync(pidFile, "utf-8").trim()), "SIGTERM"); } catch { /* gone */ }
 }
 
-describeUnix("spawnClaudeSession", () => {
+describe("spawnClaudeSession", () => {
   test("starts the session, waits for its registration, records it, arms the reaper", async () => {
     clearRegistry();
     const dir = join(root, "fake-claude-ok");
@@ -997,7 +1020,7 @@ describeUnix("spawnClaudeSession", () => {
     await expect(refused).rejects.toBeInstanceOf(WorkspaceNotTrustedError);
     // Named as it is on disk — as Claude Code names it — which on macOS is
     // under /private: /var, where the temp folders are, links there.
-    await expect(refused).rejects.toThrow(`Claude Code will not start a session in ${realpathSync(wsA)}, because the folder is not trusted.`);
+    await expect(refused).rejects.toThrow(`Claude Code will not start a session in ${resolveWorkspaceDir(wsA)}, because the folder is not trusted.`);
     await expect(refused).rejects.toThrow("only they can agree to that.");
     await expect(refused).rejects.toThrow(`Claude Code says: ${said}`);
     expect(readSpawnedSessions(stateDir)).toEqual([]);
@@ -1008,7 +1031,7 @@ describeUnix("spawnClaudeSession", () => {
     const dir = join(root, "fake-claude-trust-carried");
     mkdirSync(dir, { recursive: true });
     const fake = installFakeClaude(dir, { register: true, trustGate: true });
-    const folder = realpathSync(wsA);
+    const folder = resolveWorkspaceDir(wsA);
     writeCodexTrust({ [folder]: "trusted" });
     writeClaudeConfig({ numStartups: 7, projects: { [wsB]: { hasTrustDialogAccepted: true } } });
     try {
@@ -1016,7 +1039,7 @@ describeUnix("spawnClaudeSession", () => {
       expect(session.spawned?.id).toBe("deadbeef");
       // The workspace's root, as Claude Code is started in it; the rest of
       // the file as it was.
-      expect(readClaudeConfig()).toEqual({ numStartups: 7, projects: { [wsB]: { hasTrustDialogAccepted: true }, [folder]: { hasTrustDialogAccepted: true } } });
+      expect(readClaudeConfig()).toEqual({ numStartups: 7, projects: { [wsB]: { hasTrustDialogAccepted: true }, [claudeProjectKey(folder)]: { hasTrustDialogAccepted: true } } });
       // Refused once; started on the second try.
       expect(readFileSync(fake.bgLog, "utf-8")).toBe("bg\nbg\n");
     } finally {
@@ -1026,7 +1049,7 @@ describeUnix("spawnClaudeSession", () => {
 
   test("with spawn-trust codex, a folder Codex has not trusted is refused, says so, and nothing is written", async () => {
     clearRegistry();
-    const folder = realpathSync(wsA);
+    const folder = resolveWorkspaceDir(wsA);
     for (const [name, codex, says] of [
       ["none", {}, `Codex has not trusted ${folder} either`],
       ["untrusted", { [folder]: "untrusted" }, `Codex has ${folder} as untrusted`],
@@ -1048,7 +1071,7 @@ describeUnix("spawnClaudeSession", () => {
     clearRegistry();
     const dir = join(root, "fake-claude-trust-still");
     mkdirSync(dir, { recursive: true });
-    const folder = realpathSync(wsA);
+    const folder = resolveWorkspaceDir(wsA);
     const fake = installFakeClaude(dir, { register: true, refuse: `Workspace not trusted. Run \`claude\` in ${folder} once and accept the trust prompt, then retry.` });
     writeCodexTrust({ [folder]: "trusted" });
     writeClaudeConfig({ projects: {} });
@@ -1062,10 +1085,10 @@ describeUnix("spawnClaudeSession", () => {
     clearRegistry();
     const dir = join(root, "fake-claude-trust-already");
     mkdirSync(dir, { recursive: true });
-    const folder = realpathSync(wsA);
+    const folder = resolveWorkspaceDir(wsA);
     const fake = installFakeClaude(dir, { register: true, refuse: `Workspace not trusted. Run \`claude\` in ${folder} once and accept the trust prompt, then retry.` });
     writeCodexTrust({ [folder]: "trusted" });
-    writeClaudeConfig({ projects: { [folder]: { hasTrustDialogAccepted: true } } });
+    writeClaudeConfig({ projects: { [claudeProjectKey(folder)]: { hasTrustDialogAccepted: true } } });
     const refused = spawnClaudeSession({ cwd: wsA, stateDir: join(root, "state-spawn-trust-already"), lingerSec: 60, claudeBin: fake.bin, startReaper: () => {}, registerTimeoutMs: 5000, spawnTrust: "codex" });
     await expect(refused).rejects.toThrow(`Codex trusts ${folder}, and ${process.env.CODEX_COLLAB_CLAUDE_CONFIG} already marks it trusted, yet Claude Code refused it (spawn-trust codex).`);
     await expect(refused).rejects.not.toThrow("marked it trusted in");
@@ -1077,7 +1100,7 @@ describeUnix("spawnClaudeSession", () => {
     const dir = join(root, "fake-claude-trust-off");
     mkdirSync(dir, { recursive: true });
     const fake = installFakeClaude(dir, { register: true, trustGate: true });
-    const folder = realpathSync(wsA);
+    const folder = resolveWorkspaceDir(wsA);
     writeCodexTrust({ [folder]: "trusted" });
     writeClaudeConfig({ projects: {} });
     for (const spawnTrust of [undefined, "off"] as const) {
@@ -1115,7 +1138,7 @@ test.skipIf(process.platform !== "win32")("Windows Claude startup distinguishes 
   }
 });
 
-describeUnix("reaper", () => {
+describe("reaper", () => {
   const idleEntry = (pid: number, extra: Record<string, unknown>) => ({
     pid, procStart: sleeperStart, status: "idle", ...extra,
   });
@@ -1154,7 +1177,7 @@ describeUnix("reaper", () => {
     const stateDir = join(root, "state-reap");
     // Its own process: the fake `claude stop` only logs, so the reaper's
     // confirming look finds it still registered and signals it.
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     const exited = new Promise((r) => own.on("exit", r));
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
@@ -1185,12 +1208,11 @@ describeUnix("reaper", () => {
     // Stands in for whatever process owns this pid number in OUR domain: the
     // session itself lives in another one, where the number means something
     // else. It must survive the reaper.
-    const bystander = spawn("sleep", ["300"], { stdio: "ignore" });
+    const bystander = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     // A real `claude stop` ends the session, and its entry goes with it.
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${bystander.pid}.json`)}'` });
-    const socket = join(root, "foreign-reap.sock");
-    writeFileSync(socket, "");
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${bystander.pid}.json`) });
+    const socket = await listeningAddress("foreign-reap");
     const session: SpawnedSession = {
       id: "deadbeef", pid: bystander.pid!, name: "claude(ws-a-x)", startedAt: new Date().toISOString(), lingerSec: 1,
       procStart: "236353382", sessionId: "00000000-0000-4000-8000-000000000001",
@@ -1198,7 +1220,7 @@ describeUnix("reaper", () => {
     recordSpawnedSession(stateDir, session);
     register(`${bystander.pid}.json`, {
       pid: bystander.pid, procStart: "236353382", pidDomain: "linux:m:pid:[4026531836]",
-      messagingSocketPath: socket, statusUpdatedAt: Date.now() - 5000,
+      messagingSocketPath: socket.address, statusUpdatedAt: Date.now() - 5000,
     });
     setProcProbesForTests({ ownDomain: () => "linux:m:pid:[4026533467]" });
     try {
@@ -1210,6 +1232,7 @@ describeUnix("reaper", () => {
     } finally {
       setProcProbesForTests(null);
       bystander.kill();
+      await socket.close();
     }
   });
 
@@ -1221,10 +1244,9 @@ describeUnix("reaper", () => {
     // no signal can be sent, and the session stays.
     const fake = installFakeClaude(dir, { register: false });
     const stateDir = join(root, "state-reap-stop-fails");
-    const bystander = spawn("sleep", ["300"], { stdio: "ignore" });
+    const bystander = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
-    const socket = join(root, "stop-fails.sock");
-    writeFileSync(socket, "");
+    const socket = await listeningAddress("stop-fails");
     const session: SpawnedSession = {
       id: "deadbeef", pid: bystander.pid!, name: "claude(ws-a-x)", startedAt: new Date().toISOString(), lingerSec: 1,
       procStart: "236353382", sessionId: "00000000-0000-4000-8000-000000000001",
@@ -1232,7 +1254,7 @@ describeUnix("reaper", () => {
     recordSpawnedSession(stateDir, session);
     register(`${bystander.pid}.json`, {
       pid: bystander.pid, procStart: "236353382", pidDomain: "linux:m:pid:[4026531836]",
-      messagingSocketPath: socket, statusUpdatedAt: Date.now() - 5000,
+      messagingSocketPath: socket.address, statusUpdatedAt: Date.now() - 5000,
     });
     setProcProbesForTests({ ownDomain: () => "linux:m:pid:[4026533467]" });
     try {
@@ -1243,6 +1265,7 @@ describeUnix("reaper", () => {
     } finally {
       setProcProbesForTests(null);
       bystander.kill();
+      await socket.close();
     }
   });
 
@@ -1253,13 +1276,13 @@ describeUnix("reaper", () => {
     const stateDir = join(root, "state-reap-respawned");
     const sid = "00000000-0000-4000-8000-000000000003";
     // The process it was recorded under has exited…
-    const before = spawn("true", [], { stdio: "ignore" });
+    const before = deadChild();
     await new Promise((r) => before.on("exit", r));
     // …and the same session runs on as another one.
-    const now = spawn("sleep", ["300"], { stdio: "ignore" });
+    const now = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const nowStart = procStartOf(now.pid!);
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${now.pid}.json`)}'` });
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${now.pid}.json`) });
     const session: SpawnedSession = {
       id: "deadbee3", pid: before.pid!, name: "claude(ws-a-x)", startedAt: new Date().toISOString(), lingerSec: 1,
       procStart: "1", sessionId: sid,
@@ -1293,9 +1316,9 @@ describeUnix("reaper", () => {
     const sid = "00000000-0000-4000-8000-000000000006";
     // The session codex-collab started was stopped outside codex-collab, and
     // the user picked its conversation up in a terminal: same session id.
-    const before = spawn("true", [], { stdio: "ignore" });
+    const before = deadChild();
     await new Promise((r) => before.on("exit", r));
-    const users = spawn("sleep", ["300"], { stdio: "ignore" });
+    const users = spawnRegistryHolder();
     const signalled = new Promise((r) => users.on("exit", () => r(true)));
     await new Promise((r) => setTimeout(r, 50));
     const session: SpawnedSession = {
@@ -1320,10 +1343,10 @@ describeUnix("reaper", () => {
     const dir = join(root, "fake-claude-real-poll");
     mkdirSync(dir, { recursive: true });
     const stateDir = join(root, "state-reap-real-poll");
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${own.pid}.json`)}'` });
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${own.pid}.json`) });
     const session: SpawnedSession = {
       id: "deadbee8", pid: own.pid!, name: "claude(ws-a-x)", startedAt: new Date().toISOString(), lingerSec: 1,
       procStart: ownStart, sessionId: "00000000-0000-4000-8000-000000000008",
@@ -1343,7 +1366,7 @@ describeUnix("reaper", () => {
   test("a session that had to be signalled is not stopped if Claude Code brings it back", async () => {
     clearRegistry();
     const sid = "00000000-0000-4000-8000-000000000009";
-    const first = spawn("sleep", ["300"], { stdio: "ignore" });
+    const first = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const firstStart = procStartOf(first.pid!);
     const session: SpawnedSession = {
@@ -1357,7 +1380,7 @@ describeUnix("reaper", () => {
       // and it brings the job back as a new process.
       const stopping = stopSpawnedSession(session, { claudeBin: "/nonexistent", confirmAfterMs: 20, spacingMs: 20 });
       await new Promise((r) => setTimeout(r, 150));
-      second = spawn("sleep", ["300"], { stdio: "ignore" });
+      second = spawnRegistryHolder();
       await new Promise((r) => setTimeout(r, 50));
       register(`${second.pid}.json`, { pid: second.pid, procStart: procStartOf(second.pid!), sessionId: sid, kind: "bg", jobId: "deadbee9", status: "waiting" });
       expect(await stopping).toEqual({ gone: false, signalled: true });
@@ -1373,7 +1396,7 @@ describeUnix("reaper", () => {
     // Whatever answers to that session now: idle past the linger and past the
     // cap, so a reaper still at work would stop it — by signal, `claude` being
     // unavailable.
-    const now = spawn("sleep", ["300"], { stdio: "ignore" });
+    const now = spawnRegistryHolder();
     const signalled = new Promise((r) => now.on("exit", () => r(true)));
     await new Promise((r) => setTimeout(r, 50));
     const nowStart = procStartOf(now.pid!);
@@ -1398,10 +1421,10 @@ describeUnix("reaper", () => {
     const dir = join(root, "fake-claude-inflight");
     mkdirSync(dir, { recursive: true });
     const stateDir = join(root, "state-reap-inflight");
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${own.pid}.json`)}'` });
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${own.pid}.json`) });
     const session: SpawnedSession = {
       id: "deadbee4", pid: own.pid!, name: "claude(ws-a-x)", startedAt: new Date(Date.now() - (SPAWN_MAX_LIFETIME_SEC + 60) * 1000).toISOString(),
       lingerSec: 1, procStart: ownStart, sessionId: "00000000-0000-4000-8000-000000000004",
@@ -1447,10 +1470,10 @@ describeUnix("reaper", () => {
     const dir = join(root, "fake-claude-cap");
     mkdirSync(dir, { recursive: true });
     const stateDir = join(root, "state-reap-cap");
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${own.pid}.json`)}'` });
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${own.pid}.json`) });
     // An hour's linger that was never reached, four hours after it started.
     const session: SpawnedSession = {
       id: "deadbee5", pid: own.pid!, name: "claude(ws-a-x)", startedAt: new Date(Date.now() - (SPAWN_MAX_LIFETIME_SEC + 60) * 1000).toISOString(),
@@ -1475,10 +1498,10 @@ describeUnix("reaper", () => {
     const dir = join(root, "fake-claude-remote");
     mkdirSync(dir, { recursive: true });
     const stateDir = join(root, "state-reap-remote");
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
-    const fake = installFakeClaude(dir, { register: false, onStop: `rm -f '${join(registry, `${own.pid}.json`)}'` });
+    const fake = installFakeClaude(dir, { register: false, removeOnStop: join(registry, `${own.pid}.json`) });
     const session: SpawnedSession = {
       id: "deadbee7", pid: own.pid!, name: "claude(ws-a-x)", startedAt: new Date(Date.now() - (SPAWN_MAX_LIFETIME_SEC + 60) * 1000).toISOString(),
       lingerSec: 3600, procStart: ownStart, sessionId: "00000000-0000-4000-8000-000000000007",
@@ -1539,7 +1562,7 @@ describeUnix("reaper", () => {
     mkdirSync(dir, { recursive: true });
     const fake = installFakeClaude(dir, { register: false });
     const stateDir = join(root, "state-owed");
-    const own = spawn("sleep", ["300"], { stdio: "ignore" });
+    const own = spawnRegistryHolder();
     await new Promise((r) => setTimeout(r, 50));
     const ownStart = procStartOf(own.pid!);
     const session: SpawnedSession = {
@@ -1602,7 +1625,7 @@ describeUnix("reaper", () => {
     // Truncated, as Claude Code's rewrite leaves it for a moment, and written
     // back while the reader is still looking.
     writeFileSync(file, "");
-    spawn("sh", ["-c", `printf '%s' '${whole.replace(/'/g, "'\\''")}' > '${file}'`], { stdio: "ignore" });
+    spawn(process.execPath, ["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2])", file, whole], { stdio: "ignore" });
     expect(sessionStatusNow(sleeper.pid!)).toBe("busy");
   });
 
