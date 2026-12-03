@@ -5,7 +5,6 @@
 // host itself, with real sessions' registrations, is in commands/send.test.ts.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -48,6 +47,8 @@ import {
   writeMessage,
   type Contact,
 } from "./claude-channel";
+import { spawnRegistryHolder } from "./claude-registry";
+import { localAddress } from "./local-ipc";
 
 const ROOT = mkdtempSync(join(tmpdir(), "codex-collab-channel-"));
 const THREAD = "01a0985a-445b-7ee2-85b5-52e2b36a6ba4";
@@ -57,7 +58,6 @@ const freshState = () => {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 };
-const describeUnix = process.platform === "win32" ? describe.skip : describe;
 
 afterAll(() => {
   rmSync(ROOT, { recursive: true, force: true });
@@ -307,7 +307,8 @@ describe("the sweep", () => {
   });
 });
 
-describeUnix("reaching the host", () => {
+describe("reaching the host", () => {
+  const hostAddress = () => localAddress(ROOT, `h-${++n}`);
   /** A stand-in host: answers each request with `answer(request)`. */
   function standIn(path: string, answer: (req: Record<string, unknown>) => Record<string, unknown> | null): Server {
     const server = createServer((sock) => {
@@ -327,13 +328,13 @@ describeUnix("reaching the host", () => {
   }
 
   test("askHost: a line out, a line back; silence is a timeout, not a hang", async () => {
-    const path = join(ROOT, `h-${++n}.sock`);
+    const path = hostAddress();
     const server = standIn(path, (req) => (req.op === "ping" ? { ok: true } : null));
     await Bun.sleep(50);
     try {
       expect(await askHost(path, { op: "ping" })).toEqual({ ok: true });
       await expect(askHost(path, { op: "never" }, 200)).rejects.toThrow("did not answer within");
-      await expect(askHost(join(ROOT, "nobody.sock"), { op: "ping" }, 200)).rejects.toThrow();
+      await expect(askHost(localAddress(ROOT, "nobody"), { op: "ping" }, 200)).rejects.toThrow();
     } finally {
       server.close();
     }
@@ -341,7 +342,7 @@ describeUnix("reaching the host", () => {
 
   test("openChannel starts a host when none answers, and asks it for the address", async () => {
     const state = freshState();
-    const path = join(ROOT, `h-${++n}.sock`);
+    const path = hostAddress();
     let server: Server | null = null;
     let started = 0;
     const seen: Array<Record<string, unknown>> = [];
@@ -366,7 +367,7 @@ describeUnix("reaching the host", () => {
 
   test("a host's refusal is reported as one, and no other host is started for it", async () => {
     const state = freshState();
-    const path = join(ROOT, `h-${++n}.sock`);
+    const path = hostAddress();
     mkdirSync(join(state, "channels"), { recursive: true });
     const server = standIn(path, () => ({ ok: false, error: "no Claude Code session named" }));
     writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: null, pidDomain: null, control: path, startedAt: "" }));
@@ -407,9 +408,9 @@ describeUnix("reaching the host", () => {
   test("openChannel waits for a host that claimed the addresses and is still getting ready, and starts none of its own", async () => {
     const state = freshState();
     mkdirSync(join(state, "channels"), { recursive: true });
-    const path = join(ROOT, `h-${++n}.sock`);
+    const path = hostAddress();
     // Started by a task that went before it was ready: its claim, no state yet.
-    const host = spawn("sleep", ["30"], { stdio: "ignore" });
+    const host = spawnRegistryHolder();
     writeFileSync(hostClaimFile(state), JSON.stringify(claimOf(host.pid!)));
     let server: Server | null = null;
     const getsReady = setTimeout(() => { server = answering(path); ready(state, path); }, 300);
@@ -429,8 +430,8 @@ describeUnix("reaching the host", () => {
   test("a host that claimed the addresses and is still not ready long after it started is replaced", async () => {
     const state = freshState();
     mkdirSync(join(state, "channels"), { recursive: true });
-    const path = join(ROOT, `h-${++n}.sock`);
-    const stuck = spawn("sleep", ["30"], { stdio: "ignore" });
+    const path = hostAddress();
+    const stuck = spawnRegistryHolder();
     writeFileSync(hostClaimFile(state), JSON.stringify(claimOf(stuck.pid!, new Date(Date.now() - 60_000))));
     let server: Server | null = null;
     let started = 0;
