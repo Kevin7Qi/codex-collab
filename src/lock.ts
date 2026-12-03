@@ -27,6 +27,7 @@ export interface LockOptions {
 
 const DEFAULT_MAX_ATTEMPTS = 600;
 const DEFAULT_STALE_THRESHOLD_MS = 60_000;
+const MAX_WINDOWS_EPERM_ATTEMPTS = 50;
 
 /** Acquisition gave up while another process legitimately held the lock. */
 export class LockTimeoutError extends Error {
@@ -41,7 +42,7 @@ export class LockTimeoutError extends Error {
 }
 
 /** Open the lock file exclusively, distinguishing contention from a transient open error. */
-function tryOpen(lockPath: string, canRetry: boolean): number | "contended" | "retry" {
+function tryOpen(lockPath: string, canRetryEperm: boolean): number | "contended" | "retry" {
   try {
     return openSync(lockPath, "wx");
   } catch (e) {
@@ -49,7 +50,7 @@ function tryOpen(lockPath: string, canRetry: boolean): number | "contended" | "r
     if (code === "EEXIST") return "contended";
     // Windows can deny an open while the previous holder's lock is pending deletion.
     // Keep the original error if it persists rather than reporting a held lock.
-    if (process.platform === "win32" && code === "EPERM" && canRetry) return "retry";
+    if (process.platform === "win32" && code === "EPERM" && canRetryEperm) return "retry";
     throw e;
   }
 }
@@ -117,10 +118,12 @@ function makeRelease(fd: number, lockPath: string): () => void {
 export function acquireLockSync(lockPath: string, opts?: LockOptions): () => void {
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+  let epermAttempts = 0;
   for (let i = 0; i < maxAttempts; i++) {
-    const result = tryOpen(lockPath, i + 1 < maxAttempts);
+    const result = tryOpen(lockPath, i + 1 < maxAttempts && epermAttempts + 1 < MAX_WINDOWS_EPERM_ATTEMPTS);
     if (typeof result === "number") return makeRelease(result, lockPath);
     if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
+    else epermAttempts++;
     Bun.sleepSync(30 + Math.random() * 40);
   }
   throw new LockTimeoutError(lockPath, lockAgeMs(lockPath));
@@ -134,10 +137,12 @@ export function acquireLockSync(lockPath: string, opts?: LockOptions): () => voi
 export async function acquireLockAsync(lockPath: string, opts?: LockOptions): Promise<() => void> {
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
+  let epermAttempts = 0;
   for (let i = 0; i < maxAttempts; i++) {
-    const result = tryOpen(lockPath, i + 1 < maxAttempts);
+    const result = tryOpen(lockPath, i + 1 < maxAttempts && epermAttempts + 1 < MAX_WINDOWS_EPERM_ATTEMPTS);
     if (typeof result === "number") return makeRelease(result, lockPath);
     if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
+    else epermAttempts++;
     await Bun.sleep(30 + Math.random() * 40);
   }
   throw new LockTimeoutError(lockPath, lockAgeMs(lockPath));
