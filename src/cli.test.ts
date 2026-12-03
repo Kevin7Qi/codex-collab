@@ -81,6 +81,7 @@ describe("CLI valid commands", () => {
     expect(stdout).toContain("codex-collab");
     expect(stdout).toContain("Usage:");
     expect(stdout).toContain("messages [<id>]");
+    expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
     expect(stdout).toContain("8  thread held by another Codex process");
     expect(stdout).toMatch(/--json\s+JSON output \(threads, peek, peers, tasks, task\)/);
   });
@@ -182,10 +183,13 @@ describe("CLI invalid inputs", () => {
     expect(stderr).toContain('locks review sub-agents to approval policy "never"');
   });
 
-  it("review --resume rejects the same flags", () => {
-    const { stderr, exitCode } = run("review", "--resume", "abc123", "--approval", "never");
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("--approval");
+  it("review rejects --resume as an unknown option", () => {
+    for (const args of [["review", "--resume", "abc123"], ["--resume=abc123", "review"]]) {
+      const { stdout, stderr, exitCode } = run(...args);
+      expect(exitCode).toBe(1);
+      expect(stdout).toBe("");
+      expect(stderr).toBe("Error: Unknown option: --resume\nRun codex-collab --help for usage\n");
+    }
   });
 
   it("review rejects --goal and --budget (only run reads them)", () => {

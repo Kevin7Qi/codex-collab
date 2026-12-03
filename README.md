@@ -211,7 +211,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `-m, --model <model>` | Model name (default: auto — latest available) |
 | `-r, --reasoning <level>` | none, minimal, low, medium, high, xhigh, max, ultra (default: auto — highest the model supports, up to `xhigh`) |
 | `-s, --sandbox <mode>` | read-only, workspace-write, danger-full-access (default: workspace-write). `review` rejects this flag: reviews always run read-only |
-| `--resume <id>` | Resume existing thread |
+| `--resume <id>` | (run) Resume existing thread |
 | `--approval <policy>` | Approval policy: never, on-request, on-failure, untrusted, auto (default: never). `auto`: Codex's Guardian reviewer approves or denies each request autonomously — never blocks on a human; decisions stream as Guardian lines. `review` rejects this flag: Codex locks review sub-agents to `never`, so it could never take effect |
 | `--memory` | Let Codex's memory feature learn from threads this run creates. Default: created threads get `thread/memoryMode/set mode=disabled`; resumed threads are never touched (the flag is persistent per-thread, and a thread you created yourself should keep feeding your memory). Governs Codex's *local* memory consolidation (`~/.codex/memories`) only — the `personality` feature is explicit user config (not learned) and unaffected. Persistent form: `config memory true` |
 | `--timeout <sec>` | Turn timeout (default: 3600, max 2147483). When a goal is active it scopes the whole goal, and expiry pauses the goal before exiting. For `ask`: answer deadline (default: 600); for `next`: wait deadline (default: wait indefinitely) |
@@ -275,7 +275,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `1` | Failed |
 | `3` | Timed out — an active goal is paused first (resumable) |
 | `4` | Interrupted (`kill`) |
-| `5` | Died blocked on an approval — the request is void; resume with a longer `--timeout`, or use `--approval auto` |
+| `5` | Died blocked on an approval — the request is void. Resume the run or rerun the review with a longer `--timeout`; for `run`, `--approval auto` is also an option. |
 | `6` | Broker busy and fallback unavailable — transient, retry |
 | `7` | Goal ended blocked or usage/budget-limited — steer with `run --resume`, or abandon with `kill --clear` |
 | `8` | Thread held by another Codex process (the app or a terminal session) — wait or close it there; nothing is lost |

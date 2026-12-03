@@ -23,7 +23,7 @@ import {
   type WorkspacePaths,
   type Options,
 } from "./shared";
-import { createRun, loadRun, registerThread } from "../threads";
+import { createRun, loadRun } from "../threads";
 import { formatDuration, formatLongDuration } from "../format";
 import { config, MODEL_ALIASES } from "../config";
 import type { AppServerClient } from "../client";
@@ -1242,115 +1242,6 @@ console.log("should not reach here");
 // ─── startOrResumeThread ───────────────────────────────────────────────────
 
 describe("startOrResumeThread", () => {
-  test("review --resume forks source context into an ephemeral read-only review thread", async () => {
-    const calls: Array<{ method: string; params: unknown }> = [];
-    const sourceThreadId = "01900000000070008000000000000001";
-    const forkedThreadId = "01900000000070008000000000000002";
-    const client: AppServerClient = {
-      request: async <T,>(method: string, params?: unknown): Promise<T> => {
-        calls.push({ method, params });
-        if (method === "thread/fork") {
-          return threadStartResponse(forkedThreadId, "/tmp/review-project") as T;
-        }
-        throw new Error(`Unexpected request: ${method}`);
-      },
-      notify: () => {},
-      on: () => () => {},
-      onAny: () => () => {},
-      onRequest: () => () => {},
-      onAnyRequest: () => () => {},
-      respond: () => {},
-      onClose: () => () => {},
-      close: async () => {},
-      userAgent: "mock",
-      brokerBusy: false,
-    isBrokered: false,
-    server: { kind: "private" },
-    };
-    const opts = defaultOptions();
-    opts.resumeId = sourceThreadId;
-    opts.model = "gpt-5";
-    opts.dir = "/tmp/review-project";
-    opts.approval = "on-request";
-    opts.sandbox = "danger-full-access";
-    opts.explicit.add("model");
-    opts.explicit.add("dir");
-    opts.explicit.add("approval");
-    opts.explicit.add("sandbox");
-
-    const result = await startOrResumeThread(
-      client,
-      opts,
-      freshWorkspace("review-resume-fork"),
-      { sandbox: "read-only" },
-      "Review PR",
-      true,
-    );
-
-    expect(result.threadId).toBe(forkedThreadId);
-    expect(result.shortId).not.toBe(sourceThreadId);
-    // Exactly one RPC: ephemeral review threads never hit disk, so no
-    // thread/memoryMode/set (the server rejects metadata updates on them).
-    expect(calls).toHaveLength(1);
-    expect(calls[0]).toEqual({
-      method: "thread/fork",
-      params: {
-        threadId: sourceThreadId,
-        ephemeral: true,
-        excludeTurns: true,
-        model: "gpt-5",
-        cwd: "/tmp/review-project",
-        // No approvalPolicy even though --approval was explicit: Codex locks
-        // review sub-agents to "never", so forwarding it would only fake
-        // effect. handleReview rejects the flag before reaching here (#22);
-        // this asserts the fork path doesn't resurrect it.
-        sandbox: "read-only",
-        // review_model pin: Codex would otherwise prefer its own config.toml
-        // review_model over the model we requested for this review.
-        config: { review_model: "gpt-5" },
-      },
-    });
-  });
-
-  test("review --resume without --model pins review_model to the thread's last known model", async () => {
-    const calls: Array<{ method: string; params: unknown }> = [];
-    const sourceThreadId = "01900000000070008000000000000003";
-    const forkedThreadId = "01900000000070008000000000000004";
-    const client = recordingClient(calls, {
-      "thread/fork": () => threadStartResponse(forkedThreadId, "/tmp/proj"),
-    });
-    const ws = freshWorkspace("review-resume-fork-index-model");
-    const shortId = registerThread(ws.stateDir, sourceThreadId, { model: "gpt-5.3-codex" });
-
-    const opts = defaultOptions();
-    opts.resumeId = shortId;
-    opts.dir = "/tmp/proj";
-
-    await startOrResumeThread(client, opts, ws, { sandbox: "read-only" }, "Review PR", true);
-
-    const fork = calls.find(c => c.method === "thread/fork");
-    expect(fork?.params).toMatchObject({ config: { review_model: "gpt-5.3-codex" } });
-  });
-
-  test("review --resume of an unknown external thread sends no review_model pin", async () => {
-    const calls: Array<{ method: string; params: unknown }> = [];
-    const externalThreadId = "01900000000070008000000000000005";
-    const forkedThreadId = "01900000000070008000000000000006";
-    const client = recordingClient(calls, {
-      "thread/fork": () => threadStartResponse(forkedThreadId, "/tmp/proj"),
-    });
-    const opts = defaultOptions();
-    opts.resumeId = externalThreadId;
-    opts.dir = "/tmp/proj";
-
-    await startOrResumeThread(
-      client, opts, freshWorkspace("review-resume-external"), { sandbox: "read-only" }, "Review PR", true,
-    );
-
-    const fork = calls.find(c => c.method === "thread/fork");
-    expect((fork?.params as Record<string, unknown>).config).toBeUndefined();
-  });
-
   /** Mock client that records calls and answers from a method→response map.
    *  Unlisted methods resolve to {} so incidental RPCs (thread/name/set)
    *  don't need enumerating in every test. */
@@ -1460,47 +1351,6 @@ describe("startOrResumeThread", () => {
     await startOrResumeThread(client, opts, freshWorkspace("run-start-no-effort-pin"), undefined, "task", false);
     const start = calls.find(c => c.method === "thread/start");
     expect((start?.params as Record<string, unknown>).config).toBeUndefined();
-  });
-
-  test("review --resume pins effort only when -r was explicit (else inherits the forked thread's)", async () => {
-    const sourceThreadId = "01900000000070008000000000000011";
-    const forkedThreadId = "01900000000070008000000000000012";
-
-    // Explicit -r: pinned.
-    const explicitCalls: Array<{ method: string; params: unknown }> = [];
-    const explicitClient = recordingClient(explicitCalls, {
-      "thread/fork": () => threadStartResponse(forkedThreadId, "/tmp/proj"),
-    });
-    const wsA = freshWorkspace("review-resume-effort-explicit");
-    const shortIdA = registerThread(wsA.stateDir, sourceThreadId, { model: "gpt-5.6-sol" });
-    const explicitOpts = defaultOptions();
-    explicitOpts.dir = "/tmp/proj";
-    explicitOpts.resumeId = shortIdA;
-    explicitOpts.reasoning = "low";
-    explicitOpts.explicit.add("reasoning");
-
-    await startOrResumeThread(explicitClient, explicitOpts, wsA, { sandbox: "read-only" }, "Review", true);
-    const explicitFork = explicitCalls.find(c => c.method === "thread/fork");
-    expect(explicitFork?.params).toMatchObject({
-      config: { review_model: "gpt-5.6-sol", model_reasoning_effort: "low" },
-    });
-
-    // Auto-resolved (not explicit): no effort pin, so the fork inherits.
-    const autoCalls: Array<{ method: string; params: unknown }> = [];
-    const autoClient = recordingClient(autoCalls, {
-      "thread/fork": () => threadStartResponse(forkedThreadId, "/tmp/proj"),
-    });
-    const wsB = freshWorkspace("review-resume-effort-auto");
-    const shortIdB = registerThread(wsB.stateDir, sourceThreadId, { model: "gpt-5.6-sol" });
-    const autoOpts = defaultOptions();
-    autoOpts.dir = "/tmp/proj";
-    autoOpts.resumeId = shortIdB;
-    autoOpts.reasoning = "xhigh"; // present on Options, but never flagged explicit
-
-    await startOrResumeThread(autoClient, autoOpts, wsB, { sandbox: "read-only" }, "Review", true);
-    const autoFork = autoCalls.find(c => c.method === "thread/fork");
-    const autoConfig = (autoFork?.params as Record<string, unknown>).config as Record<string, unknown>;
-    expect(autoConfig).toEqual({ review_model: "gpt-5.6-sol" });
   });
 
   test("new thread with --memory: no memoryMode call", async () => {

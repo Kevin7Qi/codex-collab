@@ -195,35 +195,6 @@ async function review() {
       .map(line => JSON.parse(line)).find(event => event.api === "responses");
     assert(request?.prompt?.startsWith(prompt), `${args.join(" ")} sent ${JSON.stringify(request?.prompt)}; expected ${JSON.stringify(prompt)}`);
   }
-  const sourcePrompt = "FIXTURE_REVIEW_SOURCE";
-  assert.match(await ok(run("--content-only", sourcePrompt)), /FIXTURE_REVIEW_SOURCE_OK/);
-  const source = (await listedThreads("--all")).find(entry => entry.preview === sourcePrompt);
-  assert(source, "The review source thread was not recorded");
-  const resumedPrompt = "FIXTURE_REVIEW_RESUMED";
-  const codex = Bun.which("codex");
-  assert(codex);
-  const bin = join(home, "review-bin");
-  writeCodexShim(bin, "trace-app-server.ts");
-  await stopBroker(stateDir);
-  const resumed = await command([...reviewArgs, "--resume", source.shortId, resumedPrompt], {
-    PATH: `${bin}${delimiter}${process.env.PATH}`,
-    CODEX_COLLAB_SERVER: "private",
-    CODEX_COLLAB_FIXTURE_REAL_CODEX: codex,
-  }).finally(() => stopBroker(stateDir));
-  assert.equal(resumed.code, 0, resumed.output);
-  assert.match(resumed.stdout, /FIXTURE_REVIEW_RESUMED_OK/);
-  const fork = resumed.stderr.match(/Reviewing \(thread (\S+)\)/)?.[1];
-  assert(fork, resumed.stderr);
-  assert.notEqual(fork, source.shortId, "Review did not fork the source thread");
-  const trace = readFileSync(join(home, "review-rpc.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
-  const forkId = trace[1]?.threadId;
-  assert(typeof forkId === "string" && forkId && forkId !== source.threadId, "Codex did not return a distinct fork");
-  assert.deepEqual(trace, [
-    { method: "thread/fork", threadId: source.threadId },
-    { method: "thread/fork result", threadId: forkId },
-    { method: "review/start", threadId: forkId },
-  ]);
-  assert.equal(modelEvent(resumedPrompt, "responses")?.prompt, resumedPrompt);
 
   for (const flag of [["--sandbox", "read-only"], ["--approval", "never"], ["--goal", "not a review"]]) {
     const result = await command([...reviewArgs, ...flag]);
