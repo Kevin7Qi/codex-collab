@@ -1303,7 +1303,7 @@ describe("migrateGlobalState", () => {
     // with ENOENT on a temp-file rename (or "Cannot acquire lock" from
     // the rename-into-existing-tmp path).
     for (const r of results) {
-      expect(r.code).toBe(0);
+      expect(r.code, r.stderr).toBe(0);
       expect(r.stderr).not.toMatch(/Error.*ENOENT/);
       expect(r.stderr).not.toMatch(/at migrateGlobalState/);
       expect(r.stderr).not.toMatch(/Cannot acquire lock/);
