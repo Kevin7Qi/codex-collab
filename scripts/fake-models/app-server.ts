@@ -14,6 +14,7 @@ const approvals = new Map<string, { threadId: string; turnId: string }>();
 const goals = new Map<string, ThreadGoal>();
 const continuations = new Set<string>();
 const turns = new Map<string, string>();
+const approvalTimeoutTurns = new Set<string>();
 
 function describeThread(id: string) {
   return {
@@ -110,6 +111,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ turn });
       notify("turn/started", { threadId, turn });
       if (prompt.startsWith("FIXTURE_RPC_APPROVAL")) {
+        if (prompt === "FIXTURE_RPC_APPROVAL_TIMEOUT") approvalTimeoutTurns.add(active);
         const id = randomUUID();
         approvals.set(id, { threadId, turnId: active });
         send({ id, method: "item/commandExecution/requestApproval", params: {
@@ -128,6 +130,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "turn/interrupt":
       reply({});
       complete(threadId, turnId, "", "interrupted");
+      if (approvalTimeoutTurns.delete(turnId)) await Bun.sleep(1500);
       break;
     case "thread/approveGuardianDeniedAction":
       assert.equal(msg.params.event.id, "fixture-review");
