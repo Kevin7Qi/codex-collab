@@ -116,14 +116,6 @@ export function isOurHandler(h: unknown, current: string = currentHookCommand())
   const activeWindowsPaths = WINDOWS_HOOK_PATHS.exec(current.replace(WINDOWS_HOOK_PREFIX, ""));
   const matchesWindows = (bun: string, cli: string) =>
     (activeWindowsPaths?.[1] === bun && activeWindowsPaths[2] === cli) || /codex-collab/.test(cli);
-  const powershell = /^[a-z]:\\[\w.\\-]+\\powershell\.exe -NoProfile -NonInteractive -EncodedCommand ([a-z0-9+/]+={0,2})$/i.exec(command);
-  if (powershell) {
-    const script = Buffer.from(powershell[1], "base64").toString("utf16le");
-    const quoted = "(?:[^'‘’‚‛]|''|‘‘|’’|‚‚|‛‛)+";
-    const match = new RegExp(`^& '(${quoted})' '(${quoted})' hook; exit \\$LASTEXITCODE$`).exec(script);
-    const unquote = (path: string) => path.replace(/(['‘’‚‛])\1/g, "$1");
-    return !!match && matchesWindows(unquote(match[1]), unquote(match[2]));
-  }
   const windowsPaths = WINDOWS_HOOK_PATHS.exec(command.replace(WINDOWS_HOOK_PREFIX, ""));
   if (windowsPaths) return matchesWindows(windowsPaths[1], windowsPaths[2]);
   const m = /^'(?:[^']|'\\'')+' '((?:[^']|'\\'')+)' hook$/.exec(command);

@@ -47,15 +47,11 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
     const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
     expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
-    const legacy = (script: string) => "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -EncodedCommand " +
-      Buffer.from(script, "utf16le").toString("base64");
-    const curly = legacy("& 'C:\\Bun’’s\\bun.exe' 'C:\\‘‘codex-collab’’‚‚‛‛\\cli.ts' hook; exit $LASTEXITCODE");
-    expect(isOurHandler({ command: curly }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);
 
     const path = fresh();
-    const old = legacy("& 'C:\\Bun’’s\\bun.exe' 'C:\\other repo\\src\\cli.ts' hook; exit $LASTEXITCODE");
+    const old = '"C:\\Bun’s\\bun.exe" "C:\\other repo\\src\\cli.ts" hook';
     const upgraded = hookCommand("C:\\Bun’s\\bun.exe", "C:\\other repo\\src\\cli.ts", "win32");
     installCodexHooks(old, path);
     expect(codexHooksInSync(upgraded, path)).toBe(false);
