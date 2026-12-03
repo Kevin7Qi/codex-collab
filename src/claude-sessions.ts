@@ -16,7 +16,7 @@
 // nothing else of ours has to be running for that to happen.
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -27,6 +27,7 @@ import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claud
 import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
 import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
 import { WorkspaceLauncherError } from "./windows-launcher";
+import { replaceFileSync } from "./atomic-replace";
 
 /** A live Claude Code session as the registry describes it. */
 export interface ClaudeSession {
@@ -394,7 +395,7 @@ function writeSpawnedSessions(stateDir: string, sessions: SpawnedSession[]): voi
   const tmp = `${file}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(sessions, null, 2) + "\n");
   // rename is atomic on POSIX; a reader never sees a half-written list.
-  renameSync(tmp, file);
+  replaceFileSync(tmp, file);
 }
 
 /** Read-modify-write under a lock: a `send` recording a fresh session

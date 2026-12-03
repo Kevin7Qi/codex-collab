@@ -14,9 +14,10 @@
 // outright left in the registry, the next one removes before it registers.
 
 import { type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { replaceFileSync } from "../atomic-replace";
 import { mailboxRoot, resolveStateDir, resolveWorkspaceDir } from "../config";
 import {
   askHost,
@@ -601,7 +602,7 @@ export async function handleChannelHost(args: string[]): Promise<void> {
   const state: HostState = { pid: process.pid, procStart: ownStart, pidDomain: ownPidDomain(), control: controlPath, startedAt: new Date().toISOString() };
   const stateTmp = `${hostStateFile(stateDir)}.${process.pid}.tmp`;
   writeFileSync(stateTmp, JSON.stringify(state) + "\n", { mode: 0o600 });
-  renameSync(stateTmp, hostStateFile(stateDir));
+  replaceFileSync(stateTmp, hostStateFile(stateDir));
   log(`host ${process.pid} ready for ${wsRoot}`);
 
   // Addresses a host before this one held, for threads that still have a

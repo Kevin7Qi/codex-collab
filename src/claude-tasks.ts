@@ -15,11 +15,12 @@
 // reader never sees half a record; no lock is needed. Readers work inside
 // Codex's sandbox, where this directory is read-only.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { SpawnedSession } from "./claude-sessions";
 import { procIdentity } from "./claude-registry";
+import { replaceFileSync } from "./atomic-replace";
 
 /** `pending`: recorded, the receiver has not delivered yet. `running`:
  *  delivered, and the receiver is listening for the reply. The rest are
@@ -151,7 +152,7 @@ export function writeTask(stateDir: string, record: TaskRecord): void {
   // The message and the reply are the user's work: theirs alone to read.
   writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   // rename is atomic on POSIX; a reader never sees a half-written record.
-  renameSync(tmp, file);
+  replaceFileSync(tmp, file);
 }
 
 /** Record a new task as `pending` and return it. */

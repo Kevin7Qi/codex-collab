@@ -24,7 +24,7 @@
 // of it is readable inside Codex's sandbox, and written only outside it.
 
 import { spawn } from "node:child_process";
-import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -34,6 +34,7 @@ import { acquireLockAsync, acquireLockSync } from "./lock";
 import { spawnEnv } from "./claude-sessions";
 import { isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcIdentity } from "./claude-registry";
 import { isCollabPipe, localAddress } from "./local-ipc";
+import { replaceFileSync } from "./atomic-replace";
 
 /** A Codex thread id as Codex hands it to its shell: a UUID. Every path built
  *  from one goes through this, since an id comes from the environment. */
@@ -89,7 +90,7 @@ function writeAddress(stateDir: string, threadId: string, record: AddressRecord)
   mkdirSync(threadDir(stateDir, threadId), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(record) + "\n", { mode: 0o600 });
-  renameSync(tmp, file);
+  replaceFileSync(tmp, file);
 }
 
 /** The socket a thread's address has used, as its host recorded it. */
@@ -450,7 +451,7 @@ export function saveContacts(stateDir: string, threadId: string, contacts: Conta
   mkdirSync(threadDir(stateDir, threadId), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(contacts) + "\n", { mode: 0o600 });
-  renameSync(tmp, file);
+  replaceFileSync(tmp, file);
 }
 
 /** Claude Code's registry entries, codex-collab's own left out: what a
@@ -565,7 +566,7 @@ export function claimHost(stateDir: string, me: HostClaim, identify: typeof proc
     if (held && held.pid !== me.pid && hostIdentity(held, identify) !== "dead") return held;
     const tmp = `${hostClaimFile(stateDir)}.${me.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(me) + "\n", { mode: 0o600 });
-    renameSync(tmp, hostClaimFile(stateDir));
+    replaceFileSync(tmp, hostClaimFile(stateDir));
     return null;
   } finally {
     release();

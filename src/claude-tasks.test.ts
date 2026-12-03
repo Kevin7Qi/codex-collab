@@ -5,7 +5,8 @@
 // process is gone" and "it cannot be checked from here" are both a function
 // away. The whole flow against a fake session is in commands/send.test.ts.
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +62,46 @@ describe("task records", () => {
     expect(loadTask(stateDir, task.id)).toEqual(next);
     expect(updateTask(stateDir, "00000000", { status: "failed" })).toBeNull();
     expect(existsSync(join(tasksDir(stateDir), "00000000.json"))).toBe(false);
+  });
+
+  test.each([
+    ["win32", "EPERM", 2, 3],
+    ["win32", "EACCES", 2, 3],
+    ["win32", "EBUSY", 2, 3],
+    ["win32", "EPERM", 50, 50],
+    ["win32", "ENOENT", 1, 1],
+    ["linux", "EPERM", 1, 1],
+  ] as const)("task replacement on %s with %s (%i failures) attempts %i times", (platform, code, failures, expectedAttempts) => {
+    const stateDir = freshStateDir();
+    const task = createTask(stateDir, fields);
+    const file = join(tasksDir(stateDir), `${task.id}.json`);
+    const updated: TaskRecord = { ...task, status: "running" };
+    const error = Object.assign(new Error("rename failed"), { code });
+    const rename = fs.renameSync;
+    const originalPlatform = process.platform;
+    const sleep = spyOn(Bun, "sleepSync").mockImplementation(() => {});
+    let attempts = 0;
+    const replace = spyOn(fs, "renameSync").mockImplementation((tmp, dest) => {
+      if (dest === file && ++attempts <= failures) throw error;
+      rename(tmp, dest);
+    });
+    try {
+      Object.defineProperty(process, "platform", { value: platform });
+      if (expectedAttempts > failures) {
+        writeTask(stateDir, updated);
+        expect(loadTask(stateDir, task.id)).toEqual(updated);
+      } else {
+        expect(() => writeTask(stateDir, updated)).toThrow(error);
+        expect(loadTask(stateDir, task.id)).toEqual(task);
+      }
+      expect(attempts).toBe(expectedAttempts);
+      expect(sleep).toHaveBeenCalledTimes(expectedAttempts - 1);
+      expect(readdirSync(tasksDir(stateDir))).toEqual([`${task.id}.json`]);
+    } finally {
+      Object.defineProperty(process, "platform", { value: originalPlatform });
+      replace.mockRestore();
+      sleep.mockRestore();
+    }
   });
 
   test("a file that is not a task record reads as none", () => {
