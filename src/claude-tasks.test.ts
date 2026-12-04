@@ -15,6 +15,7 @@ import {
   TASK_KEEP_MS,
   createTask,
   listTasks,
+  loadSettled,
   loadTask,
   nextTurnAfter,
   outstandingTasksFor,
@@ -136,6 +137,26 @@ describe("task records", () => {
         expect(result).toEqual(loadTask(stateDir, task.id));
         expect(result?.status).toBe(status);
       }
+    } finally {
+      signal.mockRestore();
+    }
+  });
+
+  test.each(["single", "list"] as const)("a settled %s read sees a reply recorded during the receiver liveness check", (reader) => {
+    const stateDir = freshStateDir();
+    const task = createTask(stateDir, fields);
+    const pid = 4242;
+    updateTask(stateDir, task.id, { status: "running", receiver: { pid, procStart: null, pidDomain: null } });
+    const kill = process.kill;
+    const signal = spyOn(process, "kill").mockImplementation((target, sig) => {
+      if (target !== pid || sig !== 0) return kill(target, sig);
+      updateTask(stateDir, task.id, { status: "replied", reply: { text: "done", fromName: "fake-claude" } });
+      throw Object.assign(new Error("no such process"), { code: "ESRCH" });
+    });
+    try {
+      const result = reader === "single" ? loadSettled(stateDir, task.id) : listTasks(stateDir, loadSettled)[0];
+      expect(result).toMatchObject({ id: task.id, status: "replied", reply: { text: "done" } });
+      expect(signal).toHaveBeenCalledTimes(1);
     } finally {
       signal.mockRestore();
     }

@@ -225,8 +225,19 @@ export function settled(record: TaskRecord, identify: typeof procIdentity = proc
   };
 }
 
+export function loadSettled(stateDir: string, id: string): TaskRecord | null {
+  const record = loadTask(stateDir, id);
+  if (!record) return null;
+  const result = settled(record);
+  if (result !== record && record.receiver && result.status === "failed") {
+    const latest = loadTask(stateDir, id);
+    if (latest && FINAL_STATUSES.has(latest.status)) return latest;
+  }
+  return result;
+}
+
 /** Every task of this workspace, newest first. */
-export function listTasks(stateDir: string): TaskRecord[] {
+export function listTasks(stateDir: string, load = loadTask): TaskRecord[] {
   let files: string[];
   try {
     files = readdirSync(tasksDir(stateDir));
@@ -236,7 +247,7 @@ export function listTasks(stateDir: string): TaskRecord[] {
   const records: TaskRecord[] = [];
   for (const file of files) {
     if (!/^[0-9a-f]{8}\.json$/.test(file)) continue;
-    const record = loadTask(stateDir, file.slice(0, 8));
+    const record = load(stateDir, file.slice(0, 8));
     if (record) records.push(record);
   }
   return records.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
