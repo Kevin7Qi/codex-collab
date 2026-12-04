@@ -2230,47 +2230,58 @@ describe("send", () => {
     }
   });
 
-  /** Observe the task as soon as it is recorded, without waiting for the
-   *  CLI to confirm delivery: its time is already running by then. */
+  /** An observed busy turn shows the receiver has armed its watches. */
   async function questionThenReply(name: string, o: { maxSec: number; linger: number; open: number; answer: number; reply: number | null; pollMs?: number }): Promise<{ outcome: string; afterAnswer: { createdAt: string; expiresAt: string }; endedSec: number }> {
     await settleSpawnState();
     const binDir = join(TEST_HOME, `bin-${name}`);
-    const fake = startFake(spawnedSessionName(WS), { reply: null });
+    const fake = startFake(spawnedSessionName(WS));
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: o.linger });
-    const env = { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: String(o.pollMs ?? 50), CODEX_COLLAB_TASK_MAX_WAIT_SEC: String(o.maxSec) };
+    const launchEnv = { PATH: fixturePath(binDir) };
+    const env = { ...launchEnv, CODEX_COLLAB_BUSY_POLL_MS: "20", CODEX_COLLAB_BLOCKED_POLL_MS: String(o.pollMs ?? 50), CODEX_COLLAB_TASK_MAX_WAIT_SEC: String(o.maxSec) };
     try {
+      const warm = await runCli(["send", "warm up the thread address"], launchEnv);
+      expect(warm.stdout).toContain("pong: warm up the thread address");
+      expect(taskRecord(taskIdOf(warm.stdout))?.senderName).toBe(channelName(WS, THREAD));
+      fake.received.length = 0;
+      fake.reply = null;
       // The task's own time is the longer of its maximum and the --timeout,
       // so the --timeout is kept below it.
-      const send = runCli(["send", "redo the title line", "--no-wait", "--timeout", "1"], env);
+      const message = "redo the title line";
+      const send = runCli(["send", message, "--no-wait", "--timeout", "1"], env);
       const root = join(TEST_HOME, ".codex-collab", "workspaces");
       let initial: { stateDir: string; task: TaskRecord } | undefined;
       await waitFor(() => {
         if (!existsSync(root)) return false;
         for (const dir of readdirSync(root)) {
           const stateDir = join(root, dir);
-          const task = listTasks(stateDir).find(task => task.threadId === THREAD);
+          const task = listTasks(stateDir).find(task => task.threadId === THREAD && task.message === message && task.status === "running");
           if (task) { initial = { stateDir, task }; return true; }
         }
         return false;
       });
-      const { stateDir, task: { id, createdAt, expiresAt } } = initial!;
-      const t0 = Date.parse(createdAt);
-      expect(Date.parse(expiresAt) - t0).toBe(o.maxSec * 1000);
+      const { stateDir, task: { id, createdAt, expiresAt, joinedTurn, target } } = initial!;
+      expect(joinedTurn).toBe(false);
+      expect(Date.parse(expiresAt) - Date.parse(createdAt)).toBe(o.maxSec * 1000);
+      const setBusy = () => {
+        const file = join(REGISTRY, `${target.pid}.json`);
+        const entry = JSON.parse(readFileSync(file, "utf-8"));
+        writeFileSync(file, JSON.stringify({ ...entry, status: "busy", statusUpdatedAt: Date.now() }));
+      };
+      bridged("cafe0001");
+      setBusy();
+      let armedAt: string | undefined;
+      await waitFor(() => !!(armedAt = loadTask(stateDir, id)?.busySeenAt));
+      const t0 = Date.parse(armedAt!);
       const at = async (sec: number) => {
         const wait = t0 + sec * 1000 - Date.now();
         if (wait < 0) throw new Error(`${name}: ${sec}s was already past when it came (${-wait}ms late)`);
         await new Promise((r) => setTimeout(r, wait));
       };
-      bridged("cafe0001");
       await at(o.open);
       atPrompt(fake.name, Date.now());
       await at(o.answer);
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
-        if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "busy", statusUpdatedAt: Date.now() }));
-      }
+      setBusy();
       await new Promise((r) => setTimeout(r, 300));
       const afterAnswer = loadTask(stateDir, id)!;
       if (o.reply !== null) {
@@ -2280,7 +2291,7 @@ describe("send", () => {
       }
       expect(taskIdOf((await send).stdout)).toBe(id);
       const done = await runCli(["task", "wait", id, "--timeout", "20"], env);
-      return { outcome: /status: (\w+)/.exec(done.stdout)![1], afterAnswer, endedSec: (Date.now() - t0) / 1000 };
+      return { outcome: /status: (\w+)/.exec(done.stdout)![1], afterAnswer, endedSec: (Date.now() - Date.parse(createdAt)) / 1000 };
     } finally {
       removeConfig();
       killFakeSleepers(binDir);
