@@ -154,7 +154,7 @@ function startFake(name: string, opts: { reply?: ((text: string) => string | nul
  *  fakes can coexist with filename === pid. */
 function registerFake(fake: FakeSession, opts: { cwd?: string; status?: string; kind?: string; sessionId?: string; jobId?: string } = {}): ReturnType<typeof spawn> {
   const sleeper = spawnRegistryHolder();
-  const registry = dirname(fake.entryPath);
+  const registry = fake.entryPath ? dirname(fake.entryPath) : REGISTRY;
   if (registry === REGISTRY) sleepers.push(sleeper);
   const pid = sleeper.pid!;
   // ps needs a moment before it reports the child.
