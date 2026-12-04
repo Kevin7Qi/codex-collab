@@ -62,8 +62,10 @@ export interface TaskRecord {
   /** When the receiver began delivering: from then on the message may have
    *  reached the session, whatever becomes of the receiver. */
   deliveryStartedAt?: string;
-  /** The thread's messages already in its mailbox before delivery. */
+  /** IDs already in the thread mailbox before delivery. Older receivers
+   *  only recorded IDs at or after deliveryStartedAt. */
   mailboxBefore?: string[];
+  mailboxSnapshotComplete?: true;
   /** Whether the message found the session in a turn already running, where
    *  it found it idle otherwise: what tells one task's error from another's. */
   joinedTurn?: boolean;

@@ -1376,7 +1376,10 @@ export async function handleRecvTask(args: string[]): Promise<void> {
   // A session can answer before delivery is noted done. Only messages
   // already in the mailbox came before delivery, regardless of their clocks.
   const mailboxBefore = channel && threadId ? messageIdsSince(stateDir, threadId) : undefined;
-  updateTask(stateDir, task.id, { deliveryStartedAt, joinedTurn, mailboxBefore });
+  updateTask(stateDir, task.id, {
+    deliveryStartedAt, joinedTurn,
+    ...(mailboxBefore ? { mailboxBefore, mailboxSnapshotComplete: true } : {}),
+  });
   inbox = channel && threadId
     ? watchInbox(stateDir, threadId, 0, (m) => fromTarget(m.replyPath), {
       skip: mailboxBefore,

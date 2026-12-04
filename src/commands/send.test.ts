@@ -22,7 +22,7 @@ import { channelName, hostIdentity, hostLogFile, messageIdsSince, readHostClaim,
 import { createRun, registerThread } from "../threads";
 import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
-import { listTasks, loadTask, taskLogFile, type TaskRecord } from "../claude-tasks";
+import { listTasks, loadTask, taskLogFile, updateTask, type TaskRecord } from "../claude-tasks";
 import { buildRegistryEntry, matchesPeerAuth, newPeerToken, peerAuthFrame, procStartOf, removePeerEntry, spawnRegistryHolder, workspaceSuffix, writePeerEntry } from "../claude-registry";
 import { buildEnvelope, parseEnvelope } from "../claude-envelope";
 import { codexThreadId, insideCodexSandbox } from "../codex-session";
@@ -3569,6 +3569,30 @@ describe("a Codex thread's address", () => {
     if (collector === "host") process.kill(pid, "SIGKILL");
     await waitFor(() => loadTask(state, id)?.status === "replied");
     expect(loadTask(state, id)?.reply?.id).toBe(reply.id);
+  });
+
+  test("the host does not recover an earlier reply for a task with a legacy mailbox snapshot", async () => {
+    const fake = startFake("legacy-claude", { reply: null });
+    registerFake(fake);
+    const id = taskIdOf((await runCli(["send", "--to", fake.name, "a long one", "--no-wait"])).stdout);
+    const root = join(TEST_HOME, ".codex-collab", "workspaces");
+    const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
+    const task = loadTask(state, id)!;
+    const pid = task.receiver!.pid;
+    if (onWindows) {
+      const pause = join(TEST_HOME, `pause-${pid}`);
+      writeFileSync(pause, "");
+      await waitFor(() => existsSync(pause + ".ready"));
+    } else process.kill(pid, "SIGSTOP");
+    const cutoff = Date.parse(task.deliveryStartedAt!);
+    const message = { fromName: fake.name, replyPath: fake.socketPath, text: "an earlier reply" };
+    writeMessage(state, THREAD, message, cutoff - 1);
+    const sameMillisecond = writeMessage(state, THREAD, message, cutoff);
+    updateTask(state, id, { mailboxBefore: [sameMillisecond.id], mailboxSnapshotComplete: undefined });
+    process.kill(pid, "SIGKILL");
+    await waitFor(() => loadTask(state, id)?.status !== "running");
+    expect(loadTask(state, id)?.status).toBe("failed");
+    expect(loadTask(state, id)?.reply).toBeUndefined();
   });
 
   test("with codex-wake on, a task that ends without a reply wakes a thread idle on the shared app-server with its notice", async () => {
