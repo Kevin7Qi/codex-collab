@@ -18,7 +18,7 @@ import { spawnedSessionName } from "../claude-sessions";
 import { resolveWorkspaceDir } from "../config";
 import { choiceNotAppliedNote, composeMessage, nextExpiryLook, senderName, splitTarget, sweepDeadReceivers, watchForBlocked, watchForLost, watchForStalledTurn } from "./send";
 import { formatSessions, unverifiedNotice, whereItLives } from "./peers";
-import { channelName, hostIdentity, hostLogFile, readHostClaim, readHostState, writeMessage } from "../claude-channel";
+import { channelName, hostIdentity, hostLogFile, messageIdsSince, readHostClaim, readHostState, writeMessage } from "../claude-channel";
 import { createRun, registerThread } from "../threads";
 import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
@@ -3536,17 +3536,39 @@ describe("a Codex thread's address", () => {
     const state = readdirSync(root).map((d) => join(root, d)).find((d) => existsSync(join(d, "channels", THREAD)))!;
     const fake = startFake("steady-claude", { reply: null });
     registerFake(fake);
-    // An update the session sent as the next delivery started, in the same
-    // millisecond: stored here a little ahead, so that it surely shares it.
-    const early = writeMessage(state, THREAD, { fromName: "steady-claude", replyPath: fake.socketPath, text: "an update from before" }, Date.now() + 5000);
+    // An update already present is excluded even if its timestamp looks new.
+    writeMessage(state, THREAD, { fromName: "steady-claude", replyPath: fake.socketPath, text: "an update from before" }, Date.now() + 5000);
+    const before = messageIdsSince(state, THREAD);
     const id = taskIdOf((await runCli(["send", "--to", "steady-claude", "a long one", "--no-wait"])).stdout);
-    expect(taskRecord(id)!.mailboxBefore).toEqual([early.id]);
+    expect(taskRecord(id)!.mailboxBefore).toEqual(before);
     await new Promise((r) => setTimeout(r, 800));
     expect(taskRecord(id)!.status).toBe("running");
     // Its receiver killed outright: the host does not take it for the answer either.
     process.kill((taskRecord(id)!.receiver as { pid: number }).pid, "SIGKILL");
     await waitFor(() => taskRecord(id)?.status === "failed", 10_000);
     expect(taskRecord(id)!.reply).toBeUndefined();
+  });
+
+  for (const collector of ["receiver", "host"]) test(`the ${collector} accepts a new reply stamped before delivery started`, async () => {
+    const fake = startFake("swift-claude", { reply: null });
+    registerFake(fake);
+    const id = taskIdOf((await runCli(["send", "--to", fake.name, "reply quickly", "--no-wait"])).stdout);
+    const root = join(TEST_HOME, ".codex-collab", "workspaces");
+    const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
+    const task = loadTask(state, id)!;
+    const pid = task.receiver!.pid;
+    if (collector === "host") {
+      if (onWindows) {
+        const pause = join(TEST_HOME, `pause-${pid}`);
+        writeFileSync(pause, "");
+        await waitFor(() => existsSync(pause + ".ready"));
+      } else process.kill(pid, "SIGSTOP");
+    }
+    const reply = writeMessage(state, THREAD, { fromName: fake.name, replyPath: fake.socketPath, text: "the quick reply" }, Date.parse(task.deliveryStartedAt!) - 1);
+    expect(task.mailboxBefore).not.toContain(reply.id);
+    if (collector === "host") process.kill(pid, "SIGKILL");
+    await waitFor(() => loadTask(state, id)?.status === "replied");
+    expect(loadTask(state, id)?.reply?.id).toBe(reply.id);
   });
 
   test("with codex-wake on, a task that ends without a reply wakes a thread idle on the shared app-server with its notice", async () => {

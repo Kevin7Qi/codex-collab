@@ -1373,13 +1373,12 @@ export async function handleRecvTask(args: string[]): Promise<void> {
   phase = "delivering";
   const joinedTurn = sessionStatusNow(target.pid) === "busy";
   const deliveryStartedAt = new Date().toISOString();
-  // The mailbox is read from this moment: a session can answer before its
-  // delivery is noted done. What it holds already, stored earlier in this
-  // same millisecond, came before the delivery, and is no reply to it.
-  const mailboxBefore = channel && threadId ? messageIdsSince(stateDir, threadId, Date.parse(deliveryStartedAt)) : [];
-  updateTask(stateDir, task.id, { deliveryStartedAt, joinedTurn, ...(mailboxBefore.length > 0 ? { mailboxBefore } : {}) });
+  // A session can answer before delivery is noted done. Only messages
+  // already in the mailbox came before delivery, regardless of their clocks.
+  const mailboxBefore = channel && threadId ? messageIdsSince(stateDir, threadId) : undefined;
+  updateTask(stateDir, task.id, { deliveryStartedAt, joinedTurn, mailboxBefore });
   inbox = channel && threadId
-    ? watchInbox(stateDir, threadId, Date.parse(deliveryStartedAt), (m) => fromTarget(m.replyPath), {
+    ? watchInbox(stateDir, threadId, 0, (m) => fromTarget(m.replyPath), {
       skip: mailboxBefore,
       onOther: (m) => console.log(`A message from ${m.fromName} arrived for the thread; still waiting for ${target.name}.`),
     })
