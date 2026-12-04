@@ -18,7 +18,7 @@ import { spawnedSessionName } from "../claude-sessions";
 import { resolveWorkspaceDir } from "../config";
 import { choiceNotAppliedNote, composeMessage, nextExpiryLook, senderName, splitTarget, sweepDeadReceivers, watchForBlocked, watchForLost, watchForStalledTurn } from "./send";
 import { formatSessions, unverifiedNotice, whereItLives } from "./peers";
-import { channelName, hostIdentity, hostLogFile, readHostClaim, writeMessage } from "../claude-channel";
+import { channelName, hostIdentity, hostLogFile, readHostClaim, readHostState, writeMessage } from "../claude-channel";
 import { createRun, registerThread } from "../threads";
 import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
@@ -3755,15 +3755,29 @@ if (process.argv[2] === "run") {
   test("a socket removed under a running host is made again where it was, and the reply still comes", async () => {
     const fake = startFake("swept-claude");
     registerFake(fake);
-    expect((await runCli(["send", "--to", "swept-claude", "before"])).code).toBe(0);
+    const before = await runCli(["send", "--to", "swept-claude", "before"]);
+    expect(before.code).toBe(0);
     const socket = fake.received[0].replyPath;
     // Temp space cleared while the host runs: its socket is gone.
     if (onWindows) {
-      const pid = hostState()!.pid;
+      const id = taskIdOf(before.stdout);
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      const state = readdirSync(root).map(dir => join(root, dir))
+        .find(dir => existsSync(join(dir, "tasks", `${id}.json`)))!;
+      const pid = readHostState(state)!.pid;
+      const hostLog = hostLogFile(state);
+      const logOffset = readFileSync(hostLog, "utf-8").length;
+      const reopened = `opened ${channelName(WS, THREAD)} for Codex thread ${THREAD}`;
+      const removed = `its socket ${socket} was removed; listening there again`;
       fixtureTrace?.pipeSteps.push(`${new Date().toISOString()} requested pipe drop from host ${pid}: ${socket}`);
       writeFileSync(join(TEST_HOME, `drop-${pid}`), socket);
-      await waitFor(async () => !await endpointExists(socket));
-      fixtureTrace?.pipeSteps.push(`${new Date().toISOString()} observed pipe unreachable`);
+      await waitFor(() => {
+        const log = readFileSync(hostLog, "utf-8").slice(logOffset);
+        const drop = log.indexOf(removed);
+        return drop !== -1 && log.indexOf(reopened, drop + removed.length) !== -1;
+      });
+      fixtureTrace?.pipeSteps.push(`${new Date().toISOString()} observed host reopen the pipe`);
+      expect(readHostState(state)?.pid).toBe(pid);
     } else unlinkSync(socket);
     const after = await runCli(["send", "--to", "swept-claude", "after"]);
     expect(after.stdout).toContain("  pong: after");
