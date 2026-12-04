@@ -759,7 +759,9 @@ beforeAll(async () => {
       const root = ${JSON.stringify(TEST_HOME)};
       const signal = root + "/signal-" + process.pid;
       const drop = root + "/drop-" + process.pid;
-      const pause = root + "/pause-" + process.pid;
+      const pause = process.argv[2] === "recv-task"
+        ? root + "/pause-" + process.pid + "-" + process.argv[3]
+        : null;
       const listeners = new Map();
       if (process.argv[2] === "recv-task" && process.env.TEST_STALL_DELIVERY) {
         const write = Socket.prototype.write;
@@ -780,7 +782,8 @@ beforeAll(async () => {
         };
       }
       const watcher = setInterval(() => {
-        if (existsSync(pause)) {
+        if (pause && existsSync(pause)) {
+          unlinkSync(pause);
           writeFileSync(pause + ".ready", "");
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
         }
@@ -810,6 +813,17 @@ beforeAll(async () => {
 function signalCli(pid: number, signal: "SIGTERM" | "SIGINT" = "SIGTERM"): void {
   if (onWindows) writeFileSync(join(TEST_HOME, `signal-${pid}`), signal);
   else process.kill(pid, signal);
+}
+
+async function pauseReceiver(pid: number, taskId: string): Promise<void> {
+  if (!onWindows) {
+    process.kill(pid, "SIGSTOP");
+    return;
+  }
+  const request = join(TEST_HOME, `pause-${pid}-${taskId}`);
+  writeFileSync(request, "");
+  await waitFor(() => existsSync(request + ".ready"));
+  expect(existsSync(request)).toBe(false);
 }
 
 afterEach(() => {
@@ -3576,11 +3590,7 @@ describe("a Codex thread's address", () => {
     // answer is the task's reply, and there is nothing to tell.
     const other = taskIdOf((await runCli(["send", "--to", "steady-claude", "a short one", "--no-wait"])).stdout);
     const second = (taskRecord(other)!.receiver as { pid: number }).pid;
-    if (onWindows) {
-      const pause = join(TEST_HOME, `pause-${second}`);
-      writeFileSync(pause, "");
-      await waitFor(() => existsSync(pause + ".ready"));
-    } else process.kill(second, "SIGSTOP");
+    await pauseReceiver(second, other);
     await got(fake, 2);
     speak(fake, fake.received[1].replyPath, "short answer");
     await waitFor(() => inboxTexts().includes("short answer"));
@@ -3619,13 +3629,7 @@ describe("a Codex thread's address", () => {
     const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
     const task = loadTask(state, id)!;
     const pid = task.receiver!.pid;
-    if (collector === "host") {
-      if (onWindows) {
-        const pause = join(TEST_HOME, `pause-${pid}`);
-        writeFileSync(pause, "");
-        await waitFor(() => existsSync(pause + ".ready"));
-      } else process.kill(pid, "SIGSTOP");
-    }
+    if (collector === "host") await pauseReceiver(pid, id);
     const reply = writeMessage(state, THREAD, { fromName: fake.name, replyPath: fake.socketPath, text: "the quick reply" }, Date.parse(task.deliveryStartedAt!) - 1);
     expect(task.mailboxBefore).not.toContain(reply.id);
     if (collector === "host") process.kill(pid, "SIGKILL");
@@ -3641,11 +3645,7 @@ describe("a Codex thread's address", () => {
     const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
     const task = loadTask(state, id)!;
     const pid = task.receiver!.pid;
-    if (onWindows) {
-      const pause = join(TEST_HOME, `pause-${pid}`);
-      writeFileSync(pause, "");
-      await waitFor(() => existsSync(pause + ".ready"));
-    } else process.kill(pid, "SIGSTOP");
+    await pauseReceiver(pid, id);
     const cutoff = Date.parse(task.deliveryStartedAt!);
     const message = { fromName: fake.name, replyPath: fake.socketPath, text: "an earlier reply" };
     writeMessage(state, THREAD, message, cutoff - 1);
