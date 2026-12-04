@@ -1617,16 +1617,34 @@ describe("reaper", () => {
     expect(readSpawnedSessions(stateDir)[0].stoppedAt).toBeDefined();
   });
 
-  test("an entry caught half written reads as the entry", () => {
+  test("an entry caught half written reads as the entry", async () => {
     clearRegistry();
     const file = join(registry, `${sleeper.pid}.json`);
     register(`${sleeper.pid}.json`, { status: "busy" });
     const whole = readFileSync(file, "utf-8");
     // Truncated, as Claude Code's rewrite leaves it for a moment, and written
     // back while the reader is still looking.
-    writeFileSync(file, "");
-    spawn(process.execPath, ["-e", "require('fs').writeFileSync(process.argv[1], process.argv[2])", file, whole], { stdio: "ignore" });
-    expect(sessionStatusNow(sleeper.pid!)).toBe("busy");
+    const writer = spawn(process.execPath, ["-e", `
+      const { writeFileSync } = require("node:fs");
+      writeFileSync(process.argv[1], "");
+      process.stdin.once("data", () => {
+        Bun.sleepSync(5);
+        writeFileSync(process.argv[1], process.argv[2]);
+      });
+      writeFileSync(1, "ready");
+    `, file, whole], { stdio: ["pipe", "pipe", "ignore"] });
+    const exited = new Promise(resolve => writer.once("close", resolve));
+    try {
+      await Promise.race([
+        new Promise(resolve => writer.stdout!.once("data", resolve)),
+        exited.then(() => { throw new Error("The registry writer exited before truncating the entry"); }),
+      ]);
+      writer.stdin!.end("write");
+      expect(sessionStatusNow(sleeper.pid!)).toBe("busy");
+    } finally {
+      if (!writer.stdin!.writableEnded) writer.stdin!.end("write");
+      await exited;
+    }
   });
 
   test("the default linger is an hour", () => {
