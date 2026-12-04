@@ -22,7 +22,7 @@ import { channelName, hostIdentity, hostLogFile, readHostClaim, writeMessage } f
 import { createRun, registerThread } from "../threads";
 import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
-import { taskLogFile, type TaskRecord } from "../claude-tasks";
+import { listTasks, loadTask, taskLogFile, type TaskRecord } from "../claude-tasks";
 import { buildRegistryEntry, matchesPeerAuth, newPeerToken, peerAuthFrame, procStartOf, removePeerEntry, spawnRegistryHolder, workspaceSuffix, writePeerEntry } from "../claude-registry";
 import { buildEnvelope, parseEnvelope } from "../claude-envelope";
 import { codexThreadId, insideCodexSandbox } from "../codex-session";
@@ -2230,12 +2230,8 @@ describe("send", () => {
     }
   });
 
-  /** A task to a started session that asks the user a question through
-   *  Remote Control: `maxSec` is all the task's own time, `linger` the
-   *  session's. The question opens and is answered, and the reply comes, at
-   *  the given seconds after the task was created — without a CLI start in
-   *  between, which would blur the timing. Resolves with the task's outcome,
-   *  and its record as it stood just after the answer. */
+  /** Observe the task as soon as it is recorded, without waiting for the
+   *  CLI to confirm delivery: its time is already running by then. */
   async function questionThenReply(name: string, o: { maxSec: number; linger: number; open: number; answer: number; reply: number | null; pollMs?: number }): Promise<{ outcome: string; afterAnswer: { createdAt: string; expiresAt: string }; endedSec: number }> {
     await settleSpawnState();
     const binDir = join(TEST_HOME, `bin-${name}`);
@@ -2246,14 +2242,21 @@ describe("send", () => {
     try {
       // The task's own time is the longer of its maximum and the --timeout,
       // so the --timeout is kept below it.
-      const sent = await runCli(["send", "redo the title line", "--no-wait", "--timeout", "1"], env);
-      const id = / as task ([0-9a-f]{8})\./.exec(sent.stdout)![1];
-      const record = () => {
-        const ws = readdirSync(join(TEST_HOME, ".codex-collab", "workspaces")).find((d) => existsSync(join(TEST_HOME, ".codex-collab", "workspaces", d, "tasks", `${id}.json`)))!;
-        return JSON.parse(readFileSync(join(TEST_HOME, ".codex-collab", "workspaces", ws, "tasks", `${id}.json`), "utf-8"));
-      };
-      const t0 = Date.parse(record().createdAt);
-      expect(Date.parse(record().expiresAt) - t0).toBe(o.maxSec * 1000);
+      const send = runCli(["send", "redo the title line", "--no-wait", "--timeout", "1"], env);
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      let initial: { stateDir: string; task: TaskRecord } | undefined;
+      await waitFor(() => {
+        if (!existsSync(root)) return false;
+        for (const dir of readdirSync(root)) {
+          const stateDir = join(root, dir);
+          const task = listTasks(stateDir).find(task => task.threadId === THREAD);
+          if (task) { initial = { stateDir, task }; return true; }
+        }
+        return false;
+      });
+      const { stateDir, task: { id, createdAt, expiresAt } } = initial!;
+      const t0 = Date.parse(createdAt);
+      expect(Date.parse(expiresAt) - t0).toBe(o.maxSec * 1000);
       const at = async (sec: number) => {
         const wait = t0 + sec * 1000 - Date.now();
         if (wait < 0) throw new Error(`${name}: ${sec}s was already past when it came (${-wait}ms late)`);
@@ -2269,11 +2272,13 @@ describe("send", () => {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "busy", statusUpdatedAt: Date.now() }));
       }
       await new Promise((r) => setTimeout(r, 300));
-      const afterAnswer = record();
+      const afterAnswer = loadTask(stateDir, id)!;
       if (o.reply !== null) {
+        await got(fake);
         await at(o.reply);
         speak(fake, fake.received[0].replyPath, "title line redone");
       }
+      expect(taskIdOf((await send).stdout)).toBe(id);
       const done = await runCli(["task", "wait", id, "--timeout", "20"], env);
       return { outcome: /status: (\w+)/.exec(done.stdout)![1], afterAnswer, endedSec: (Date.now() - t0) / 1000 };
     } finally {
