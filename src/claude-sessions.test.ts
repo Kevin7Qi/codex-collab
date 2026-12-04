@@ -1624,7 +1624,7 @@ describe("reaper", () => {
     const whole = readFileSync(file, "utf-8");
     // Truncated, as Claude Code's rewrite leaves it for a moment, and written
     // back while the reader is still looking.
-    const writer = spawn(process.execPath, ["-e", `
+    const writer = Bun.spawn([process.execPath, "-e", `
       const { writeFileSync } = require("node:fs");
       writeFileSync(process.argv[1], "");
       process.stdin.once("data", () => {
@@ -1632,18 +1632,17 @@ describe("reaper", () => {
         writeFileSync(process.argv[1], process.argv[2]);
       });
       writeFileSync(1, "ready");
-    `, file, whole], { stdio: ["pipe", "pipe", "ignore"] });
-    const exited = new Promise(resolve => writer.once("close", resolve));
+    `, file, whole], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    const ready = writer.stdout.getReader();
     try {
-      await Promise.race([
-        new Promise(resolve => writer.stdout!.once("data", resolve)),
-        exited.then(() => { throw new Error("The registry writer exited before truncating the entry"); }),
-      ]);
-      writer.stdin!.end("write");
+      if ((await ready.read()).done) throw new Error("The registry writer exited before truncating the entry");
+      writer.stdin.write("write");
+      await writer.stdin.flush();
       expect(sessionStatusNow(sleeper.pid!)).toBe("busy");
     } finally {
-      if (!writer.stdin!.writableEnded) writer.stdin!.end("write");
-      await exited;
+      writer.stdin.end();
+      ready.releaseLock();
+      await writer.exited;
     }
   });
 
