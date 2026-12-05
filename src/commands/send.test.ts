@@ -28,6 +28,7 @@ import { buildEnvelope, parseEnvelope } from "../claude-envelope";
 import { codexThreadId, insideCodexSandbox } from "../codex-session";
 import { replyComesByItself } from "./task-outcome";
 import { isLocalWindowsPipe, localAddress, localSocketAcceptsConnections } from "../local-ipc";
+import { replaceFileSync } from "../atomic-replace";
 
 const installedCli = join(import.meta.dir, "..", "cli.ts");
 const TEST_HOME = mkdtempSync(join(tmpdir(), "codex-collab-send-home-"));
@@ -52,6 +53,7 @@ type FixtureTrace = {
   commands: Array<{ command: string; result: () => CliRun }>;
   replyErrors: string[];
   pipeSteps: string[];
+  interrupt?: { pid: number; requestedAt: number };
 };
 let fixtureTrace: FixtureTrace | undefined;
 
@@ -596,6 +598,12 @@ function fixtureEvidence(name: string, trace: FixtureTrace): string {
     catch (error) { return `(${(error as NodeJS.ErrnoException).code ?? "unreadable"})`; }
   };
   if (trace.pipeSteps.length) out.push(...trace.pipeSteps, `pipe-drop.log: ${tail(DROP_LOG, 4)}`);
+  if (trace.interrupt) {
+    const { pid, requestedAt } = trace.interrupt;
+    const marker = join(TEST_HOME, `signal-${pid}`);
+    out.push(`${new Date(requestedAt).toISOString()} requested SIGINT for PID ${pid}`,
+      `interrupt marker at failure: ${tail(marker, 1)}`, `interrupt child trace: ${tail(marker + ".log", 4)}`);
+  }
   if (trace.replyErrors.length) out.push("Fixture reply socket errors:", ...trace.replyErrors.slice(-8));
 
   const root = join(trace.home ?? TEST_HOME, ".codex-collab", "workspaces");
@@ -790,6 +798,12 @@ beforeAll(async () => {
         if (existsSync(signal)) {
           const name = readFileSync(signal, "utf8");
           unlinkSync(signal);
+          if (process.argv[2] === "send") {
+            try {
+              appendFileSync(signal + ".log", new Date().toISOString() + " marker read: " +
+                JSON.stringify(name) + ", listeners: " + process.listenerCount(name) + "\\n");
+            } catch {}
+          }
           process.emit(name);
         }
         if (existsSync(drop)) {
@@ -811,8 +825,13 @@ beforeAll(async () => {
 
 // Windows kill terminates without dispatching the CLI's signal handler.
 function signalCli(pid: number, signal: "SIGTERM" | "SIGINT" = "SIGTERM"): void {
-  if (onWindows) writeFileSync(join(TEST_HOME, `signal-${pid}`), signal);
-  else process.kill(pid, signal);
+  if (onWindows) {
+    if (signal === "SIGINT" && fixtureTrace) fixtureTrace.interrupt = { pid, requestedAt: Date.now() };
+    const marker = join(TEST_HOME, `signal-${pid}`);
+    const tmp = marker + ".tmp";
+    writeFileSync(tmp, signal);
+    replaceFileSync(tmp, marker);
+  } else process.kill(pid, signal);
 }
 
 async function pauseReceiver(pid: number, taskId: string): Promise<void> {
