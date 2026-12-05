@@ -14,7 +14,7 @@ import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, r
 import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { spawnedSessionName } from "../claude-sessions";
+import { markSpawnedSessionStopped, readSpawnedSessions, spawnedSessionName } from "../claude-sessions";
 import { resolveWorkspaceDir, workspaceKey } from "../config";
 import { choiceNotAppliedNote, composeMessage, nextExpiryLook, senderName, splitTarget, sweepDeadReceivers, watchForBlocked, watchForLost, watchForStalledTurn } from "./send";
 import { formatSessions, unverifiedNotice, whereItLives } from "./peers";
@@ -510,12 +510,16 @@ async function stopSpawnedAt(binDir: string, when: Date): Promise<void> {
   killFakeSleepers(binDir);
   for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
   await new Promise((r) => setTimeout(r, 900)); // its reaper sees it gone
+  markSpawnedRecordsStopped(when);
+}
+
+function markSpawnedRecordsStopped(when: Date): void {
   const root = join(TEST_HOME, ".codex-collab", "workspaces");
   for (const d of readdirSync(root)) {
-    const f = join(root, d, "spawned-claude.json");
-    if (!existsSync(f)) continue;
-    const records = JSON.parse(readFileSync(f, "utf-8")) as Array<Record<string, unknown>>;
-    writeFileSync(f, JSON.stringify(records.map((r) => ({ ...r, stoppedAt: when.toISOString() }))));
+    const stateDir = join(root, d);
+    for (const record of readSpawnedSessions(stateDir)) {
+      markSpawnedSessionStopped(stateDir, record.id, when);
+    }
   }
 }
 
@@ -1811,13 +1815,7 @@ describe("send", () => {
         if (entry.name === own.name) unlinkSync(join(REGISTRY, f));
       }
       await new Promise((resolve) => setTimeout(resolve, 900)); // its reaper sees it gone
-      const root = join(TEST_HOME, ".codex-collab", "workspaces");
-      for (const d of readdirSync(root)) {
-        const f = join(root, d, "spawned-claude.json");
-        if (!existsSync(f)) continue;
-        const records = JSON.parse(readFileSync(f, "utf-8")) as Array<Record<string, unknown>>;
-        writeFileSync(f, JSON.stringify(records.map((rec) => ({ ...rec, stoppedAt: new Date().toISOString() }))));
-      }
+      markSpawnedRecordsStopped(new Date());
       const listed = await runCli(["peers"]);
       expect(listed.stdout).toContain("Stopped, each resumed with its conversation by a send that names it:");
       expect(listed.stdout).toMatch(new RegExp(`${own.name.replace(/[()]/g, "\\$&")}  stopped .* ago  ·  codex-collab send ${JSON.stringify(own.name).replace(/[()]/g, "\\$&")} "…"`));
