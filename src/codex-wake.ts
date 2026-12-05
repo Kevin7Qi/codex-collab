@@ -22,11 +22,12 @@ import { releaseDelivery, threadStateDirs } from "./claude-channel";
 import type { AppServerClient } from "./client";
 import { config } from "./config";
 import { hooksRunIn } from "./codex-hooks";
-import { attachSupported, connectShared, controlSocketPath } from "./shared-server";
+import { connectShared, controlSocketPath } from "./shared-server";
 import { buildDelegation } from "./codex-session";
 import { take, undelivered, type Taken } from "./channel-delivery";
 import { isProcessAlive } from "./process";
 import { getLatestRun, loadThreadIndex } from "./threads";
+import { WorkspaceLauncherError } from "./windows-launcher";
 
 export type WakeOutcome = { woke: true; messages: number } | { woke: false; why: string };
 
@@ -111,6 +112,7 @@ export async function wakeThread(
   threadId: string,
   opts: {
     connect?: () => Promise<Client>;
+    cwd?: string;
     root?: string;
     onTaken?: (taken: Taken[]) => void;
     hooksRun?: boolean;
@@ -144,11 +146,12 @@ export async function wakeThread(
     if (opts.connect) {
       client = await opts.connect();
     } else {
-      if (!attachSupported() || !existsSync(controlSocketPath())) return unheld("no shared app-server");
-      client = await connectShared({ socketPath: controlSocketPath() });
+      const socketPath = controlSocketPath();
+      if (!existsSync(socketPath)) return unheld("no shared app-server");
+      client = await connectShared({ socketPath, cwd: opts.cwd });
     }
-  } catch {
-    return unheld("no shared app-server");
+  } catch (e) {
+    return unheld(e instanceof WorkspaceLauncherError ? e.message : "no shared app-server");
   }
   try {
     // The thread as this server holds it, without its turns: `idle`,

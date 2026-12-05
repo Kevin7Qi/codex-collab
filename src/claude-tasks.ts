@@ -15,11 +15,12 @@
 // reader never sees half a record; no lock is needed. Readers work inside
 // Codex's sandbox, where this directory is read-only.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { SpawnedSession } from "./claude-sessions";
 import { procIdentity } from "./claude-registry";
+import { replaceFileSync } from "./atomic-replace";
 
 /** `pending`: recorded, the receiver has not delivered yet. `running`:
  *  delivered, and the receiver is listening for the reply. The rest are
@@ -61,9 +62,10 @@ export interface TaskRecord {
   /** When the receiver began delivering: from then on the message may have
    *  reached the session, whatever becomes of the receiver. */
   deliveryStartedAt?: string;
-  /** The thread's messages already in its mailbox in that millisecond: they
-   *  came before the delivery, and none of them is the reply. */
+  /** IDs already in the thread mailbox before delivery. Older receivers
+   *  only recorded IDs at or after deliveryStartedAt. */
   mailboxBefore?: string[];
+  mailboxSnapshotComplete?: true;
   /** Whether the message found the session in a turn already running, where
    *  it found it idle otherwise: what tells one task's error from another's. */
   joinedTurn?: boolean;
@@ -151,7 +153,7 @@ export function writeTask(stateDir: string, record: TaskRecord): void {
   // The message and the reply are the user's work: theirs alone to read.
   writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
   // rename is atomic on POSIX; a reader never sees a half-written record.
-  renameSync(tmp, file);
+  replaceFileSync(tmp, file);
 }
 
 /** Record a new task as `pending` and return it. */
@@ -224,8 +226,19 @@ export function settled(record: TaskRecord, identify: typeof procIdentity = proc
   };
 }
 
+export function loadSettled(stateDir: string, id: string): TaskRecord | null {
+  const record = loadTask(stateDir, id);
+  if (!record) return null;
+  const result = settled(record);
+  if (result !== record && record.receiver && result.status === "failed") {
+    const latest = loadTask(stateDir, id);
+    if (latest && FINAL_STATUSES.has(latest.status)) return latest;
+  }
+  return result;
+}
+
 /** Every task of this workspace, newest first. */
-export function listTasks(stateDir: string): TaskRecord[] {
+export function listTasks(stateDir: string, load = loadTask): TaskRecord[] {
   let files: string[];
   try {
     files = readdirSync(tasksDir(stateDir));
@@ -235,7 +248,7 @@ export function listTasks(stateDir: string): TaskRecord[] {
   const records: TaskRecord[] = [];
   for (const file of files) {
     if (!/^[0-9a-f]{8}\.json$/.test(file)) continue;
-    const record = loadTask(stateDir, file.slice(0, 8));
+    const record = load(stateDir, file.slice(0, 8));
     if (record) records.push(record);
   }
   return records.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));

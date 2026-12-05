@@ -720,14 +720,8 @@ describe("connectDirectWithRetry", () => {
     }));
     expect(error.length).toBeGreaterThan(0);
 
-    // Windows runs commands through a `cmd.exe /c` shim, so the shim spawns
-    // successfully and its exit is reported as a startup death — a missing
-    // binary is genuinely indistinguishable there, and IS retried. Asserting
-    // the Unix outcome cross-platform would only encode a wrong expectation.
-    if (process.platform !== "win32") {
-      expect(error).not.toContain("App server process exited unexpectedly");
-      expect(logged.some((l) => /retrying once/i.test(l))).toBe(false);
-    }
+    expect(error).not.toContain("App server process exited unexpectedly");
+    expect(logged.some((l) => /retrying once/i.test(l))).toBe(false);
   }, 20000);
 });
 

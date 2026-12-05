@@ -16,6 +16,26 @@ const onWindows = process.platform === "win32";
 // there), and its folder rules are Claude Code's and Codex's POSIX ones.
 const describeUnix = onWindows ? describe.skip : describe;
 
+test.skipIf(!onWindows)("carries native Windows Codex trust to Claude's slash-separated key", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cc-trust-win-")));
+  try {
+    const workspace = join(root, "workspace");
+    mkdirSync(workspace);
+    const slash = workspace.replaceAll("\\", "/");
+    const codex = join(root, "config.toml");
+    const claude = join(root, ".claude.json");
+    writeFileSync(codex, `[projects.${JSON.stringify(workspace.toLowerCase())}]\ntrust_level = "trusted"\n`);
+    writeFileSync(claude, JSON.stringify({ projects: {} }));
+    expect(codexTrust(slash, codex)).toBe("trusted");
+    expect(await trustInClaudeCode(workspace, claude)).toEqual({ file: claude, written: true });
+    expect(Object.keys(JSON.parse(readFileSync(claude, "utf8")).projects)).toEqual([slash]);
+    expect(claudeTrusts(workspace, claude)).toBe(true);
+    expect(claudeTrusts(slash, claude)).toBe(true);
+    expect(trustReachesHome(root.replaceAll("\\", "/"), workspace)).toBe(true);
+    expect(trustReachesHome(workspace, root)).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 let root: string;
 let repo: string;
 let worktree: string;

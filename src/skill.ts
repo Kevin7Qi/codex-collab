@@ -7,8 +7,9 @@
 // `skill sync` command, never as a side effect.
 
 import { homedir } from "os";
-import { join } from "path";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { join, resolve } from "path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { createHash } from "node:crypto";
 import { config, listTemplates, type TemplateMeta } from "./config";
 import { readConfiguredMode, resolveCollabMode } from "./peer";
 import skillSource from "../SKILL.md" with { type: "text" };
@@ -30,6 +31,36 @@ export function codexSkillInstallDir(): string {
   if (override) return override;
   const codexHome = process.env.CODEX_HOME || join(homedir(), ".codex");
   return join(codexHome, "skills", "claude-collab");
+}
+
+export const CODEX_SKILL_MARKER = ".codex-collab-install.json";
+
+export function ownsWindowsCodexSkill(dir: string): boolean {
+  const marker = join(dir, CODEX_SKILL_MARKER);
+  const path = join(dir, "SKILL.md");
+  try {
+    if (!lstatSync(dir).isDirectory() || !lstatSync(marker).isFile() || !lstatSync(path).isFile()) return false;
+    const record = JSON.parse(readFileSync(marker, "utf-8"));
+    return typeof record?.path === "string" && record.path.toLowerCase() === resolve(path).toLowerCase()
+      && record.sha256 === createHash("sha256").update(readFileSync(path)).digest("hex");
+  } catch {
+    return false;
+  }
+}
+
+export function recordWindowsCodexSkill(dir: string, content: string): void {
+  const marker = join(dir, CODEX_SKILL_MARKER);
+  const tmp = `${marker}.tmp-${process.pid}`;
+  try {
+    writeFileSync(tmp, JSON.stringify({
+      path: resolve(dir, "SKILL.md"),
+      sha256: createHash("sha256").update(content).digest("hex"),
+    }));
+    renameSync(tmp, marker);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
 }
 
 /** The Codex skill this binary would install right now. No placeholders:

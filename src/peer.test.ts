@@ -1,12 +1,10 @@
-// Tests for src/peer.ts — the pure pieces (envelope parse/wrap, naming,
-// registry entry shape) plus capability gating. The live socket/registry
-// behavior is exercised end to end by the contract tests, not here.
+// Tests for src/peer.ts — pure helpers, capability gating, and local
+// socket/registry behavior with a fake app-server host.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { config, mailboxRoot, MODEL_ALIASES } from "./config";
 import { listRuns } from "./threads";
 import net from "node:net";
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -29,16 +27,30 @@ import {
   type Conversation,
   type PeerHost,
 } from "./peer";
-import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, workspaceSuffix, compareVersions, MESSAGING_FLOOR } from "./claude-registry";
+import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, workspaceSuffix, compareVersions, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR } from "./claude-registry";
+import { claudeExecutable, matchesPeerAuth, newPeerToken, peerAuthFrame, procIdentity, entryProcStart, removePeerEntry, spawnRegistryHolder, writePeerEntry } from "./claude-registry";
+import { isCollabPipe, localAddress } from "./local-ipc";
+import { peerSocketPresent } from "./commands/peer";
 import { buildEnvelope, parseEnvelope, peerModeFor } from "./claude-envelope";
 import { buildDelegation, escapeDelegation } from "./codex-session";
 
-/** The peer never activates on Windows — peerCapability gates win32 before
- *  anything else runs — so the socket/registry integration behavior under
- *  test does not exist there: procStartOf shells out to POSIX `ps`, sockets
- *  bind Unix paths, and capability's registry scan is unreachable. Skipping
- *  mirrors production's own gate. */
 const onWindows = process.platform === "win32";
+
+test.skipIf(!onWindows)("peer status probes named-pipe liveness", async () => {
+  const pipe = localAddress(`peer-status-${process.pid}`, "peer");
+  const server = net.createServer();
+  expect(await peerSocketPresent(pipe)).toBe(false);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(pipe, resolve);
+  });
+  try {
+    expect(await peerSocketPresent(pipe)).toBe(true);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  expect(await peerSocketPresent(pipe)).toBe(false);
+});
 
 // The peer activates only where the mode check finds a messaging-capable
 // Claude Code on PATH; CI has none. Insist on it for this file, the way a
@@ -82,10 +94,10 @@ const SETTLE_MS = 400;
 function registerTestSender(sessionsDirPath: string, senderSocket: string, who = "test-sender"): void {
   const entry = buildRegistryEntry({
     pid: process.pid,
-    cwd: "/tmp",
+    cwd: onWindows ? tmpdir() : "/tmp",
     name: who,
     socketPath: senderSocket,
-    version: "2.1.226",
+    version: onWindows ? WINDOWS_MESSAGING_FLOOR : "2.1.226",
     procStart: procStartOf(process.pid),
     sessionId: "00000000-0000-4000-8000-000000000009",
   });
@@ -96,16 +108,95 @@ function registerTestSender(sessionsDirPath: string, senderSocket: string, who =
   writeFileSync(join(sessionsDirPath, `${who}.json`), JSON.stringify(entry));
 }
 
-/** Write one envelope line to a peer's front door and close. */
-async function sendLine(stateDir: string, line: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    const sock = net.connect({ path: join(stateDir, "peer.sock") }, () => {
-      sock.write(line);
+function sendToPeer(path: string, lines: string): Promise<void> {
+  const packet = peerAuthFrame(path) + lines;
+  return new Promise<void>((resolve, reject) => {
+    const sock = net.connect({ path }, () => {
+      sock.write(packet);
       sock.end();
       resolve();
     });
     sock.on("error", reject);
   });
+}
+
+/** Write to the peer's front door, optionally with several envelopes in one write. */
+async function sendLine(stateDir: string, lines: string): Promise<void> {
+  await sendToPeer(localAddress(stateDir, "peer"), lines);
+}
+
+function listenForPeerLines(path: string, receive: (line: string) => void): { close: () => void } {
+  const token = newPeerToken();
+  const holder = token === undefined ? undefined : spawnRegistryHolder();
+  let entryPath: string | undefined;
+  const server = net.createServer((socket) => {
+    socket.setEncoding("utf8");
+    let buffer = "";
+    let authorized = token === undefined;
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      let i: number;
+      while ((i = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, i).trim();
+        buffer = buffer.slice(i + 1);
+        if (!authorized) {
+          if (!matchesPeerAuth(line, token!)) { socket.destroy(); return; }
+          authorized = true;
+        } else if (line) {
+          receive(line);
+        }
+      }
+    });
+  });
+  const close = () => {
+    server.close();
+    if (entryPath) removePeerEntry(entryPath, path);
+    holder?.stdin.destroy();
+    holder?.kill();
+  };
+  try {
+    if (holder) {
+      if (!holder.pid) throw new Error("inbox registry holder did not start");
+      // Windows keys are looked up by PID. The holder gives this listener its
+      // own key without replacing the broker's same-process front-door entry.
+      entryPath = join(sessionsDir(), `${holder.pid}.json`);
+      const entry = buildRegistryEntry({
+        pid: holder.pid, cwd: tmpdir(), name: "test-inbox", socketPath: path,
+        version: WINDOWS_MESSAGING_FLOOR, procStart: procStartOf(holder.pid),
+        sessionId: "00000000-0000-4000-8000-000000000008",
+      });
+      writePeerEntry(entryPath, entry, token);
+    }
+    server.listen(path);
+    return { close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+function peerInbox(path: string): { lines: string[]; close: () => void } {
+  const lines: string[] = [];
+  return { lines, ...listenForPeerLines(path, (line) => lines.push(line)) };
+}
+
+async function threadPeerAddresses(dir: string): Promise<string[]> {
+  if (!onWindows) {
+    return readdirSync(dir).filter((file) => file.startsWith("peer-") && file.endsWith(".sock"))
+      .map((file) => join(dir, file));
+  }
+  const frontDoor = localAddress(dir, "peer");
+  const registry = sessionsDir();
+  const addresses = new Set<string>();
+  for (const file of readdirSync(registry)) {
+    if (!file.endsWith(".json")) continue;
+    const { cwd, messagingSocketPath: path } = JSON.parse(readFileSync(join(registry, file), "utf8"));
+    if (cwd === dir && typeof path === "string" && path !== frontDoor &&
+        isCollabPipe(path, "peer-") && await peerSocketPresent(path)) {
+      addresses.add(path);
+    }
+  }
+  return [...addresses];
 }
 
 describe("parseEnvelope", () => {
@@ -442,21 +533,71 @@ describe("buildRegistryEntry", () => {
       sessionId: "s-1",
     });
     expect(entry.pid).toBe(1234);
-    expect(entry.procStart).toBe("Sat Aug  8 10:47:21 2026"); // padding preserved
+    expect(entryProcStart(entry)).toBe("Sat Aug  8 10:47:21 2026"); // padding preserved
     expect(entry.messagingSocketPath).toBe("/state/peer.sock");
     expect(entry.peerProtocol).toBe(1);
     expect(entry.nameSource).toBe("user"); // a chosen name, in Claude Code's own vocabulary
   });
 });
 
-describe.skipIf(onWindows)("claim release on turn-start failure", () => {
+test.skipIf(!onWindows)("Windows Claude execution bypasses the npm command shim", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-bin-"));
+  try {
+    const pkg = join(dir, "node_modules", "@anthropic-ai", "claude-code", "bin");
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(dir, "claude.cmd"), "");
+    const exe = join(pkg, "claude.exe");
+    writeFileSync(exe, "");
+    expect(claudeExecutable(dir)).toBe(exe);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!onWindows)("Windows peer keys bind a local pipe to its live FILETIME identity", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "peer-win-"));
+  const previous = process.env.CODEX_COLLAB_SESSIONS_DIR;
+  process.env.CODEX_COLLAB_SESSIONS_DIR = dir;
+  const holder = spawnRegistryHolder();
+  const exited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+  const endpoint = localAddress(dir, "peer");
+  const file = join(dir, `${holder.pid}.json`);
+  try {
+    const token = newPeerToken()!;
+    const start = procStartOf(holder.pid!);
+    const entry = buildRegistryEntry({
+      pid: holder.pid!, cwd: dir, name: "codex-win", socketPath: endpoint,
+      version: "2.1.239", procStart: start, sessionId: "s-win",
+    });
+    expect(entry.procStartFt).toBe(start);
+    expect(entry.pidDomain).toMatch(/^win32:/);
+    expect(procIdentity({ ...entry, procStartFt: "1" })).toBe("dead");
+    writePeerEntry(file, entry, token);
+    const auth = peerAuthFrame(endpoint);
+    expect(matchesPeerAuth(auth, token)).toBe(true);
+    expect(matchesPeerAuth(auth, "0".repeat(32))).toBe(false);
+    holder.stdin.end();
+    await exited;
+    expect(() => peerAuthFrame(endpoint)).toThrow("No live messaging key");
+    removePeerEntry(file, endpoint);
+    expect(readdirSync(dir)).toEqual([]);
+  } finally {
+    holder.stdin.destroy();
+    holder.kill();
+    if (previous === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR;
+    else process.env.CODEX_COLLAB_SESSIONS_DIR = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 15000);
+
+describe("claim release on turn-start failure", () => {
   test("a failed turn/start releases the thread claim instead of leaking it", async () => {
     // Isolated registry + state dir: the peer must never touch the real one.
     const dir = mkdtempSync(join(tmpdir(), "peer-test-"));
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true }); // capability gate requires it
-    registerTestSender(join(dir, "sessions"), join(dir, "sender.sock"));
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "sender"));
 
     const released: string[] = [];
     const claimed = new Set<string>();
@@ -489,17 +630,10 @@ describe.skipIf(onWindows)("claim release on turn-start failure", () => {
       // Deliver a message through the real front-door socket.
       const line = buildEnvelope({
         text: "hello",
-        ourSocketPath: join(dir, "sender.sock"),
+        ourSocketPath: localAddress(dir, "sender"),
         ourName: "test-sender",
       });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => {
-          sock.write(line);
-          sock.end();
-          resolve();
-        });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
       // The failed turn/start must have released the claim it took.
       await waitFor(() => released.includes("thread-X"));
       expect(requests).toContain("turn/start");
@@ -514,7 +648,7 @@ describe.skipIf(onWindows)("claim release on turn-start failure", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("liveness scan", () => {
+describe("liveness scan", () => {
   // The broker stays resident while any live Claude session is registered.
   // Every codex-collab broker also registers itself, so without excluding
   // siblings each of two workspaces counts the other as an external Claude
@@ -528,9 +662,9 @@ describe.skipIf(onWindows)("liveness scan", () => {
 
     // A holder process stands in for the other broker: a live pid that is
     // not this process, so `ours` cannot filter it out by pid alone.
-    const holder = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const holder = spawnRegistryHolder();
     if (!holder.pid) throw new Error("holder spawn failed");
-    // `ps` must be able to see it before its registry entry can be forged.
+    // The start time must be readable before writing its registry entry.
     await waitFor(() => { try { return procStartOf(holder.pid!).length > 0; } catch { return false; } });
 
     const registerAs = (name: string, socketPath: string) => {
@@ -599,13 +733,13 @@ describe.skipIf(onWindows)("liveness scan", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("inbound serialization", () => {
+describe("inbound serialization", () => {
   test("two back-to-back messages from a new sender create ONE thread, not two", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peer-test-"));
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    registerTestSender(join(dir, "sessions"), join(dir, "sender.sock"));
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "sender"));
 
     const requests: string[] = [];
     let started = 0;
@@ -641,19 +775,12 @@ describe.skipIf(onWindows)("inbound serialization", () => {
       expect(peer.active).toBe(true);
       const envelope = (n: number) => buildEnvelope({
         text: `message ${n}`,
-        ourSocketPath: join(dir, "sender.sock"),
+        ourSocketPath: localAddress(dir, "sender"),
         ourName: "test-sender",
       });
       // Both lines in ONE write: the exact burst shape Claude Code produces
       // when draining queued sends.
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => {
-          sock.write(envelope(1) + envelope(2));
-          sock.end();
-          resolve();
-        });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, envelope(1) + envelope(2));
       await waitFor(() => requests.filter((m) => m === "turn/start").length === 2);
       // The whole point: one thread, not one per message.
       expect(requests.filter((m) => m === "thread/start").length).toBe(1);
@@ -670,7 +797,7 @@ describe.skipIf(onWindows)("inbound serialization", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("inbound serialization across senders", () => {
+describe("inbound serialization across senders", () => {
   test("two senders opening the same topic get ONE thread, not one each", async () => {
     // Front-door messages used to be queued by sender, so two sessions
     // naming the same new topic ran in separate queues — both looked up
@@ -681,8 +808,8 @@ describe.skipIf(onWindows)("inbound serialization across senders", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    registerTestSender(join(dir, "sessions"), join(dir, "a.sock"), "sender-a");
-    registerTestSender(join(dir, "sessions"), join(dir, "b.sock"), "sender-b");
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "a"), "sender-a");
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "b"), "sender-b");
 
     let started = 0;
     const host: PeerHost = {
@@ -710,13 +837,10 @@ describe.skipIf(onWindows)("inbound serialization across senders", () => {
     };
     const peer = createPeer(host);
     try {
-      const send = (sock: string, who: string) => new Promise<void>((resolve, reject) => {
-        const line = buildEnvelope({ text: "topic: shared work\nhello", ourSocketPath: sock, ourName: who });
-        const c = net.connect({ path: join(dir, "peer.sock") }, () => { c.write(line); c.end(); resolve(); });
-        c.on("error", reject);
-      });
+      const send = (sock: string, who: string) => sendLine(dir,
+        buildEnvelope({ text: "topic: shared work\nhello", ourSocketPath: sock, ourName: who }));
       // Both sessions name the same new topic at the same moment.
-      await Promise.all([send(join(dir, "a.sock"), "sender-a"), send(join(dir, "b.sock"), "sender-b")]);
+      await Promise.all([send(localAddress(dir, "a"), "sender-a"), send(localAddress(dir, "b"), "sender-b")]);
       await waitFor(() => started > 0);
       await new Promise((r) => setTimeout(r, SETTLE_MS));
 
@@ -725,7 +849,7 @@ describe.skipIf(onWindows)("inbound serialization across senders", () => {
       expect(saved).toHaveLength(1);
       // And both senders are in it, so each one's reply reaches it.
       expect(Object.keys(saved[0].lastInboundBy).sort())
-        .toEqual([join(dir, "a.sock"), join(dir, "b.sock")].sort());
+        .toEqual([localAddress(dir, "a"), localAddress(dir, "b")].sort());
     } finally {
       peer.stop();
       if (prevSessions === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR;
@@ -735,13 +859,13 @@ describe.skipIf(onWindows)("inbound serialization across senders", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("topic routing", () => {
+describe("topic routing", () => {
   test("a topic starts a SECOND conversation for the same sender, and reusing it continues that one", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peer-test-"));
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    registerTestSender(join(dir, "sessions"), join(dir, "sender.sock"));
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "sender"));
 
     const started: string[] = [];
     const injected: string[] = [];
@@ -771,11 +895,8 @@ describe.skipIf(onWindows)("topic routing", () => {
 
     const peer = createPeer(host);
     const send = async (text: string, until?: () => boolean) => {
-      const line = buildEnvelope({ text, ourSocketPath: join(dir, "sender.sock"), ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      const line = buildEnvelope({ text, ourSocketPath: localAddress(dir, "sender"), ourName: "test-sender" });
+      await sendLine(dir, line);
       if (until) await waitFor(until);
       else await new Promise((r) => setTimeout(r, SETTLE_MS));
     };
@@ -815,7 +936,7 @@ describe.skipIf(onWindows)("topic routing", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    registerTestSender(join(dir, "sessions"), join(dir, "sender.sock"));
+    registerTestSender(join(dir, "sessions"), localAddress(dir, "sender"));
 
     const injected: string[] = [];
     let n = 0;
@@ -845,11 +966,8 @@ describe.skipIf(onWindows)("topic routing", () => {
 
     const peer = createPeer(host);
     const send = async (text: string, until?: () => boolean) => {
-      const line = buildEnvelope({ text, ourSocketPath: join(dir, "sender.sock"), ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      const line = buildEnvelope({ text, ourSocketPath: localAddress(dir, "sender"), ourName: "test-sender" });
+      await sendLine(dir, line);
       if (until) await waitFor(until);
       else await new Promise((r) => setTimeout(r, SETTLE_MS));
     };
@@ -874,27 +992,7 @@ describe.skipIf(onWindows)("topic routing", () => {
   }, 30_000);
 });
 
-describe.skipIf(onWindows)("delivery honesty", () => {
-  /** Bind a listening socket at `path` collecting delivered envelope lines. */
-  function listenForDeliveries(path: string): { lines: string[]; close: () => void } {
-    const lines: string[] = [];
-    const server = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) lines.push(l);
-        }
-      });
-    });
-    server.listen(path);
-    return { lines, close: () => server.close() };
-  }
-
+describe("delivery honesty", () => {
   async function until(cond: () => boolean, ms = 5000): Promise<void> {
     const start = Date.now();
     while (!cond()) {
@@ -908,9 +1006,9 @@ describe.skipIf(onWindows)("delivery honesty", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = listenForDeliveries(senderSock);
+    const inbox = peerInbox(senderSock);
 
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     const requests: string[] = [];
@@ -941,10 +1039,7 @@ describe.skipIf(onWindows)("delivery honesty", () => {
         ourSocketPath: senderSock,
         ourName: "test-sender",
       });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
       await until(() => owners.has("thread-X"));
       const owner = owners.get("thread-X")!;
       owner.onNotification("item/completed", {
@@ -978,9 +1073,9 @@ describe.skipIf(onWindows)("delivery honesty", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = listenForDeliveries(senderSock);
+    const inbox = peerInbox(senderSock);
 
     const turnStarts: Array<Record<string, unknown>> = [];
     let threadsStarted = 0;
@@ -1008,10 +1103,7 @@ describe.skipIf(onWindows)("delivery honesty", () => {
     const peer = createPeer(host);
     const send = async (text: string) => {
       const line = buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
     };
 
     try {
@@ -1043,9 +1135,9 @@ describe.skipIf(onWindows)("delivery honesty", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = listenForDeliveries(senderSock);
+    const inbox = peerInbox(senderSock);
 
     const host: PeerHost = {
       cwd: dir,
@@ -1074,10 +1166,7 @@ describe.skipIf(onWindows)("delivery honesty", () => {
         ourSocketPath: senderSock,
         ourName: "test-sender",
       });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
       await until(() => inbox.lines.length > 0);
       const delivered = parseEnvelope(inbox.lines[0])!;
       expect(delivered.text).toContain("could not be processed");
@@ -1092,20 +1181,17 @@ describe.skipIf(onWindows)("delivery honesty", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("conversation resilience", () => {
+describe("conversation resilience", () => {
   function harness() {
     const dir = mkdtempSync(join(tmpdir(), "peer-test-"));
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const send = async (text: string, until?: () => boolean) => {
       const line = buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
       if (until) await waitFor(until);
       else await new Promise((r) => setTimeout(r, SETTLE_MS));
     };
@@ -1168,24 +1254,10 @@ describe.skipIf(onWindows)("conversation resilience", () => {
    *  every message the peer delivers back to it. */
   function inbox(senderSock: string) {
     const texts: string[] = [];
-    const server = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (line) {
-            const parsed = parseEnvelope(line);
-            if (parsed) texts.push(parsed.text);
-          }
-        }
-      });
-    });
-    server.listen(senderSock);
-    return { texts, close: () => server.close() };
+    return { texts, ...listenForPeerLines(senderSock, (line) => {
+      const parsed = parseEnvelope(line);
+      if (parsed) texts.push(parsed.text);
+    }) };
   }
 
   test("a lost thread says whether it was archived or gone, and how to get it back", async () => {
@@ -1197,7 +1269,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       { resumeError: "thread not found: thread-1", expect: /is gone/ },
     ]) {
       const { dir, send, cleanup } = harness();
-      const box = inbox(join(dir, "sender.sock"));
+      const box = inbox(localAddress(dir, "sender"));
       const injectFailFor = new Set<string>();
       let n = 0;
       const host: PeerHost = {
@@ -1361,7 +1433,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
     // archived and a deleted thread, so resume still has to be what tells
     // them apart.
     const { dir, send, cleanup } = harness();
-    const box = inbox(join(dir, "sender.sock"));
+    const box = inbox(localAddress(dir, "sender"));
     const turnStarts: string[] = [];
     const deadThreads = new Set<string>();
     let n = 0;
@@ -1465,7 +1537,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
     // one with no memory. Only "the thread is gone" earns that. A timeout or
     // a server hiccup says nothing about whether the history still exists.
     const { dir, send, cleanup } = harness();
-    const box = inbox(join(dir, "sender.sock"));
+    const box = inbox(localAddress(dir, "sender"));
     let failInject = false;
     let threadsStarted = 0;
     let resumes = 0;
@@ -1662,22 +1734,9 @@ describe.skipIf(onWindows)("conversation resilience", () => {
 
   test("a failed turn/start does not tear down the replacement turn it triggers", async () => {
     const { dir, send, cleanup } = harness();
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     const inboxLines: string[] = [];
-    const inboxServer = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) inboxLines.push(l);
-        }
-      });
-    });
-    inboxServer.listen(senderSock);
+    const inboxServer = listenForPeerLines(senderSock, (line) => inboxLines.push(line));
 
     const turnStarts: string[] = [];
     const owners: Array<{ onNotification(m: string, p?: Record<string, unknown>): void }> = [];
@@ -1721,13 +1780,10 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       await waitFor(() => turnStarts.includes("failing"));
       // Second message arrives on the conversation's OWN socket — a
       // different inbound queue, so it interleaves with the first.
-      const tpSock = readdirSync(dir).find((f) => f.startsWith("peer-") && f.endsWith(".sock"));
+      const [tpSock] = await threadPeerAddresses(dir);
       expect(tpSock).toBeDefined();
       const line = buildEnvelope({ text: "and also this", ourSocketPath: senderSock, ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const s = net.connect({ path: join(dir, tpSock!) }, () => { s.write(line); s.end(); resolve(); });
-        s.on("error", reject);
-      });
+      await sendToPeer(tpSock!, line);
       await first;
       await waitFor(() => turnStarts.length === 2);
 
@@ -1799,34 +1855,18 @@ describe.skipIf(onWindows)("conversation resilience", () => {
     const { dir, cleanup } = harness();
     // Two registered senders, each with its own inbox.
     const inboxes = new Map<string, string[]>();
-    const servers: net.Server[] = [];
+    const servers: Array<ReturnType<typeof listenForPeerLines>> = [];
     for (const who of ["a", "b"]) {
-      const sock = join(dir, `${who}.sock`);
+      const sock = localAddress(dir, `${who}`);
       const lines: string[] = [];
       inboxes.set(who, lines);
-      const srv = net.createServer((c) => {
-        c.setEncoding("utf8");
-        let buf = "";
-        c.on("data", (chunk: string) => {
-          buf += chunk;
-          let i: number;
-          while ((i = buf.indexOf("\n")) !== -1) {
-            const l = buf.slice(0, i).trim();
-            buf = buf.slice(i + 1);
-            if (l) lines.push(l);
-          }
-        });
-      });
-      srv.listen(sock);
+      const srv = listenForPeerLines(sock, (line) => lines.push(line));
       servers.push(srv);
       registerTestSender(join(dir, "sessions"), sock, `session-${who}`);
     }
-    const sendAs = async (who: string, text: string, target = join(dir, "peer.sock"), until?: () => boolean) => {
-      const line = buildEnvelope({ text, ourSocketPath: join(dir, `${who}.sock`), ourName: `session-${who}` });
-      await new Promise<void>((resolve, reject) => {
-        const s = net.connect({ path: target }, () => { s.write(line); s.end(); resolve(); });
-        s.on("error", reject);
-      });
+    const sendAs = async (who: string, text: string, target = localAddress(dir, "peer"), until?: () => boolean) => {
+      const line = buildEnvelope({ text, ourSocketPath: localAddress(dir, `${who}`), ourName: `session-${who}` });
+      await sendToPeer(target, line);
       if (until) await waitFor(until);
       else await new Promise((r) => setTimeout(r, SETTLE_MS));
     };
@@ -1855,8 +1895,9 @@ describe.skipIf(onWindows)("conversation resilience", () => {
     const peer = createPeer(host);
     try {
       await sendAs("a", "topic: shared\nA's question");   // A's turn starts
-      const tpSock = readdirSync(dir).find((f) => f.startsWith("peer-") && f.endsWith(".sock"));
-      await sendAs("b", "B butting in", join(dir, tpSock!)); // B joins mid-turn
+      const [tpSock] = await threadPeerAddresses(dir);
+      expect(tpSock).toBeDefined();
+      await sendAs("b", "B butting in", tpSock!); // B joins mid-turn
 
       // A's turn finishes. Its answer belongs to A alone.
       owners[0].onNotification("item/completed", {
@@ -1887,7 +1928,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
 
       // And the conversation is still in A's history despite B's message.
       await sendAs("a", "no topic from A");
-      expect(readdirSync(dir).filter((f) => f.startsWith("peer-") && f.endsWith(".sock")).length).toBe(1);
+      expect(await threadPeerAddresses(dir)).toHaveLength(1);
     } finally {
       peer.stop();
       for (const s of servers) s.close();
@@ -1898,34 +1939,18 @@ describe.skipIf(onWindows)("conversation resilience", () => {
   test("a late turn-ended hook does not disturb the turn that replaced it", async () => {
     const { dir, cleanup } = harness();
     const inboxes = new Map<string, string[]>();
-    const servers: net.Server[] = [];
+    const servers: Array<ReturnType<typeof listenForPeerLines>> = [];
     for (const who of ["a", "b"]) {
-      const sock = join(dir, `${who}.sock`);
+      const sock = localAddress(dir, `${who}`);
       const lines: string[] = [];
       inboxes.set(who, lines);
-      const srv = net.createServer((c) => {
-        c.setEncoding("utf8");
-        let buf = "";
-        c.on("data", (chunk: string) => {
-          buf += chunk;
-          let i: number;
-          while ((i = buf.indexOf("\n")) !== -1) {
-            const l = buf.slice(0, i).trim();
-            buf = buf.slice(i + 1);
-            if (l) lines.push(l);
-          }
-        });
-      });
-      srv.listen(sock);
+      const srv = listenForPeerLines(sock, (line) => lines.push(line));
       servers.push(srv);
       registerTestSender(join(dir, "sessions"), sock, `session-${who}`);
     }
-    const sendAs = async (who: string, text: string, target = join(dir, "peer.sock"), until?: () => boolean) => {
-      const line = buildEnvelope({ text, ourSocketPath: join(dir, `${who}.sock`), ourName: `session-${who}` });
-      await new Promise<void>((resolve, reject) => {
-        const c = net.connect({ path: target }, () => { c.write(line); c.end(); resolve(); });
-        c.on("error", reject);
-      });
+    const sendAs = async (who: string, text: string, target = localAddress(dir, "peer"), until?: () => boolean) => {
+      const line = buildEnvelope({ text, ourSocketPath: localAddress(dir, `${who}`), ourName: `session-${who}` });
+      await sendToPeer(target, line);
       if (until) await waitFor(until);
       else await new Promise((r) => setTimeout(r, SETTLE_MS));
     };
@@ -2046,13 +2071,10 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       // Each Claude session brings a new socket path; without a bound the
       // map grows forever and every message re-serializes all of it.
       for (let i = 0; i < 12; i++) {
-        const sock = join(dir, `s${i}.sock`);
+        const sock = localAddress(dir, `s${i}`);
         registerTestSender(join(dir, "sessions"), sock, `session-${i}`);
         const line = buildEnvelope({ text: "topic: shared\nhello", ourSocketPath: sock, ourName: `session-${i}` });
-        await new Promise<void>((resolve, reject) => {
-          const c = net.connect({ path: join(dir, "peer.sock") }, () => { c.write(line); c.end(); resolve(); });
-          c.on("error", reject);
-        });
+        await sendLine(dir, line);
         // Wait for THIS sender to be recorded before the next one sends —
         // the test is about which senders survive the bound, so the order
         // they arrive in has to be the order they were sent in.
@@ -2068,7 +2090,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       expect(saved.length).toBe(1);
       expect(Object.keys(saved[0].lastInboundBy).length).toBeLessThanOrEqual(8);
       // The most recent sender is always among those kept.
-      expect(Object.keys(saved[0].lastInboundBy)).toContain(join(dir, "s11.sock"));
+      expect(Object.keys(saved[0].lastInboundBy)).toContain(localAddress(dir, "s11"));
     } finally {
       peer.stop();
       cleanup();
@@ -2097,30 +2119,31 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       turnIsForeign: () => false,
       log: () => {},
     };
-    const first = createPeer(host);
-    // Wait for the conversation record, which is written AFTER the thread
-    // peer finishes registering — the socket alone appears partway through,
-    // so keying on it can tear the peer down mid-setup.
-    await send("topic: durable\nhello", () => existsSync(join(dir, "peer-conversations.json")));
-    const socketName = readdirSync(dir).find((f) => f.startsWith("peer-") && f.endsWith(".sock"));
-    expect(socketName).toBeDefined();
-    first.stop();
-    expect(readdirSync(dir).some((f) => f === socketName)).toBe(false); // torn down with the broker
-
-    const second = createPeer(host);
+    let peer: ReturnType<typeof createPeer> | undefined;
     try {
+      peer = createPeer(host);
+      // Wait for the conversation record, which is written AFTER the thread
+      // peer finishes registering — the socket alone appears partway through,
+      // so keying on it can tear the peer down mid-setup.
+      await send("topic: durable\nhello", () => existsSync(join(dir, "peer-conversations.json")));
+      const [address] = await threadPeerAddresses(dir);
+      expect(address).toBeDefined();
+      peer.stop();
+      expect(await peerSocketPresent(address!)).toBe(false); // torn down with the broker
+
+      peer = createPeer(host);
       // The same address is listening again — a session holding it from
       // before the restart is not left talking to a dead socket.
-      expect(readdirSync(dir).some((f) => f === socketName)).toBe(true);
+      expect(await peerSocketPresent(address!)).toBe(true);
       // And the thread is still known as one the peer created: on a shared
       // server it keeps its subscription (and its consult tool) after the
       // restart, as before it.
-      expect(second.keepsThreadLoaded("thread-X")).toBe(true);
+      expect(peer.keepsThreadLoaded("thread-X")).toBe(true);
       // …and was rejoined at startup, if the server still holds it — never
       // resumed otherwise, which would take its writer lock.
       expect(rejoined).toContainEqual({ threadId: "thread-X", onlyIfLoaded: true });
     } finally {
-      second.stop();
+      peer?.stop();
       cleanup();
     }
   }, 15_000);
@@ -2146,31 +2169,32 @@ describe.skipIf(onWindows)("conversation resilience", () => {
       turnIsForeign: () => false,
       log: () => {},
     };
-    const first = createPeer(host);
-    first.adoptThread("cli-thread-1", "read-only");
-    // Adoption is deliberately deferred so the CLI can write the thread index
-    // first; wait for the record, not for the clock. Not for the socket
-    // either — the peer binds that partway through registering, so it exists
-    // for a while before the conversation behind it is written.
-    await waitFor(() => existsSync(join(dir, "peer-conversations.json")));
-    const socketName = readdirSync(dir).find((f) => f.startsWith("peer-") && f.endsWith(".sock"))!;
-    expect(socketName).toBeDefined();
-
-    const saved = JSON.parse(readFileSync(join(dir, "peer-conversations.json"), "utf-8"));
-    expect(saved).toHaveLength(1);
-    expect(saved[0].threadId).toBe("cli-thread-1");
-    // The sandbox the CLI asked for, so the conversation attests its own
-    // from-mode instead of the workspace default.
-    expect(saved[0].sandbox).toBe("read-only");
-    // Nobody has spoken to it, so it is nobody's no-topic default.
-    expect(saved[0].lastInboundBy).toEqual({});
-
-    first.stop();
-    const second = createPeer(host);
+    let peer: ReturnType<typeof createPeer> | undefined;
     try {
-      expect(readdirSync(dir).some((f) => f === socketName)).toBe(true);
+      peer = createPeer(host);
+      peer.adoptThread("cli-thread-1", "read-only");
+      // Adoption is deliberately deferred so the CLI can write the thread index
+      // first; wait for the record, not for the clock. Not for the socket
+      // either — the peer binds that partway through registering, so it exists
+      // for a while before the conversation behind it is written.
+      await waitFor(() => existsSync(join(dir, "peer-conversations.json")));
+      const [address] = await threadPeerAddresses(dir);
+      expect(address).toBeDefined();
+
+      const saved = JSON.parse(readFileSync(join(dir, "peer-conversations.json"), "utf-8"));
+      expect(saved).toHaveLength(1);
+      expect(saved[0].threadId).toBe("cli-thread-1");
+      // The sandbox the CLI asked for, so the conversation attests its own
+      // from-mode instead of the workspace default.
+      expect(saved[0].sandbox).toBe("read-only");
+      // Nobody has spoken to it, so it is nobody's no-topic default.
+      expect(saved[0].lastInboundBy).toEqual({});
+
+      peer.stop();
+      peer = createPeer(host);
+      expect(await peerSocketPresent(address!)).toBe(true);
     } finally {
-      second.stop();
+      peer?.stop();
       cleanup();
     }
   }, 15_000);
@@ -2215,22 +2239,9 @@ describe.skipIf(onWindows)("conversation resilience", () => {
 
   test("shutdown tells senders their in-flight turn is not coming back", async () => {
     const { dir, send, cleanup } = harness();
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     const inboxLines: string[] = [];
-    const inboxServer = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) inboxLines.push(l);
-        }
-      });
-    });
-    inboxServer.listen(senderSock);
+    const inboxServer = listenForPeerLines(senderSock, (line) => inboxLines.push(line));
     const host: PeerHost = {
       cwd: dir,
       stateDir: dir,
@@ -2270,22 +2281,9 @@ describe.skipIf(onWindows)("conversation resilience", () => {
 
   test("a message read mid-goal-continuation still gets its answer delivered", async () => {
     const { dir, send, cleanup } = harness();
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     const inboxLines: string[] = [];
-    const inboxServer = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) inboxLines.push(l);
-        }
-      });
-    });
-    inboxServer.listen(senderSock);
+    const inboxServer = listenForPeerLines(senderSock, (line) => inboxLines.push(line));
 
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     const injects: string[] = [];
@@ -2413,7 +2411,7 @@ describe.skipIf(onWindows)("conversation resilience", () => {
   }, 15_000);
 });
 
-describe.skipIf(onWindows)("peerCapability fallback gating", () => {
+describe("peerCapability fallback gating", () => {
   /** Run `fn` against an isolated registry containing `entries`. */
   function withRegistry(entries: Array<Record<string, unknown>>, fn: () => void): void {
     const dir = mkdtempSync(join(tmpdir(), "peer-cap-"));
@@ -2430,7 +2428,7 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
   }
 
   test("an older Claude Code — live sessions, none binding a messaging socket — is unsupported", () => {
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
     try {
       expect(child.pid).toBeGreaterThan(0);
       withRegistry([{ pid: child.pid, name: "old-session" }], () => {
@@ -2449,8 +2447,8 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
     // workspace was the only reachable entry — so the probe answered "can a
     // Claude session message us" with our own reflection and reported
     // messaging as supported. hasLiveSessions already excludes siblings.
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
-    const sibling = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
+    const sibling = spawnRegistryHolder();
     try {
       withRegistry([
         { pid: child.pid, name: "old-session" },
@@ -2467,7 +2465,7 @@ describe.skipIf(onWindows)("peerCapability fallback gating", () => {
   });
 
   test("a messaging-capable session enables the peer", () => {
-    const child = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const child = spawnRegistryHolder();
     try {
       withRegistry(
         [{ pid: child.pid, name: "new-session", messagingSocketPath: "/tmp/cc-socks/x.sock" }],
@@ -2730,7 +2728,7 @@ describe("threadIsGone", () => {
   });
 });
 
-describe.skipIf(onWindows)("peer status diagnosis", () => {
+describe("peer status diagnosis", () => {
   // A broker decides once, at startup, whether it can register a peer. One
   // that started before Claude Code was installed stays peerless for its
   // whole life, and connecting to it changes nothing — so reporting that as
@@ -2844,26 +2842,7 @@ describe("resolveCollabMode", () => {
   });
 });
 
-describe.skipIf(onWindows)("turn deadlines", () => {
-  function listen(path: string): { lines: string[]; close: () => void } {
-    const lines: string[] = [];
-    const server = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) lines.push(l);
-        }
-      });
-    });
-    server.listen(path);
-    return { lines, close: () => server.close() };
-  }
-
+describe("turn deadlines", () => {
   /** A peer over a fake host whose threads start instantly and whose turns
    *  the test completes by hand. Every message carries `timeout: 1`, the
    *  smallest limit the header accepts, so a deadline is a second away. */
@@ -2872,9 +2851,9 @@ describe.skipIf(onWindows)("turn deadlines", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = listen(senderSock);
+    const inbox = peerInbox(senderSock);
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     const interrupted: string[] = [];
     const host: PeerHost = {
@@ -2896,11 +2875,7 @@ describe.skipIf(onWindows)("turn deadlines", () => {
       log: () => {},
     };
     const peer = createPeer(host);
-    const send = (text: string) => new Promise<void>((resolve, reject) => {
-      const line = buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" });
-      const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-      sock.on("error", reject);
-    });
+    const send = (text: string) => sendLine(dir, buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" }));
     const tearDown = () => {
       peer.stop();
       inbox.close();
@@ -2941,9 +2916,9 @@ describe.skipIf(onWindows)("turn deadlines", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = listen(senderSock);
+    const inbox = peerInbox(senderSock);
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     const interrupted: string[] = [];
     const host: PeerHost = {
@@ -2975,10 +2950,7 @@ describe.skipIf(onWindows)("turn deadlines", () => {
     const peer = createPeer(host);
     try {
       const line = buildEnvelope({ text: "timeout: 1\nplease do the thing", ourSocketPath: senderSock, ourName: "test-sender" });
-      await new Promise<void>((resolve, reject) => {
-        const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-        sock.on("error", reject);
-      });
+      await sendLine(dir, line);
       await waitFor(() => inbox.lines.length > 0);
       expect(parseEnvelope(inbox.lines[0])!.text).toBe("quick");
       expect(peer.debugState().deadlines).toBe(0);
@@ -3013,14 +2985,14 @@ describe.skipIf(onWindows)("turn deadlines", () => {
   });
 });
 
-describe.skipIf(onWindows)("registry status", () => {
+describe("registry status", () => {
   test("the front door stays busy until the last conversation's turn ends; each conversation reports its own", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peer-status-"));
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     const sessions = join(dir, "sessions");
     process.env.CODEX_COLLAB_SESSIONS_DIR = sessions;
     mkdirSync(sessions, { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(sessions, senderSock);
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     let started = 0;
@@ -3050,11 +3022,7 @@ describe.skipIf(onWindows)("registry status", () => {
       return undefined;
     };
     const frontDoor = (n: string) => n === peerNameFor(dir);
-    const send = (text: string) => new Promise<void>((resolve, reject) => {
-      const line = buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" });
-      const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-      sock.on("error", reject);
-    });
+    const send = (text: string) => sendLine(dir, buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" }));
     try {
       await send("topic: alpha\nfirst");
       await waitFor(() => owners.has("thread-1"));
@@ -3086,7 +3054,7 @@ describe.skipIf(onWindows)("registry status", () => {
   });
 });
 
-describe.skipIf(onWindows)("turn lifecycle edges", () => {
+describe("turn lifecycle edges", () => {
   /** A peer over a fake host that records every request, whose threads
    *  start instantly and whose turns the test drives by hand. */
   function setUp(opts: {
@@ -3099,23 +3067,10 @@ describe.skipIf(onWindows)("turn lifecycle edges", () => {
     const prevSessions = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const lines: string[] = [];
-    const inbox = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) lines.push(l);
-        }
-      });
-    });
-    inbox.listen(senderSock);
+    const inbox = listenForPeerLines(senderSock, (line) => lines.push(line));
     const owners = new Map<string, { onNotification(m: string, p?: Record<string, unknown>): void }>();
     const requests: Array<{ method: string; params?: Record<string, unknown> }> = [];
     let started = 0;
@@ -3141,11 +3096,7 @@ describe.skipIf(onWindows)("turn lifecycle edges", () => {
       log: () => {},
     };
     const peer = createPeer(host);
-    const send = (text: string) => new Promise<void>((resolve, reject) => {
-      const line = buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" });
-      const sock = net.connect({ path: join(dir, "peer.sock") }, () => { sock.write(line); sock.end(); resolve(); });
-      sock.on("error", reject);
-    });
+    const send = (text: string) => sendLine(dir, buildEnvelope({ text, ourSocketPath: senderSock, ourName: "test-sender" }));
     const complete = (id: string, text: string | null, status = "completed") => {
       const owner = owners.get(id)!;
       if (text !== null) owner.onNotification("item/completed", { threadId: id, item: { type: "agentMessage", text } });
@@ -3285,27 +3236,7 @@ describe.skipIf(onWindows)("turn lifecycle edges", () => {
   });
 });
 
-describe.skipIf(onWindows)("shared app-server: subscriptions and held threads", () => {
-  /** Bind a listening socket at `path` collecting delivered envelope lines. */
-  function inboxAt(path: string): { lines: string[]; close: () => void } {
-    const lines: string[] = [];
-    const server = net.createServer((sock) => {
-      sock.setEncoding("utf8");
-      let buf = "";
-      sock.on("data", (c: string) => {
-        buf += c;
-        let i: number;
-        while ((i = buf.indexOf("\n")) !== -1) {
-          const l = buf.slice(0, i).trim();
-          buf = buf.slice(i + 1);
-          if (l) lines.push(l);
-        }
-      });
-    });
-    server.listen(path);
-    return { lines, close: () => server.close() };
-  }
-
+describe("shared app-server: subscriptions and held threads", () => {
   function isolated(): { dir: string; restore: () => void } {
     const dir = mkdtempSync(join(tmpdir(), "peer-shared-"));
     const prev = process.env.CODEX_COLLAB_SESSIONS_DIR;
@@ -3323,7 +3254,7 @@ describe.skipIf(onWindows)("shared app-server: subscriptions and held threads", 
 
   test("a turn re-subscribes first; a conversation the peer started is kept loaded, an adopted one is not", async () => {
     const { dir, restore } = isolated();
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const calls: string[] = [];
     const host: PeerHost = {
@@ -3370,9 +3301,9 @@ describe.skipIf(onWindows)("shared app-server: subscriptions and held threads", 
 
   test("a thread held by another Codex process is explained to the sender, and the conversation survives", async () => {
     const { dir, restore } = isolated();
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
-    const inbox = inboxAt(senderSock);
+    const inbox = peerInbox(senderSock);
     const host: PeerHost = {
       cwd: dir,
       stateDir: dir,
@@ -3410,13 +3341,13 @@ describe.skipIf(onWindows)("shared app-server: subscriptions and held threads", 
   }, 20_000);
 });
 
-describe.skipIf(onWindows)("model defaults for conversations", () => {
+describe("model defaults for conversations", () => {
   test("a message's own effort is applied but never cached as the workspace default", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peer-defaults-"));
     const prev = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const threadStarts: Array<Record<string, unknown>> = [];
     let listCalls = 0;
@@ -3468,13 +3399,13 @@ describe.skipIf(onWindows)("model defaults for conversations", () => {
 });
 
 
-describe.skipIf(onWindows)("shared app-server: a message for a thread another client is running", () => {
+describe("shared app-server: a message for a thread another client is running", () => {
   test("the message is steered into that turn; no turn is started and the run is recorded as joined", async () => {
     const dir = mkdtempSync(join(tmpdir(), "peer-join-"));
     const prev = process.env.CODEX_COLLAB_SESSIONS_DIR;
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(dir, "sessions");
     mkdirSync(join(dir, "sessions"), { recursive: true });
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const calls: string[] = [];
     let joinedWith: { expected: string; input: unknown[] } | null = null;
@@ -3527,9 +3458,9 @@ describe.skipIf(onWindows)("shared app-server: a message for a thread another cl
   }, 20_000);
 });
 
-describe.skipIf(onWindows)("shared app-server: joining respects the conversation's sandbox, and a joined wait can be cancelled", () => {
+describe("shared app-server: joining respects the conversation's sandbox, and a joined wait can be cancelled", () => {
   function harness(dir: string, effectiveSandbox: string, verdict: { ownSeen: boolean; absorbedBy: string | null } = { ownSeen: true, absorbedBy: null }) {
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const calls: string[] = [];
     let turnsStarted = 0;
@@ -3576,8 +3507,7 @@ describe.skipIf(onWindows)("shared app-server: joining respects the conversation
       const { host, calls, senderSock } = harness(dir, "dangerFullAccess");
       const inbox = (() => {
         const lines: string[] = [];
-        const server = net.createServer((sock) => { sock.setEncoding("utf8"); let buf = ""; sock.on("data", (c: string) => { buf += c; let i: number; while ((i = buf.indexOf("\n")) !== -1) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) lines.push(l); } }); });
-        server.listen(senderSock);
+        const server = listenForPeerLines(senderSock, (line) => lines.push(line));
         return { lines, close: () => server.close() };
       })();
       const peer = createPeer(host);
@@ -3600,8 +3530,7 @@ describe.skipIf(onWindows)("shared app-server: joining respects the conversation
     await withIsolation(async (dir) => {
       const { host, calls, senderSock } = harness(dir, "dangerFullAccess", { ownSeen: false, absorbedBy: "ext-9" });
       const lines: string[] = [];
-      const server = net.createServer((sock) => { sock.setEncoding("utf8"); let buf = ""; sock.on("data", (c: string) => { buf += c; let i: number; while ((i = buf.indexOf("\n")) !== -1) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) lines.push(l); } }); });
-      server.listen(senderSock);
+      const server = listenForPeerLines(senderSock, (line) => lines.push(line));
       const peer = createPeer(host);
       try {
         await sendLine(dir, buildEnvelope({ text: "topic: abs\nsandbox: read-only\n\nfirst", ourSocketPath: senderSock, ourName: "test-sender" }));
@@ -3638,9 +3567,9 @@ describe.skipIf(onWindows)("shared app-server: joining respects the conversation
   }, 20_000);
 });
 
-describe.skipIf(onWindows)("shared app-server: settling a start", () => {
+describe("shared app-server: settling a start", () => {
   function harness(dir: string, opts: { ownSeen: boolean; running: string | null; startGate?: () => Promise<void> }) {
-    const senderSock = join(dir, "sender.sock");
+    const senderSock = localAddress(dir, "sender");
     registerTestSender(join(dir, "sessions"), senderSock);
     const calls: string[] = [];
     const startedWith: Array<string | null> = [];
@@ -3724,7 +3653,7 @@ describe.skipIf(onWindows)("shared app-server: settling a start", () => {
 
   test("a message for a turn another client runs under a broader sandbox is not injected, and the sender is told", async () => {
     await withIsolation(async (dir) => {
-      const senderSock = join(dir, "sender.sock");
+      const senderSock = localAddress(dir, "sender");
       registerTestSender(join(dir, "sessions"), senderSock);
       const calls: string[] = [];
       const host: PeerHost = {
@@ -3752,8 +3681,7 @@ describe.skipIf(onWindows)("shared app-server: settling a start", () => {
         log: () => {},
       };
       const lines: string[] = [];
-      const server = net.createServer((sock) => { sock.setEncoding("utf8"); let buf = ""; sock.on("data", (c: string) => { buf += c; let i: number; while ((i = buf.indexOf("\n")) !== -1) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) lines.push(l); } }); });
-      server.listen(senderSock);
+      const server = listenForPeerLines(senderSock, (line) => lines.push(line));
       const peer = createPeer(host);
       try {
         await sendLine(dir, buildEnvelope({ text: "topic: inj\nsandbox: read-only\n\nfirst", ourSocketPath: senderSock, ourName: "test-sender" }));
@@ -3773,8 +3701,7 @@ describe.skipIf(onWindows)("shared app-server: settling a start", () => {
     await withIsolation(async (dir) => {
       const { host, calls, senderSock } = harness(dir, { ownSeen: true, running: null });
       const lines: string[] = [];
-      const server = net.createServer((sock) => { sock.setEncoding("utf8"); let buf = ""; sock.on("data", (c: string) => { buf += c; let i: number; while ((i = buf.indexOf("\n")) !== -1) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) lines.push(l); } }); });
-      server.listen(senderSock);
+      const server = listenForPeerLines(senderSock, (line) => lines.push(line));
       const peer = createPeer(host);
       try {
         peer.quiesce();
@@ -3790,7 +3717,7 @@ describe.skipIf(onWindows)("shared app-server: settling a start", () => {
 
   test("a kill while the steer is in flight cancels the wait instead of starting a replacement turn", async () => {
     await withIsolation(async (dir) => {
-      const senderSock = join(dir, "sender.sock");
+      const senderSock = localAddress(dir, "sender");
       registerTestSender(join(dir, "sessions"), senderSock);
       const calls: string[] = [];
       let peerRef: ReturnType<typeof createPeer> | null = null;
@@ -3822,8 +3749,7 @@ describe.skipIf(onWindows)("shared app-server: settling a start", () => {
         log: () => {},
       };
       const lines: string[] = [];
-      const server = net.createServer((sock) => { sock.setEncoding("utf8"); let buf = ""; sock.on("data", (c: string) => { buf += c; let i: number; while ((i = buf.indexOf("\n")) !== -1) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) lines.push(l); } }); });
-      server.listen(senderSock);
+      const server = listenForPeerLines(senderSock, (line) => lines.push(line));
       const peer = createPeer(host);
       peerRef = peer;
       try {
