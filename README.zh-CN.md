@@ -194,6 +194,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `delete <id> [--purge]` | 归档会话（可用 `codex unarchive` 恢复）并删除本地文件；`--purge` 则在服务端永久删除 |
 | `clean` | 清理过期日志和失效映射 |
 | `skill sync [--yes]` | 当已安装的 SKILL.md 与可执行文件或模板集不一致时重新生成。先打印 diff，确认后才写入 |
+| `skill render [--codex\|--rules]` | 打印生成的 SKILL.md（`--codex`：Codex 侧技能；`--rules`：可选 exec-policy 规则）。供安装脚本使用 |
 | `update` | 检查是否有新版本，确认后下载安装。详见[升级](#升级) |
 | `uninstall [--yes] [--purge]` | 从本机移除 codex-collab，确认后执行；除非你要求一并删除（`--purge`），其记录会保留。详见[卸载](#卸载) |
 | `health` | 检查依赖项、登录状态，显示 broker 当前连接的 app-server，并报告 Codex 端技能安装与执行策略状态 |

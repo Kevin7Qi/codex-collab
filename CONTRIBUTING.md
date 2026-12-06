@@ -70,10 +70,11 @@ The codebase is organized into focused modules:
 ```bash
 # 1. Bump the version
 #    edit package.json "version" (e.g. 0.3.0), commit
-# 2. Tag and publish — release notes double as the changelog `update` shows users
+# 2. Tag and publish — release notes double as the changelog `update` shows users,
+#    so write them by hand: short, only what users care about, no PR list
 git tag v0.3.0
 git push origin main v0.3.0
-gh release create v0.3.0 --generate-notes
+gh release create v0.3.0 --notes-file notes.md
 ```
 
 The tag must be `v<version>` matching `package.json` — `update` compares the release tag against the binary's embedded version and downloads the tag's source tarball (built locally by the release's own installer).

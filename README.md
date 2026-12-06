@@ -194,6 +194,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `delete <id> [--purge]` | Archive a thread (recoverable via `codex unarchive`) and delete local files; `--purge` deletes it server-side instead |
 | `clean` | Delete old logs and stale mappings |
 | `skill sync [--yes]` | Regenerate the installed SKILL.md when it drifts from the binary or template set. Prints the diff, applies only on confirmation |
+| `skill render [--codex\|--rules]` | Print the generated SKILL.md (`--codex`: the Codex-side skill; `--rules`: the opt-in exec-policy rule). Used by the installers |
 | `update` | Check for a newer release and install it with confirmation. See [Upgrading](#upgrading) |
 | `uninstall [--yes] [--purge]` | Remove codex-collab from this machine, with confirmation; its records stay unless you say they go too (`--purge`). See [Uninstalling](#uninstalling) |
 | `health` | Check dependencies and authentication, name the app-server the broker runs on, and report Codex-side skill and exec-policy status |
