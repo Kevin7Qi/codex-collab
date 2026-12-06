@@ -276,7 +276,8 @@ Commands:
   peek <id>               Show recent conversation slice from server
   config [key] [value]    Show or set persistent defaults
   config codex-rule --print
-                          Print the opt-in Codex exec-policy rule without enabling it
+                          Print the Codex exec-policy rule to stdout without
+                          enabling or installing it
   models [--claude]       List available Codex models (--claude: the Claude
                           models and efforts a session 'send' starts can
                           run on)
@@ -303,7 +304,9 @@ Commands:
                           the diffs and asks before writing (--yes: apply
                           without prompting)
   skill render --claude|--codex
-                          Print the generated SKILL.md for Claude or Codex
+                          Print the generated SKILL.md to stdout:
+                          --claude: Claude Code loads it to work with Codex
+                          --codex: Codex loads it to work with Claude Code
   update                  Check GitHub for a newer release and show its
                           changelog; with consent (prompt or --yes) download,
                           build, and reinstall (--check: report only;

@@ -46,13 +46,14 @@ import { die, parseOptions, requireConsent } from "./shared";
 
 export async function handleSkill(args: string[]): Promise<void> {
   const renderUsage = "Usage: codex-collab skill render --claude|--codex";
-  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]`;
+  const renderFlags = "  --claude: Claude Code loads it to work with Codex\n  --codex: Codex loads it to work with Claude Code";
+  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]\n${renderFlags}`;
   const { positional, options } = parseOptions(args, { usage });
   const sub = positional[0];
 
   if (sub === "render") {
     if (positional.length !== 1 || args.length !== 2 || options.claude === options.codex) {
-      die(`Choose exactly one skill to render.\n${renderUsage}`);
+      die(`Choose exactly one skill to render.\n${renderUsage}\n${renderFlags}`);
     }
     process.stdout.write(options.codex ? expectedCodexSkillMd() : expectedSkillMd());
     return;

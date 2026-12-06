@@ -84,6 +84,9 @@ describe("CLI valid commands", () => {
     expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
     expect(stdout).toContain("8  thread held by another Codex process");
     expect(stdout).toMatch(/--json\s+JSON output \(threads, peek, peers, tasks, task\)/);
+    expect(stdout).toContain("--claude: Claude Code loads it to work with Codex");
+    expect(stdout).toContain("--codex: Codex loads it to work with Claude Code");
+    expect(stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
   });
 
   it("send, peers, task, tasks and messages --help print the page for working with Claude Code; other commands print the general help", () => {
@@ -445,6 +448,8 @@ describe("CLI skill render", () => {
       expect(result.exitCode).toBe(1);
       expect(result.stdout).toBe("");
       expect(result.stderr).toContain("skill render --claude|--codex");
+      expect(result.stderr).toContain("--claude: Claude Code loads it to work with Codex");
+      expect(result.stderr).toContain("--codex: Codex loads it to work with Claude Code");
     },
   );
 });
