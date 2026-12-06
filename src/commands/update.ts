@@ -54,7 +54,8 @@ export async function handleSkill(args: string[]): Promise<void> {
   if (sub === "render") {
     const host = options.skillHost;
     const expectedLength = args.some(arg => arg.startsWith("--host=")) ? 2 : 3;
-    if (positional.length !== 1 || !args.includes("render") || args.length !== expectedLength || (host !== "claude" && host !== "codex")) {
+    const argCount = args.at(-1) === "--" ? args.length - 1 : args.length;
+    if (positional.length !== 1 || !args.includes("render") || argCount !== expectedLength || (host !== "claude" && host !== "codex")) {
       die(`Choose exactly one supported host.\n${renderUsage}\n${hosts}`);
     }
     process.stdout.write(host === "codex" ? expectedCodexSkillMd() : expectedSkillMd());

@@ -451,6 +451,14 @@ describe("CLI skill render", () => {
     expect(codex.stdout).toContain("name: claude-collab");
   });
 
+  it("accepts a trailing -- without changing the rendered skill", () => {
+    for (const args of [["--host", "codex"], ["--host=claude"]]) {
+      const expected = run("skill", "render", ...args);
+      expect(expected.exitCode).toBe(0);
+      expect(run("skill", "render", ...args, "--")).toEqual(expected);
+    }
+  });
+
   it("does not accept a render subcommand split out of another flag", () => {
     const result = run("skill", "--yes=render", "--host=claude");
     expect(result.exitCode).toBe(1);
@@ -462,6 +470,7 @@ describe("CLI skill render", () => {
     [], ["--host"], ["--host", "unknown"], ["--host", "claude", "--host", "codex"],
     ["--host=codex", "--host=codex"], ["--unknown"], ["--rules"],
     ["--claude"], ["--codex"], ["--host", "claude", "--yes"],
+    ["--host", "codex", "--", "extra"], ["--host", "codex", "--", "--"],
   ].map(flags => [flags]))(
     "requires exactly one supported host (got %j)",
     (flags) => {
@@ -481,6 +490,21 @@ describe("CLI config codex-rule --print", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain('prefix_rule(pattern=["codex-collab", "send"], decision="allow")');
     expect(result.stdout).toContain('prefix_rule(pattern=["codex-collab", "peers", "stop"], decision="allow")');
+  });
+
+  it("accepts a trailing -- without changing the printed rule", () => {
+    const expected = run("config", "codex-rule", "--print");
+    expect(expected.exitCode).toBe(0);
+    expect(run("config", "codex-rule", "--print", "--")).toEqual(expected);
+  });
+
+  it("rejects arguments after --", () => {
+    for (const arg of ["extra", "--"]) {
+      const result = run("config", "codex-rule", "--print", "--", arg);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("Usage: codex-collab config codex-rule --print");
+    }
   });
 });
 
