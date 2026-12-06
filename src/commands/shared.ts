@@ -630,7 +630,8 @@ export function parseOptions(
         process.exit(1);
       }
       options.name = argv[++i];
-    } else if (arg === "--host" && allowSkillHost) {
+    } else if (arg === "--host") {
+      if (!allowSkillHost) unknownOption(arg, usage);
       if (options.skillHost !== null) die(`--host may only be specified once.\n${usage}`);
       if (!hasFlagValue(argv, i)) die(`--host requires a value.\n${usage}`);
       options.skillHost = argv[++i];
