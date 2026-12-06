@@ -1,6 +1,7 @@
 // Tests for rpc.ts — the JSON-RPC endpoint shared by every transport.
 import { describe, expect, test } from "bun:test";
 import { createRpcEndpoint, NO_RESPONSE } from "./rpc";
+import type { RequestId } from "./types";
 
 function endpoint() {
   const writes: Array<Record<string, unknown>> = [];
@@ -88,6 +89,27 @@ describe("server-sent requests", () => {
     ep.feed(JSON.stringify({ id: 9, method: "x/y", params: {} }) + "\n");
     await tick();
     expect(ids).toEqual(["call-1", 9]);
+  });
+
+  test("a resolved request aborts its handler and does not send a second response", async () => {
+    const { ep, writes } = endpoint();
+    const seen: RequestId[] = [];
+    const approval = "item/commandExecution/requestApproval";
+    ep.onRequest(approval, (_params, id, signal) => {
+      if (id !== undefined) seen.push(id);
+      if (id === 2) return { decision: "accept" };
+      return new Promise((_, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("resolved elsewhere")), { once: true });
+      });
+    });
+    const request = (id: number) => JSON.stringify({ id, method: approval, params: { threadId: "t" } });
+    const resolved = (id: number) => JSON.stringify({ method: "serverRequest/resolved", params: { threadId: "t", requestId: id } });
+    ep.feed(request(0) + "\n");
+    await tick();
+    ep.feed([resolved(0), request(1), resolved(1), request(2), ""].join("\n"));
+    await tick();
+    expect(seen).toEqual([0, 2]);
+    expect(writes).toEqual([{ id: 2, result: { decision: "accept" } }]);
   });
 
   test("disposing a catch-all restores the one that stood before it", async () => {

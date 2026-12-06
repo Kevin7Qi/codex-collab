@@ -121,8 +121,10 @@ export type NotificationHandler = (params: unknown) => void;
 export type AnyNotificationHandler = (method: string, params: unknown) => void;
 
 /** Handler for server-sent requests (e.g. approval requests). Returns the result to send back. */
-export type ServerRequestHandler = (params: unknown, requestId?: RequestId) => unknown | Promise<unknown>;
-export type AnyServerRequestHandler = (method: string, params: unknown, requestId?: RequestId) => unknown | Promise<unknown>;
+export type ServerRequestHandler = (params: unknown, requestId?: RequestId, signal?: AbortSignal) => unknown | Promise<unknown>;
+export type AnyServerRequestHandler = (method: string, ...args: Parameters<ServerRequestHandler>) => unknown | Promise<unknown>;
+
+export const SERVER_REQUEST_RESOLVED = Symbol("server request resolved");
 
 /** A request handler's way to answer nothing at all. On a shared app-server
  *  a request fans out to every client subscribed to its thread and the first
@@ -208,7 +210,7 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
    *  including one this client is answering already, whose duplicate
    *  would otherwise be handled afresh and settle the original with
    *  whatever the second handling said. */
-  const inFlightServerRequests = new Set<string>();
+  const inFlightServerRequests = new Map<string, { threadId: unknown; controller: AbortController }>();
   const closeHandlers = new Set<() => void>();
   let closed = false;
   let failReason: string | null = null;
@@ -277,17 +279,20 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
       const specific = requestHandlers.get(msg.method);
       const fallback = anyRequestHandler();
       const handler: ServerRequestHandler | undefined = specific
-        ?? (fallback ? (params, id) => fallback(msg.method, params, id) : undefined);
+        ?? (fallback ? (...args) => fallback(msg.method, ...args) : undefined);
       if (handler) {
         const key = String(msg.id);
         if (inFlightServerRequests.has(key)) return; // a re-send of a request being answered: the first handling settles it
-        inFlightServerRequests.add(key);
+        const controller = new AbortController();
+        const { signal } = controller;
+        const threadId = (msg.params as { threadId?: unknown } | undefined)?.threadId;
+        inFlightServerRequests.set(key, { threadId, controller });
         Promise.resolve()
-          .then(() => handler(msg.params, msg.id))
-          .finally(() => { inFlightServerRequests.delete(key); })
+          .then(() => signal.aborted ? NO_RESPONSE : handler(msg.params, msg.id, signal))
           .then(
-            (res) => { if (res !== NO_RESPONSE) write(formatResponse(msg.id, res)); },
+            (res) => { if (!signal.aborted && res !== NO_RESPONSE) write(formatResponse(msg.id, res)); },
             (err) => {
+              if (signal.aborted) return;
               const errMsg = err instanceof Error ? err.message : String(err);
               // Preserve a structured code/data the handler attached to the
               // Error (e.g. a forwarded client rejection); fall back to the
@@ -300,7 +305,8 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
               if (errAny?.data !== undefined) errBody.data = errAny.data;
               write(JSON.stringify({ id: msg.id, error: errBody }) + "\n");
             },
-          );
+          )
+          .finally(() => { inFlightServerRequests.delete(key); });
       } else {
         write(JSON.stringify({ id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } }) + "\n");
       }
@@ -308,6 +314,14 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
     }
 
     if (isNotification(msg)) {
+      if (msg.method === "serverRequest/resolved") {
+        const params = msg.params as { threadId?: unknown; requestId?: unknown } | undefined;
+        const id = params?.requestId;
+        if (typeof params?.threadId === "string" && (typeof id === "string" || typeof id === "number")) {
+          const entry = inFlightServerRequests.get(String(id));
+          if (entry?.threadId === params.threadId) entry.controller.abort(SERVER_REQUEST_RESOLVED);
+        }
+      }
       // Wildcard handlers fire first, regardless of method, so the broker
       // forwards every notification — including new ones the protocol adds.
       for (const h of anyNotificationHandlers) {

@@ -1,8 +1,8 @@
 import { describe, expect, test, beforeEach } from "bun:test";
 import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn } from "./turns";
-import { NO_RESPONSE } from "./rpc";
+import { NO_RESPONSE, SERVER_REQUEST_RESOLVED, type ServerRequestHandler } from "./rpc";
 import { EventDispatcher } from "./events";
-import { autoApproveHandler } from "./approvals";
+import { autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
 import type { ApprovalHandler } from "./approvals";
 import type { AppServerClient } from "./client";
 import type {
@@ -33,7 +33,7 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 type NotificationMap = Map<string, Set<(params: unknown) => void>>;
-type RequestHandlerMap = Map<string, (params: unknown) => unknown | Promise<unknown>>;
+type RequestHandlerMap = Map<string, ServerRequestHandler>;
 
 interface MockClientKit {
   client: AppServerClient;
@@ -88,7 +88,7 @@ function buildMockClient(
       // the wildcard path.
       return () => {};
     },
-    onRequest(method: string, handler: (params: unknown) => unknown | Promise<unknown>): () => void {
+    onRequest(method: string, handler: ServerRequestHandler): () => void {
       requestHandlers.set(method, handler);
       return () => { requestHandlers.delete(method); };
     },
@@ -959,6 +959,54 @@ describe("updateThreadStatus", () => {
 });
 
 describe("approval wiring", () => {
+  test.each([true, false])("pending approval after timeout depends on whether it was resolved before cleanup (%s)", async (resolvedBeforeTimeout) => {
+    const request = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const prompted = Promise.withResolvers<void>();
+    const repliesDuringPause: unknown[] = [];
+    let approval: Promise<unknown>;
+    const approveMethod = "item/commandExecution/requestApproval";
+    const approvalParams = {
+      threadId: "thr-1", turnId: "turn-1", itemId: "appr-remote", command: "echo fixture",
+    };
+    let pendingId: string | null = null;
+    const approvalsDir = join(TEST_LOG_DIR, "approvals");
+    const approvalHandler = new InteractiveApprovalHandler(approvalsDir, () => {}, {
+      pollIntervalMs: 20,
+      onPending: (approval) => {
+        pendingId = approval?.id ?? null;
+        if (approval) prompted.resolve();
+      },
+    });
+    const { client, requestHandlers } = buildMockClient((method) => {
+      if (method === "turn/start") return inProgressTurn("turn-1");
+      if (method === "turn/interrupt") {
+        request.abort(SERVER_REQUEST_RESOLVED);
+        return {};
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    });
+    const turn = runTurn(client, "thr-1", [{ type: "text", text: "go" }], {
+      dispatcher: new EventDispatcher(join(TEST_LOG_DIR, "approval-resolution.log"), () => {}),
+      approvalHandler,
+      killSignalsDir: TEST_KILL_DIR,
+      timeoutMs: 200,
+      onTurnId: () => started.resolve(),
+      onBeforeInterrupt: async () => {
+        repliesDuringPause.push(await approval);
+        repliesDuringPause.push(await requestHandlers.get(approveMethod)?.({ ...approvalParams, itemId: "appr-late" }));
+      },
+    }).catch((e: unknown) => e);
+    await started.promise;
+    approval = Promise.resolve(requestHandlers.get(approveMethod)!(approvalParams, 0, request.signal)).catch((e: unknown) => e);
+    await prompted.promise;
+    if (resolvedBeforeTimeout) request.abort(SERVER_REQUEST_RESOLVED);
+    expect(await turn).toMatchObject({ message: expect.stringMatching(/^Turn timed out/) });
+    expect(repliesDuringPause).toEqual([NO_RESPONSE, NO_RESPONSE]);
+    expect<string | null>(pendingId).toBe(resolvedBeforeTimeout ? null : "appr-remote");
+    expect(existsSync(join(approvalsDir, "appr-remote.json"))).toBe(false);
+  });
+
   test("approval requests are routed through the handler", async () => {
     const approvalCalls: string[] = [];
     const mockApprovalHandler: ApprovalHandler = {
@@ -1182,6 +1230,54 @@ describe("runTurnWithGoalFollow", () => {
     expect(interruptIdx).toBeGreaterThan(-1);
     // Pause must precede interrupt — interrupt-first respawns a continuation.
     expect(pauseIdx).toBeLessThan(interruptIdx);
+  });
+
+  test.each(["turn-1", "turn-2"])("a remotely resolved approval in %s is not pending at a later timeout", async (approvalTurnId) => {
+    const firstStarted = Promise.withResolvers<void>();
+    const secondStarted = Promise.withResolvers<void>();
+    const prompted = Promise.withResolvers<void>();
+    let pendingApproval = false;
+    const approvalHandler = new InteractiveApprovalHandler(join(TEST_LOG_DIR, "approvals"), () => {}, {
+      pollIntervalMs: 20,
+      onPending: (approval) => {
+        pendingApproval = approval !== null;
+        if (approval) prompted.resolve();
+      },
+    });
+    const { client, emit, requestHandlers } = buildMockClient((method) => {
+      if (method === "turn/start") return inProgressTurn("turn-1");
+      if (method === "thread/goal/get") return { goal: makeGoal("active") };
+      if (method === "thread/goal/set") return { goal: makeGoal("paused") };
+      if (method === "turn/interrupt") return {};
+      throw new Error(`Unexpected method: ${method}`);
+    });
+
+    const result = runTurnWithGoalFollow(client, "thr-1", [{ type: "text", text: "go" }], baseOpts("goal-remote-approval", {
+      approvalHandler, timeoutMs: 500,
+      onTurnId: (turnId: string) => {
+        if (turnId === "turn-1") firstStarted.resolve();
+        if (turnId === "turn-2") secondStarted.resolve();
+      },
+    }));
+    const failure = result.catch((e: unknown) => e);
+    await firstStarted.promise;
+    if (approvalTurnId === "turn-2") {
+      emit("turn/completed", completedTurn("turn-1"));
+      emit("turn/started", startedTurn("turn-2"));
+      await secondStarted.promise;
+    }
+    const approval = requestHandlers.get("item/commandExecution/requestApproval")!({
+      threadId: "thr-1", turnId: approvalTurnId, itemId: "appr-remote", command: "echo fixture",
+    });
+    const cancelled = Promise.resolve(approval).catch((e: unknown) => e);
+    await prompted.promise;
+    expect(pendingApproval).toBe(true);
+    // The app-server proceeds after another client answers, without a local decision file.
+    emit("turn/completed", completedTurn(approvalTurnId));
+    emit("turn/started", startedTurn(approvalTurnId === "turn-1" ? "turn-2" : "turn-3"));
+    expect(await cancelled).toBe(NO_RESPONSE);
+    expect(await failure).toMatchObject({ message: expect.stringMatching(/Goal did not complete.*paused/) });
+    expect(pendingApproval).toBe(false);
   });
 
   test("kill mid-goal pauses the goal, interrupts, and returns interrupted", async () => {

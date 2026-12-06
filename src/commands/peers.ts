@@ -104,7 +104,7 @@ async function handlePeersStop(name: string | undefined, cwd: string): Promise<v
     );
   }
   const stateDir = resolveStateDir(cwd);
-  const sessions = listClaudeSessions({ cwd, stateDir });
+  const sessions = await listClaudeSessions({ cwd, stateDir });
   let session: ClaudeSession | undefined;
   if (name) {
     // A name or label in full that is a stopped session's is that session,
@@ -156,15 +156,10 @@ async function handlePeersStop(name: string | undefined, cwd: string): Promise<v
 
 export async function handlePeers(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
-  if (process.platform === "win32") {
-    if (options.json) console.log("[]");
-    else console.log("codex-collab does not support Claude Code's cross-session messaging on Windows yet, so there are no sessions to reach from here.");
-    return;
-  }
   if (positional[0] === "stop") return handlePeersStop(positional[1], options.dir);
   const cwd = options.dir;
   const stateDir = resolveStateDir(cwd);
-  const sessions = listClaudeSessions({ cwd, all: options.all, stateDir });
+  const sessions = await listClaudeSessions({ cwd, all: options.all, stateDir });
 
   if (options.json) {
     console.log(JSON.stringify(sessions.map((s) => ({

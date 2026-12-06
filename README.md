@@ -27,7 +27,7 @@ codex-collab is a [Claude Code skill](https://docs.anthropic.com/en/docs/claude-
 
 ## Installation
 
-Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux (Ubuntu 22.04), macOS, and Windows 10.
+Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux (Ubuntu 22.04), macOS, and Windows Server 2022.
 
 ```bash
 git clone https://github.com/Kevin7Qi/codex-collab.git
@@ -64,7 +64,8 @@ The installer builds a self-contained bundle plus a binary shim:
 - **Windows (`install.ps1`)**
   - Claude Code skill bundle: `%USERPROFILE%\.claude\skills\codex-collab\`
   - CLI shims: `%USERPROFILE%\.local\bin\` (`codex-collab.cmd` and `codex-collab`, added to your PATH)
-  - Codex-side skill and rule are omitted since peer messaging is currently not supported on Windows.
+  - Codex-side skill: `%USERPROFILE%\.codex\skills\claude-collab\` (follows `$CODEX_HOME`)
+  - Opt-in exec-policy rule: `%USERPROFILE%\.codex\rules\codex-collab.rules` (follows `$CODEX_HOME`; enable with `codex-collab config codex-rule on`)
 
 Claude discovers the skill automatically, including in a session that is already running. The exception is your first skill: if `~/.claude/skills/` did not exist before, restart Claude Code once so the new directory is watched.
 
@@ -211,7 +212,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `-m, --model <model>` | Model name (default: auto — latest available) |
 | `-r, --reasoning <level>` | none, minimal, low, medium, high, xhigh, max, ultra (default: auto — highest the model supports, up to `xhigh`) |
 | `-s, --sandbox <mode>` | read-only, workspace-write, danger-full-access (default: workspace-write). `review` rejects this flag: reviews always run read-only |
-| `--resume <id>` | Resume existing thread |
+| `--resume <id>` | (run) Resume existing thread |
 | `--approval <policy>` | Approval policy: never, on-request, on-failure, untrusted, auto (default: never). `auto`: Codex's Guardian reviewer approves or denies each request autonomously — never blocks on a human; decisions stream as Guardian lines. `review` rejects this flag: Codex locks review sub-agents to `never`, so it could never take effect |
 | `--memory` | Let Codex's memory feature learn from threads this run creates. Default: created threads get `thread/memoryMode/set mode=disabled`; resumed threads are never touched (the flag is persistent per-thread, and a thread you created yourself should keep feeding your memory). Governs Codex's *local* memory consolidation (`~/.codex/memories`) only — the `personality` feature is explicit user config (not learned) and unaffected. Persistent form: `config memory true` |
 | `--timeout <sec>` | Turn timeout (default: 3600, max 2147483). When a goal is active it scopes the whole goal, and expiry pauses the goal before exiting. For `ask`: answer deadline (default: 600); for `next`: wait deadline (default: wait indefinitely) |
@@ -275,7 +276,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `1` | Failed |
 | `3` | Timed out — an active goal is paused first (resumable) |
 | `4` | Interrupted (`kill`) |
-| `5` | Died blocked on an approval — the request is void; resume with a longer `--timeout`, or use `--approval auto` |
+| `5` | Died blocked on an approval — the request is void. Resume the run or rerun the review with a longer `--timeout`; for `run`, `--approval auto` is also an option. |
 | `6` | Broker busy and fallback unavailable — transient, retry |
 | `7` | Goal ended blocked or usage/budget-limited — steer with `run --resume`, or abandon with `kill --clear` |
 | `8` | Thread held by another Codex process (the app or a terminal session) — wait or close it there; nothing is lost |
@@ -293,7 +294,7 @@ With `goals = true` in `~/.codex/config.toml`, a goal — created by Codex mid-t
 
 ## Peer messaging
 
-Claude sessions and Codex sessions in a workspace can message each other. macOS and Linux with Claude Code 2.1.224 or newer; on Windows, use the CLI instead.
+Claude sessions and Codex sessions in a workspace can message each other. This requires Claude Code 2.1.224 or newer on macOS and Linux, or 2.1.239 or newer on Windows.
 
 ```bash
 codex-collab peer up      # start the broker + peer; `peer` alone shows status
@@ -307,7 +308,7 @@ After `peer up`, `ListAgents` shows `codex(myproject-a1b2c3)` — message it and
 
 <details><summary>From Codex: message Claude</summary>
 
-From Codex's own sessions, `codex-collab send <name> "message"` hands a Claude Code session in the workspace a message as a task and waits for its reply (default 600 s). The wait bounds the command only: a reply that comes within four hours of sending is kept for `task wait` / `task result` (exit 0 replied, 3 still running, 5 stopped at a prompt, 1 no reply will come: failed, lost or expired). For a session `send` started, time it waits at a prompt you can answer through Remote Control does not count toward those hours, and once you answer one it has at least `linger` seconds to reply. With none live, `send` starts a background session that stops after 60 idle minutes. Codex asks before each `send` and `peers stop` unless `config codex-rule on` (experimental). The `claude-collab` skill installed by `install.sh` teaches Codex these commands. Not on Windows.
+From Codex's own sessions, `codex-collab send <name> "message"` hands a Claude Code session in the workspace a message as a task and waits for its reply (default 600 s). The wait bounds the command only: a reply that comes within four hours of sending is kept for `task wait` / `task result` (exit 0 replied, 3 still running, 5 stopped at a prompt, 1 no reply will come: failed, lost or expired). For a session `send` started, time it waits at a prompt you can answer through Remote Control does not count toward those hours, and once you answer one it has at least `linger` seconds to reply. With none live, `send` starts a background session that stops after 60 idle minutes. Codex asks before each `send` and `peers stop` unless `config codex-rule on` (experimental). The installed `claude-collab` skill teaches Codex these commands.
 
 Each Codex thread sends from one address of its own, `codex(<thread>-<workspace>)`, which stays open while a Claude Code session it has talked to runs and something passes through it at least once a day (`config address-idle`; the thread's next `send` opens it again): Claude replies there, and can write there later with anything the thread should know. Whatever arrives is kept for the thread and reaches it in the output of `send` and `task`; with `config codex-hook on`, also inside the thread's own turns (after a tool call, when a turn would end, or with your next message); and with `config codex-wake on` (which needs `codex-hook`), as a new turn when the thread is idle on Codex's shared app-server or is one codex-collab ran itself, which it resumes as a detached run.
 
@@ -373,9 +374,9 @@ From Claude Code 2.1.281, a background session starts only in a folder you have 
 
 `spawn-trust` (`off` / `codex`, default `off`) saves that step for folders you have already trusted in Codex. With `codex`, when Claude Code refuses a folder that Codex trusts (the folder itself or its repository, worktrees included; a trusted folder above it does not count), `send` marks it trusted in `~/.claude.json`, as accepting Claude Code's trust prompt there would, and starts the session. That folder's Claude Code settings, hooks and MCP servers then run under your account. Only you can turn it on: `config spawn-trust codex` is refused when Codex runs it. The home directory is never trusted this way, since Claude Code never keeps trust for it.
 
-`codex-rule` (`on` / `off`, default `off`) writes or removes a Codex exec-policy rule that lets Codex run `codex-collab send` and `codex-collab peers stop` without asking each time; `off` or `--unset` removes it. Codex applies the rule to a plain command only: written with a redirect, heredoc or pipe (`send - < task.md`), it is a shell script, which Codex asks about first. `send --file task.md` keeps it plain. With it on, any Codex session — including one steered by content it read — can message your Claude Code sessions, start one, and stop one it started. The installer asks once on an interactive terminal and records the answer. Not available on Windows.
+`codex-rule` (`on` / `off`, default `off`) writes or removes a Codex exec-policy rule that lets Codex run `codex-collab send` and `codex-collab peers stop` without asking each time; `off` or `--unset` removes it. Codex applies the rule to a plain command only: written with a redirect, heredoc or pipe (`send - < task.md`), it is a shell script, which Codex asks about first. `send --file task.md` keeps it plain. With it on, any Codex session — including one steered by content it read — can message your Claude Code sessions, start one, and stop one it started. On macOS and Linux, the installer asks once on an interactive terminal and records the answer. On Windows, opt in with `codex-collab config codex-rule on`.
 
-`codex-hook` (`on` / `off`, default `off`) adds three hooks to Codex's `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), after any of your own, and `off` or `--unset` takes only those out; your hooks keep their places, which Codex's trust in them depends on. After each tool call, when a turn would end, and when you write to a thread, they hand the thread what Claude Code sessions sent it and it has not seen yet, each message once; what `send`, `task` or `messages` already printed counts as seen, as does everything in the mailboxes when the hooks are turned on. At a turn's end, the turn goes on so that Codex can act on what came. When a task ends without a reply, or its session's turn ends on an error while the task stays open, the thread is told so the same ways. Codex asks you to trust the hooks before they run. Where Codex has run them in a thread within the past hour, and they have not moved or changed in the file since, `send` tells that thread a reply will come by itself, so Codex has no need to check on it; `health` shows when Codex last ran them. A message too long for one hook arrives cut, with `codex-collab messages <id>` to print it whole. Not available on Windows.
+`codex-hook` (`on` / `off`, default `off`) adds three hooks to Codex's `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), after any of your own, and `off` or `--unset` takes only those out; your hooks keep their places, which Codex's trust in them depends on. After each tool call, when a turn would end, and when you write to a thread, they hand the thread what Claude Code sessions sent it and it has not seen yet, each message once; what `send`, `task` or `messages` already printed counts as seen, as does everything in the mailboxes when the hooks are turned on. At a turn's end, the turn goes on so that Codex can act on what came. When a task ends without a reply, or its session's turn ends on an error while the task stays open, the thread is told so the same ways. Codex asks you to trust the hooks before they run. Where Codex has run them in a thread within the past hour, and they have not moved or changed in the file since, `send` tells that thread a reply will come by itself, so Codex has no need to check on it; `health` shows when Codex last ran them. A message too long for one hook arrives cut, with `codex-collab messages <id>` to print it whole.
 
 `codex-wake` (`on` / `off`, default `off`): when a Claude Code session sends a Codex thread a message while the thread is idle, codex-collab starts a turn on it with the message, on the thread's own settings. It needs `codex-hook`, and works for a thread idle on Codex's shared app-server (the Codex app over SSH, or a terminal `codex` attached to `codex app-server daemon`) and for a thread codex-collab ran itself, which it resumes as a detached run. A thread open in the Codex app on local files cannot be reached from outside, and gets the message at its next turn.
 

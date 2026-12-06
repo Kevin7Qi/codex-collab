@@ -19,9 +19,11 @@ import type { FileSink, Subprocess } from "bun";
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 let tempDir: string;
+let tempTools: string | undefined;
 
 beforeEach(() => {
   tempDir = mkdtempSync(join(tmpdir(), "broker-server-test-"));
+  tempTools = process.platform === "win32" ? mkdtempSync(join(tmpdir(), "broker-server-tools-")) : undefined;
 });
 
 /**
@@ -54,11 +56,13 @@ afterEach(async () => {
     try { proc.kill(); } catch {}
   }
   // Wait for them to actually be gone before touching the directory they
-  // live in — see removeDirWithRetry. Killing only sends the signal.
+  // live in — see removeDirWithRetry. On Unix, SIGTERM can wait through the
+  // app-server shutdown grace periods, which exceed Bun's default 5s hook timeout.
   await Promise.all(spawnedProcesses.map((p) => p.exited.catch(() => undefined)));
   spawnedProcesses.length = 0;
   await removeDirWithRetry(tempDir);
-});
+  if (tempTools) await removeDirWithRetry(tempTools);
+}, 15_000);
 
 const spawnedProcesses: Subprocess[] = [];
 
@@ -228,7 +232,8 @@ function createMockCodex(dir: string, opts?: {
   const staleCompletionReplay = opts?.staleCompletionReplay ?? false;
   const activeTurnId = opts?.activeTurnId ?? null;
 
-  const interruptLog = join(dir, "interrupts.log");
+  const tools = tempTools ?? dir;
+  const interruptLog = join(tools, "interrupts.log");
   const script = `#!/usr/bin/env bun
 import { appendFileSync } from "node:fs";
 // Mock codex app-server for broker-server tests
@@ -292,6 +297,11 @@ process.stdin.on("data", (chunk) => {
 
       case "mock/state":
         respond({ id: msg.id, result: { unsubscribed: [...unsubscribed], calls: [...calls], approvalAnswers: [...approvalAnswers] } });
+        break;
+
+      case "mock/resolveApproval":
+        respond({ method: "serverRequest/resolved", params: { threadId: msg.params.threadId, requestId: "approval-" + (approvalIdCounter - 1) } });
+        respond({ id: msg.id, result: {} });
         break;
 
       case "mock/foreignApproval": {
@@ -631,8 +641,8 @@ process.stdin.on("end", () => process.exit(0));
 process.stdin.on("error", () => process.exit(1));
 `;
 
-  writeMockCodexScript(dir, script);
-  return dir; // The dir to prepend to PATH
+  writeMockCodexScript(tools, script);
+  return tools;
 }
 
 /**
@@ -2403,6 +2413,30 @@ setInterval(() => {}, 1000);
   });
 
   describe("approval forwarding", () => {
+    test("a remotely resolved approval identifies the forwarded request", async () => {
+      const sockPath = testSocketPath(tempDir);
+      const mockDir = createMockCodex(tempDir, { sendTurnCompleted: false, sendApproval: true });
+      const proc = spawnBroker(endpointFor(sockPath), mockDir);
+      await waitForSocket(sockPath);
+
+      try {
+        const client = await TestClient.connectAndInit(sockPath);
+        try {
+          const threadId = "thread-001";
+          await client.request("turn/start", { threadId, input: [{ type: "text", text: "hello" }] });
+          await waitFor(() => client.messages.some(m => m.method === "item/commandExecution/requestApproval"), 3000);
+          const request = client.messages.find(m => m.method === "item/commandExecution/requestApproval");
+          await client.request("mock/resolveApproval", { threadId });
+          const resolved = client.messages.filter(m => m.method === "serverRequest/resolved");
+          expect(resolved.map(m => m.params)).toEqual([{ threadId, requestId: request?.id }]);
+        } finally {
+          await client.close();
+        }
+      } finally {
+        proc.kill();
+      }
+    }, 15_000);
+
     test("client receives forwarded approval request and responds — round-trip", async () => {
 
       const sockPath = testSocketPath(tempDir);

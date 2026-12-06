@@ -4,7 +4,8 @@
 // the user's own hooks where they were.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { HOOK_CONTEXT_LIMIT, HOOK_TIMEOUT_SEC, RECENT_HOOK_RUN_MS, codexHooksInSync, forgetHookRuns, hookCommand, hooksAfterOurs, hooksRunIn, installCodexHooks, isOurHandler, lastHookRun, noteHookRan, removeCodexHooks, restoreCodexHooks, snapshotCodexHooks, stableCliPath } from "./codex-hooks";
@@ -16,7 +17,7 @@ const fresh = () => {
   mkdirSync(dir, { recursive: true });
   return join(dir, "hooks.json");
 };
-const COMMAND = hookCommand("/opt/bun", "/home/u/.local/bin/codex-collab");
+const COMMAND = hookCommand("/opt/bun", "/home/u/.local/bin/codex-collab", "linux");
 const read = (path: string) => JSON.parse(readFileSync(path, "utf-8"));
 const userHook = { hooks: [{ type: "command", command: "notify-me" }] };
 
@@ -27,7 +28,7 @@ afterAll(() => {
 describe("codex-collab's hooks in Codex's hooks file", () => {
   test("the command runs Bun and this CLI by absolute path, quoted", () => {
     expect(COMMAND).toBe("'/opt/bun' '/home/u/.local/bin/codex-collab' hook");
-    expect(hookCommand("/opt/bun", "/it's here/cli.ts")).toBe("'/opt/bun' '/it'\\''s here/cli.ts' hook");
+    expect(hookCommand("/opt/bun", "/it's here/cli.ts", "linux")).toBe("'/opt/bun' '/it'\\''s here/cli.ts' hook");
     expect(isOurHandler({ command: COMMAND })).toBe(true);
     expect(isOurHandler({ command: hookCommand("/opt/bun", "/home/u/src/codex-collab/src/cli.ts") })).toBe(true);
     expect(isOurHandler({ command: "notify-me" })).toBe(false);
@@ -40,6 +41,56 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
     const other = "'/opt/bun' '/home/u/other-project/src/cli.ts' hook";
     expect(isOurHandler({ command: other })).toBe(false);
     expect(isOurHandler({ command: other }, other)).toBe(true);
+  });
+
+  test("Windows hooks invoke Bun without PowerShell and recognize prior installs", () => {
+    const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
+    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
+    expect(isOurHandler({ command }, COMMAND)).toBe(true);
+    expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
+    expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);
+
+    const path = fresh();
+    const old = '"C:\\Bun’s\\bun.exe" "C:\\other repo\\src\\cli.ts" hook';
+    const upgraded = hookCommand("C:\\Bun’s\\bun.exe", "C:\\other repo\\src\\cli.ts", "win32");
+    installCodexHooks(old, path);
+    expect(codexHooksInSync(upgraded, path)).toBe(false);
+    installCodexHooks(upgraded, path);
+    expect(codexHooksInSync(upgraded, path)).toBe(true);
+    expect(readFileSync(path, "utf-8")).not.toContain(old);
+  });
+
+  test.skipIf(process.platform !== "win32")("the Windows hook receives stdin and returns stdout from cmd and PowerShell", () => {
+    const dir = dirname(fresh());
+    const file = join(dir, "hook fixture's ‘curly’‚‛ & ^ ($name) `n script.ts");
+    const bun = join(dir, "Bun’s bun.exe");
+    copyFileSync(process.execPath, bun);
+    writeFileSync(file, 'console.log(await Bun.stdin.text());');
+    const command = hookCommand(bun, file);
+    for (const [shell, args, windowsVerbatimArguments] of [
+      ["cmd.exe", ["/d", "/s", "/c", `"${command}"`], true],
+      ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], false],
+    ] as const) {
+      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000, windowsVerbatimArguments });
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(0);
+      expect(child.stdout.trim()).toBe("fixture hook JSON");
+    }
+  }, 45_000);
+
+  test.skipIf(process.platform !== "win32")("hook status and removal work from a path that cannot install hooks", () => {
+    const path = fresh();
+    const script = process.argv[1];
+    process.argv[1] = "C:\\with%expansion!\\codex-collab";
+    try {
+      expect(() => hookCommand()).toThrow("expansion characters");
+      expect(codexHooksInSync(undefined, path)).toBeNull();
+      installCodexHooks(COMMAND, path);
+      expect(codexHooksInSync(undefined, path)).toBe(false);
+      expect(removeCodexHooks(path)).toBe(true);
+    } finally {
+      process.argv[1] = script;
+    }
   });
 
   test("hooks reach the CLI by the installer's link when it leads to this CLI, so that a checkout moving changes nothing", () => {

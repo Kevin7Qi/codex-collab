@@ -27,7 +27,7 @@ import { connectAppServer } from "./shared-server";
 import { terminateProcessTree, waitForProcessTreeExit } from "./process";
 import { parseEndpoint, BROKER_BUSY_RPC_CODE } from "./broker";
 import { RpcError } from "./types";
-import { config, sandboxModeOf } from "./config";
+import { config, resolveStateDir, sandboxModeOf } from "./config";
 import { inputTexts, readThreadFacts } from "./turns";
 import { adoptionFor, createPeer, type InternalOwner, type Peer } from "./peer";
 
@@ -496,6 +496,7 @@ async function main() {
     timer: ReturnType<typeof setTimeout>;
     target: net.Socket;
     threadId: string | null;
+    serverRequestId?: string;
   }>();
 
   /** Forwards to `target` about `threadId` end without an upstream reply:
@@ -523,10 +524,10 @@ async function main() {
   // The front-door peer: registers this broker in Claude Code's session
   // registry and serves the cross-session messaging protocol, so Claude
   // sessions can message the workspace's Codex natively. Inactive (a no-op
-  // object) on Windows, without a registry, or with CODEX_COLLAB_PEER=off.
+  // object) without a registry or with CODEX_COLLAB_PEER=off.
   const stateDir = listenTarget.kind === "unix"
     ? path.dirname(listenTarget.path)
-    : path.join(cwd, ".codex-collab-state"); // pipe endpoints never activate the peer
+    : resolveStateDir(cwd);
   const peer: Peer = createPeer({
     cwd,
     stateDir,
@@ -979,6 +980,20 @@ async function main() {
     resetIdleTimer();
     const params = notifParams as Record<string, unknown> | undefined;
     const threadId = typeof params?.threadId === "string" ? params.threadId : null;
+    const rid = params?.requestId;
+    const resolvedRequestId = method === "serverRequest/resolved" && (typeof rid === "string" || typeof rid === "number")
+      ? String(rid) : null;
+    if (threadId && resolvedRequestId !== null) {
+      retireHeldRequest(threadId, resolvedRequestId);
+      for (const [id, pending] of pendingForwardedRequests) {
+        if (pending.threadId !== threadId || pending.serverRequestId !== resolvedRequestId) continue;
+        clearTimeout(pending.timer);
+        pendingForwardedRequests.delete(id);
+        pending.resolve(NO_RESPONSE);
+        send(pending.target, { method, params: { ...params, requestId: id } });
+        return;
+      }
+    }
 
     // A peer claim still settling on a shared server: whose turn these
     // events describe is not known yet. Hold them — before the ended-turn
@@ -1056,10 +1071,7 @@ async function main() {
     // relaying was settled without Claude's answer, which the peer then
     // delivers another way.
     if (method === "serverRequest/resolved" && threadId) {
-      const rid = (params as { requestId?: unknown } | undefined)?.requestId;
-      const requestId = typeof rid === "string" || typeof rid === "number" ? String(rid) : null;
-      if (requestId !== null) retireHeldRequest(threadId, requestId);
-      try { peer.onRequestResolvedElsewhere(threadId, requestId); } catch { /* best-effort */ }
+      try { peer.onRequestResolvedElsewhere(threadId, resolvedRequestId); } catch { /* best-effort */ }
     }
 
     // Track goal state per thread — it decides whether turn/completed
@@ -1192,6 +1204,7 @@ async function main() {
     target: net.Socket,
     method: string,
     reqParams: unknown,
+    serverRequestId?: string | number,
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const reqId = `broker-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1200,7 +1213,11 @@ async function main() {
         reject(new Error("Request forwarding timed out"));
       }, 3_600_000);
       const threadId = (reqParams as { threadId?: unknown } | undefined)?.threadId;
-      pendingForwardedRequests.set(reqId, { resolve, reject, timer, target, threadId: typeof threadId === "string" ? threadId : null });
+      pendingForwardedRequests.set(reqId, {
+        resolve, reject, timer, target,
+        threadId: typeof threadId === "string" ? threadId : null,
+        serverRequestId: serverRequestId === undefined ? undefined : String(serverRequestId),
+      });
       send(target, { id: reqId, method, params: reqParams });
     });
   }
@@ -1213,7 +1230,7 @@ async function main() {
   ];
 
   for (const method of SERVER_REQUEST_METHODS) {
-    appClient.onRequest(method, async (reqParams, approvalRequestId) => {
+    appClient.onRequest(method, async (reqParams, approvalRequestId, requestSignal) => {
       resetIdleTimer();
       const threadId = (reqParams as { threadId?: unknown } | undefined)?.threadId;
       const entry = typeof threadId === "string" ? threads.get(threadId) : undefined;
@@ -1229,8 +1246,8 @@ async function main() {
       if (entry.settling && appClient.server.kind === "shared") {
         return holdUntilSettled(threadId as string, () => {
           const now = threads.get(threadId as string);
-          if (!now || now.joined) return NO_RESPONSE;
-          if (now.socket instanceof net.Socket && !now.socket.destroyed) return forwardRequestToSocket(now.socket, method, reqParams);
+          if (!now || now.joined || requestSignal?.aborted) return NO_RESPONSE;
+          if (now.socket instanceof net.Socket && !now.socket.destroyed) return forwardRequestToSocket(now.socket, method, reqParams, approvalRequestId);
           throw new Error("No active client to forward approval request");
         }, { requestId: approvalRequestId, turnId: (reqParams as { turnId?: unknown } | undefined)?.turnId });
       }
@@ -1244,7 +1261,7 @@ async function main() {
         // claims returned above: those requests are not ours.)
         throw new Error("No active client to forward approval request");
       }
-      return forwardRequestToSocket(target, method, reqParams);
+      return forwardRequestToSocket(target, method, reqParams, approvalRequestId);
     });
   }
 

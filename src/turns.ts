@@ -12,10 +12,10 @@ import {
   type TurnResult, type ItemStartedParams, type ItemCompletedParams, type DeltaParams,
   type ErrorNotificationParams, type AutoApprovalReviewParams,
   type CommandApprovalRequest, type FileChangeApprovalRequest,
-  type ApprovalPolicy, type ApprovalsReviewer, type ReasoningEffort,
+  type ApprovalDecision, type ApprovalPolicy, type ApprovalsReviewer, type ReasoningEffort,
 } from "./types";
 import type { EventDispatcher } from "./events";
-import type { ApprovalHandler } from "./approvals";
+import { APPROVAL_TURN_COMPLETED, type ApprovalHandler } from "./approvals";
 import { config } from "./config";
 import { NO_RESPONSE } from "./rpc";
 import { isBrokerBusyError } from "./broker";
@@ -726,7 +726,11 @@ export async function runTurnWithGoalFollow(
       for (const buffered of preFollowBuffer.splice(0)) {
         dispatchNotification(opts.dispatcher, buffered.method, buffered.params);
       }
-      followUnsubs.push(...registerApprovalHandlers(client, opts, followAbort.signal, undefined, () => ({ threadIds: [threadId], turnId: null })));
+      const approvals = registerApprovalHandlers(client, opts, {
+        scope: () => ({ threadIds: [threadId], turnId: null }),
+        perTurn: true,
+      });
+      followUnsubs.push(approvals.close);
       followUnsubs.push(declineUnhandledRequests(client, threadId, () => null, async () => owned()));
 
       let connectionLost: ((err: Error) => void) | null = null;
@@ -765,6 +769,7 @@ export async function runTurnWithGoalFollow(
           if (killed) break;
           if (connectionDown !== null) throw connectionDown;
           if (Date.now() >= deadlineMs) {
+            approvals.stop();
             await pauseAndInterrupt(null, "on timeout");
             throw new TurnTimeoutError(
               `Goal did not complete within ${Math.round(opts.timeoutMs / 1000)}s — goal paused (resume with a new turn, or kill --clear to abandon)`,
@@ -777,7 +782,10 @@ export async function runTurnWithGoalFollow(
           }
           await new Promise((r) => setTimeout(r, GOAL_CONTINUATION_POLL_MS));
         }
-        if (killed) return await finishKilled(turnId);
+        if (killed) {
+          approvals.stop();
+          return await finishKilled(turnId);
+        }
         if (turnId === null) { goal = await readGoal(); continue; }
 
         continuationTurns++;
@@ -791,10 +799,12 @@ export async function runTurnWithGoalFollow(
             killSignal,
             connectionLossPromise,
           ]);
+          approvals.finishTurn(completed.turn);
           lastTurnStatus = completed.turn.status as TurnResult["status"];
           lastTurnError = completed.turn.error?.message;
           lastTurnErrorInfo = completed.turn.error?.codexErrorInfo ?? null;
         } catch (e) {
+          approvals.stop();
           if (e instanceof KillSignalError) {
             return await finishKilled(turnId);
           }
@@ -1024,13 +1034,15 @@ async function executeTurn(
     return ownership !== "joined";
   };
 
-  // AbortController for cancelling in-flight approval polls on turn completion/timeout
-  const abortController = new AbortController();
-  const unsubs = registerApprovalHandlers(client, opts, abortController.signal, ours, () => ({
-    threadIds: reviewSubthreadId ? [threadId, reviewSubthreadId] : [threadId],
-    // A review's approvals may carry its inner turn's id: scope by thread alone there.
-    turnId: reviewSubthreadId ? null : turnId,
-  }));
+  const approvals = registerApprovalHandlers(client, opts, {
+    ours,
+    scope: () => ({
+      threadIds: reviewSubthreadId ? [threadId, reviewSubthreadId] : [threadId],
+      // A review's approvals may carry its inner turn's id: scope by thread alone there.
+      turnId: reviewSubthreadId ? null : turnId,
+    }),
+  });
+  const unsubs = [approvals.close];
   // For reviews the running turn fires its item events on the review
   // subthread (set below after the start response returns). Predicate is
   // captured as a closure so it picks up reviewSubthreadId once it's known.
@@ -1265,6 +1277,7 @@ async function executeTurn(
     // Falls back to full accumulated output if no final_answer phase was seen.
     const output = opts.dispatcher.getTurnOutput();
 
+    approvals.finishTurn(completedTurn.turn);
     return {
       status: completedTurn.turn.status as TurnResult["status"],
       output,
@@ -1275,6 +1288,7 @@ async function executeTurn(
       durationMs: Date.now() - startTime,
     };
   } catch (e) {
+    approvals.stop();
     // Both branches need to stop the server-side turn. Without this, the
     // client closes but the turn keeps running on the app-server: the broker
     // stream stays busy until the orphan watchdog (~30 min) fires, blocking
@@ -1347,7 +1361,6 @@ async function executeTurn(
     clearInferenceTimer();
     inferenceResolver = null;
     killAbort.abort();
-    abortController.abort();
     for (const unsub of unsubs) unsub();
     // Clean up the signal file — but only if it targets this run. A signal
     // tagged with another live run's PID belongs to that run; deleting it
@@ -1441,19 +1454,50 @@ function withinScope(params: unknown, scope: ApprovalScope): boolean {
 function registerApprovalHandlers(
   client: AppServerClient,
   opts: TurnOptions,
-  signal: AbortSignal,
-  ours: () => boolean | Promise<boolean> = () => true,
-  /** On a shared server approvals fan out to every subscribed client and
-   *  can name another client's turn — one that started right after ours
-   *  ended, say. Only those within scope are answered. */
-  scope?: () => ApprovalScope,
-): Array<() => void> {
+  { scope, ours = () => true, perTurn = false }: {
+    /** Shared servers fan approvals out to every subscriber. Only answer within scope. */
+    scope: () => ApprovalScope;
+    ours?: () => boolean | Promise<boolean>;
+    /** Goal follow can receive the next turn's requests before processing the previous completion. */
+    perTurn?: boolean;
+  },
+) {
   const { approvalHandler } = opts;
   const unsubs: Array<() => void> = [];
-  const answerable = async (params: unknown): Promise<boolean> => {
-    if (!(await ours())) return false;
-    if (scope && client.server.kind === "shared" && !withinScope(params, scope())) return false;
-    return true;
+  const controllers = new Map<string | null, AbortController>();
+  const completed = new Set<string | null>();
+  let closed = false;
+  const approvalGroup = (turnId: string): string | null => perTurn ? turnId : null;
+  const signalFor = async (request: CommandApprovalRequest | FileChangeApprovalRequest, requestSignal?: AbortSignal): Promise<AbortSignal | undefined> => {
+    if (!(await ours()) || closed || requestSignal?.aborted) return;
+    if (client.server.kind === "shared" && !withinScope(request, scope())) return;
+    const group = approvalGroup(request.turnId);
+    if (completed.has(group)) return;
+    let controller = controllers.get(group);
+    if (!controller) {
+      controller = new AbortController();
+      controllers.set(group, controller);
+    }
+    return requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
+  };
+  const answerApproval = async (
+    signal: AbortSignal | undefined, decide: (signal: AbortSignal) => Promise<ApprovalDecision>,
+  ) => {
+    if (!signal || signal.aborted) return NO_RESPONSE;
+    try {
+      const decision = await decide(signal);
+      return signal.aborted ? NO_RESPONSE : { decision };
+    } catch (e) {
+      if (signal.aborted) return NO_RESPONSE;
+      throw e;
+    }
+  };
+  // Keep the handlers installed during shutdown so a new approval request
+  // doesn't fall through to the catch-all, which would decline it.
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    for (const controller of controllers.values()) controller.abort();
   };
 
   // Approval requests (server -> client requests expecting a response).
@@ -1465,13 +1509,10 @@ function registerApprovalHandlers(
   unsubs.push(
     client.onRequest(
       "item/commandExecution/requestApproval",
-      async (params) => {
-        if (!(await answerable(params))) return NO_RESPONSE;
-        const decision = await approvalHandler.handleCommandApproval(
-          params as CommandApprovalRequest,
-          signal,
-        );
-        return { decision };
+      async (params, _id, requestSignal) => {
+        const request = params as CommandApprovalRequest;
+        const signal = await signalFor(request, requestSignal);
+        return answerApproval(signal, (s) => approvalHandler.handleCommandApproval(request, s));
       },
     ),
   );
@@ -1479,18 +1520,28 @@ function registerApprovalHandlers(
   unsubs.push(
     client.onRequest(
       "item/fileChange/requestApproval",
-      async (params) => {
-        if (!(await answerable(params))) return NO_RESPONSE;
-        const decision = await approvalHandler.handleFileChangeApproval(
-          params as FileChangeApprovalRequest,
-          signal,
-        );
-        return { decision };
+      async (params, _id, requestSignal) => {
+        const request = params as FileChangeApprovalRequest;
+        const signal = await signalFor(request, requestSignal);
+        return answerApproval(signal, (s) => approvalHandler.handleFileChangeApproval(request, s));
       },
     ),
   );
 
-  return unsubs;
+  return {
+    finishTurn(turn: TurnCompletedParams["turn"]): void {
+      if (turn.status !== "completed") return;
+      const group = approvalGroup(turn.id);
+      completed.add(group);
+      controllers.get(group)?.abort(APPROVAL_TURN_COMPLETED);
+      controllers.delete(group);
+    },
+    stop,
+    close(): void {
+      stop();
+      for (const unsub of unsubs) unsub();
+    },
+  };
 }
 
 /**
