@@ -181,7 +181,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `progress <id>` | Recent activity (tail of the log) |
 | `peek <id>` | Recent conversation slice from the server |
 | `config [key] [value]` | Show or set persistent defaults |
-| `config codex-rule --print` | Print the opt-in Codex exec-policy rule without enabling it |
+| `config codex-rule --print` | Print the Codex exec-policy rule without enabling or installing it |
 | `models` | List available models |
 | `templates` | List available prompt templates |
 
@@ -195,7 +195,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `delete <id> [--purge]` | Archive a thread (recoverable via `codex unarchive`) and delete local files; `--purge` deletes it server-side instead |
 | `clean` | Delete old logs and stale mappings |
 | `skill sync [--yes]` | Regenerate the installed SKILL.md when it drifts from the binary or template set. Prints the diff, applies only on confirmation |
-| `skill render --claude\|--codex` | Print the generated SKILL.md for Claude or Codex. Used by the installers |
+| `skill render --host claude\|codex` | Print the generated SKILL.md (`claude`: the one Claude Code loads to work with Codex; `codex`: the one Codex loads to work with Claude Code). Used by the installers |
 | `update` | Check for a newer release and install it with confirmation. See [Upgrading](#upgrading) |
 | `uninstall [--yes] [--purge]` | Remove codex-collab from this machine, with confirmation; its records stay unless you say they go too (`--purge`). See [Uninstalling](#uninstalling) |
 | `health` | Check dependencies and authentication, name the app-server the broker runs on, and report Codex-side skill and exec-policy status |
