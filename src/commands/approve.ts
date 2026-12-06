@@ -59,12 +59,12 @@ async function handleApproveOrDecline(
     if (decision !== "accept") die("--guardian is only valid with approve (Guardian denials are already declines)");
     return handleGuardianOverride(ws.stateDir, ws.guardianDir, approvalId);
   }
-  if (!approvalId) die(`Usage: codex-collab ${verb} <approval-id>`);
+  if (!approvalId) die(`No approval ID given\nUsage: codex-collab ${verb} <approval-id>\n\`codex-collab next\` prints a pending approval request with its ID.`);
   validateIdOrDie(approvalId);
 
   const requestPath = findApprovalRequest(join(ws.approvalsDir, `${approvalId}.json`), approvalId);
   if (!requestPath)
-    die(`No pending approval: ${approvalId}`);
+    die(`No pending approval: ${approvalId} (\`codex-collab next\` prints a pending request with its ID; -d <path> for another workspace)`);
 
   const decisionPath = requestPath.replace(/\.json$/, ".decision");
   try {

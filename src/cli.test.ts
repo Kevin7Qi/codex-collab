@@ -83,7 +83,7 @@ describe("CLI valid commands", () => {
     expect(stdout).toContain("messages [<id>]");
     expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
     expect(stdout).toContain("8  thread held by another Codex process");
-    expect(stdout).toMatch(/--json\s+JSON output \(threads, peek, peers, tasks, task\)/);
+    expect(stdout).toMatch(/--json\s+\[threads, peek, peers, tasks, task\] JSON output/);
   });
 
   it("send, peers, task, tasks and messages --help print the page for working with Claude Code; other commands print the general help", () => {

@@ -320,7 +320,7 @@ function resolveLogTarget(
   validateIdOrDie(id);
   const threadId = resolveThreadIdOrDie(ws.stateDir, id);
   const shortId = findShortId(ws.stateDir, threadId);
-  if (!shortId) die(`Thread not found: ${id}`);
+  if (!shortId) die(`Thread not found: ${id}\n\`codex-collab threads\` lists this workspace's threads and their IDs.`);
   return { shortId };
 }
 
@@ -400,7 +400,7 @@ export function pickLastOutput(rec: RunRecord | null, logContent: string): LastO
 export async function handleOutput(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab output <id>", ws);
+  const { shortId } = resolveLogTarget(positional, "No thread ID given\nUsage: codex-collab output <id> [--last]\n`codex-collab threads` lists this workspace's threads and their IDs.", ws);
   // The log may not exist yet for a just-started run — for --last the run
   // record is authoritative, so only the log-reading modes require the file.
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
@@ -438,7 +438,7 @@ export async function handleOutput(args: string[]): Promise<void> {
 export async function handleProgress(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab progress <id>", ws);
+  const { shortId } = resolveLogTarget(positional, "No thread ID given\nUsage: codex-collab progress <id>\n`codex-collab threads` lists this workspace's threads and their IDs.", ws);
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
   if (content === null) {
     // No local log AND no local runs: the thread's history lives on the
@@ -466,7 +466,7 @@ export async function handleDelete(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab delete <id>");
+  if (!id) die("No thread ID given\nUsage: codex-collab delete <id> [--purge]\n`codex-collab threads` lists this workspace's threads and their IDs.");
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);

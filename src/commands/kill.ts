@@ -45,7 +45,7 @@ export async function handleKill(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab kill <id> [--clear]");
+  if (!id) die("No thread ID given\nUsage: codex-collab kill <id> [--clear]\n`codex-collab threads` lists this workspace's threads and their IDs.");
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);

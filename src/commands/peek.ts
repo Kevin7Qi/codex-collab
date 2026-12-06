@@ -154,7 +154,7 @@ export function formatPeekHuman(
 export async function handlePeek(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab peek <id> [--limit N] [--full] [--json]");
+  if (!id) die("No thread ID given\nUsage: codex-collab peek <id> [--limit <n>] [--full] [--json]\n`codex-collab threads` lists this workspace's threads and their IDs.");
   validateIdOrDie(id);
 
   const ws = getWorkspacePaths(options.dir);

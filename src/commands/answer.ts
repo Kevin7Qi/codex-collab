@@ -63,7 +63,7 @@ function findQuestion(cwd: string, idOrPrefix: string): FoundQuestion | null {
 export async function handleAnswer(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const idArg = positional[0];
-  if (!idArg) die('Usage: codex-collab answer <question-id> "<text>"  (or: answer <id> - for stdin)');
+  if (!idArg) die('No question ID given\nUsage: codex-collab answer <question-id> "<text>"  (or: answer <id> - for stdin)\n`codex-collab questions` lists the pending questions and their IDs.');
   validateIdOrDie(idArg);
 
   let text = positional.slice(1).join(" ");

@@ -255,14 +255,40 @@ function showHelp() {
 
 Usage: codex-collab <command> [options]
 
-Commands:
-  run "prompt" [opts]     Send prompt, wait for result, print output
+It works in both directions:
+  To Codex      'run' gives Codex a task and 'review' has it review code;
+                both wait for Codex to finish and print its answer. They
+                take minutes, so run them in the background or raise your
+                command timeout. Codex can edit files in the working
+                directory unless you pass -s read-only.
+  From Codex    Commands marked (for Codex) are the ones a Codex session
+                runs to reach Claude Code. 'codex-collab send --help'
+                covers them.
+
+Each task is a Codex thread. Where a command takes <id>, give the thread's
+short ID: 8 hex characters (a unique prefix will do), printed when a run
+starts ("[codex] Thread a1b2c3d4 started") and listed by 'threads'. Threads,
+questions and approvals belong to one workspace: the git repository of the
+current directory, or of -d <path>.
+
+Give Codex work:
+  run "prompt" [opts]     Start a new thread with the prompt, wait for Codex
+                          to finish, print its answer
   run - [opts]            Read the prompt from stdin (no shell-quoting hazards)
-  run --resume <id> "p"   Resume existing thread with new prompt
-  review [opts]           Run code review (PR-style by default)
-  review "instructions"   Custom review with specific focus
-  threads [--json] [--all] List threads (--limit <n>, --discover,
-                          --session: only threads this session has run)
+  run --resume <id> "p"   Continue an existing thread with a new prompt; Codex
+                          keeps the earlier conversation
+  review [opts]           Review code, read-only. Default (--mode pr): this
+                          branch's changes against the base branch. Others:
+                          --mode uncommitted (working-tree changes),
+                          --mode commit (one commit: --ref <hash>, default HEAD)
+  review "instructions"   Review as the instructions say instead (--mode
+                          custom). A review cannot be resumed
+
+Watch and manage threads:
+  threads [--json] [--all] List this workspace's threads with their IDs
+                          (--limit <n>; --discover: include threads Codex
+                          has that were not started here; --session: only
+                          threads this session has run)
   kill <id> [--clear]     Stop a running thread. An active goal is paused
                           first (interrupt alone would just respawn a
                           continuation turn); --clear abandons the goal
@@ -270,29 +296,47 @@ Commands:
                           (no id: attach to the workspace's active run,
                           or replay the most recent one; --watch: keep the
                           pane open and pick up each new run automatically)
-  output <id> [--last]    Read full log for thread (--last: only the latest
-                          turn's output; implies --content-only)
-  progress <id>           Show recent activity for thread
-  peek <id>               Show recent conversation slice from server
-  config [key] [value]    Show or set persistent defaults
+  output <id> [--last]    Print the thread's full log (--last: only the
+                          latest turn's answer; implies --content-only)
+  progress <id>           Print the last lines of the thread's log
+  peek <id>               Print the thread's most recent messages as Codex
+                          holds them (--limit <n>; --full: tool calls too)
+
+Settings and what is available:
+  config                  Show the saved defaults and list the keys
+  config <key> [value]    Show one default and the values it accepts, or
+                          set it (--unset: back to the built-in default)
   models [--claude]       List available Codex models (--claude: the Claude
                           models and efforts a session 'send' starts can
                           run on)
-  templates               List available prompt templates
+  templates               List the prompt templates 'run --template' takes
+
+Questions and approvals from a running thread (Codex asks questions on a
+run started with --template collab):
+  next                    Wait until a running thread needs you (a question
+                          or an approval request), print it in full with
+                          the command that responds, exit. --timeout <sec>
+                          bounds the wait (default: until the workspace is
+                          idle)
+  questions [id]          List pending questions in this workspace; with an
+                          ID, show that question's full text
+  answer <id> "text"      Answer a pending question; <id> is the question ID
+                          'next' and 'questions' print (answer <id> - reads
+                          the text from stdin)
+  approve <id>            Allow what a thread asked permission for; <id> is
+                          the approval ID in the run's APPROVAL NEEDED lines
+                          and in what 'next' prints. Requests only come up
+                          under --approval on-request, on-failure, untrusted
+  decline <id>            Refuse that request
+  approve --guardian [id] Override a Guardian denial (no id: list pending
+                          denials); takes effect on the thread's next run
   ask "question"          (for Codex, mid-turn) Post a question to the
                           collaborator and wait for the answer; --timeout <sec>
                           sets the deadline (default 600). Fails open: on
                           expiry it prints proceed-on-your-judgment guidance
                           and exits 0
-  answer <id> "text"      Answer a pending question (answer <id> - for stdin)
-  questions [id]          List pending questions in this workspace; with an
-                          ID, show that question's full text
-  next                    Block until something needs attention (question or
-                          approval), print it in full with how to respond, exit
-  approve <id>            Approve a pending request
-  approve --guardian [id] Override a Guardian denial (no id: list pending
-                          denials); takes effect on the thread's next run
-  decline <id>            Decline a pending request
+
+Housekeeping and installation:
   clean                   Delete old logs and stale mappings
   delete <id> [--purge]   Archive thread (recoverable) and delete local files;
                           --purge permanently deletes it server-side instead
@@ -315,7 +359,12 @@ Commands:
                           and asks first (--yes: without prompting). Its
                           records in ~/.codex-collab stay unless you say
                           they go too (asked at a terminal; --purge)
-  health                  Check prerequisites
+  health                  Check the installation: bun, the codex CLI and its
+                          sign-in, and the setup for messaging with Claude
+                          Code
+  version                 Print version
+
+Messaging between Codex and Claude Code sessions:
   peer [status|up]        Show this workspace's peer — capability, broker,
                           registry entry, socket — or start one with 'up'
                           (peer messaging is off entirely under
@@ -342,53 +391,74 @@ Commands:
   tasks [--all]           List the tasks sent from this workspace (--json)
   messages [<id>]         (for Codex) What Claude Code sessions sent this
                           Codex thread, or one message in full
-  version                 Print version
 
-Options:
-  -m, --model <model>     Model name (default: auto — latest available)
-  -r, --reasoning <lvl>   Reasoning: ${config.reasoningEfforts.join(", ")} (default: auto — highest up to ${config.autoEffortCeiling})
-  -s, --sandbox <mode>    Sandbox: ${config.sandboxModes.join(", ")}
+Options (the command each applies to is in brackets; -d works everywhere):
+  -m, --model <model>     [run, review] Codex model (default: auto — latest
+                          available; 'models' lists them)
+  -r, --reasoning <lvl>   [run, review] Reasoning effort, one of:
+                          ${config.reasoningEfforts.join(", ")}
+                          (default: auto — highest up to ${config.autoEffortCeiling})
+  -s, --sandbox <mode>    [run] What Codex may touch, one of:
+                          ${config.sandboxModes.join(", ")}
                           (default: ${config.defaultSandbox}; rejected by review,
                           which always runs read-only)
-  -d, --dir <path>        Working directory (default: cwd)
-  --resume <id>           (run) Resume existing thread
-  --timeout <sec>         Turn timeout in seconds (default: ${config.defaultTimeout}).
+  -d, --dir <path>        Working directory, and so the workspace (default: cwd)
+  --resume <id>           [run] Continue this thread instead of starting one
+  --timeout <sec>         [run, review] Turn timeout in seconds (default: ${config.defaultTimeout}).
                           When a goal is active it scopes the WHOLE goal;
-                          on expiry the goal is paused, never left running
-  --approval <policy>     Approval: ${config.approvalModes.join(", ")} (default: ${config.defaultApprovalPolicy})
+                          on expiry the goal is paused, never left running.
+                          [ask, next, task wait, send] How long to wait
+  --approval <policy>     [run] When Codex must ask before acting, one of:
+                          ${config.approvalModes.join(", ")}
+                          (default: ${config.defaultApprovalPolicy} — it never asks).
                           "auto": Codex's Guardian reviewer approves or denies
                           each request autonomously (never blocks on a human)
                           (rejected by review — Codex locks review sub-agents
                           to "never", so the flag could never take effect)
-  --memory                Let Codex's memory feature learn from threads this
-                          run creates (default: created threads are excluded)
-  --detach                (run) Return once the turn is running; watch it with
-                          'follow <id>', stop it with 'kill <id>'
-  -w, --watch             (follow) Don't exit when the run finishes — keep
+  --memory                [run] Let Codex's memory feature learn from
+                          threads this run creates (default: they are excluded)
+  --detach                [run] Return once the turn is running; watch it with
+                          'follow <id>', stop it with 'kill <id>', read the
+                          answer with 'output <id> --last'
+  -w, --watch             [follow] Don't exit when the run finishes — keep
                           following each new run (Ctrl-C to stop)
-  --mode <mode>           Review mode: ${VALID_REVIEW_MODES.join(", ")}
-  --ref <hash>            Commit ref for --mode commit
-  --base <branch>         Base branch for PR review (default: auto-detected default branch)
-  --template <name>       Prompt template (run command; checks ~/.codex-collab/templates/ first)
-  --goal <objective>      (run) Create the thread's goal before the first turn
+  --mode <mode>           [review] ${VALID_REVIEW_MODES.join(", ")} (default: pr)
+  --ref <hash>            [review] The commit for --mode commit (default: HEAD)
+  --base <branch>         [review] Base branch for --mode pr (default: the
+                          repository's default branch)
+  --template <name>       [run] Wrap the prompt in a template ('templates'
+                          lists them; ~/.codex-collab/templates/ is checked
+                          first)
+  --goal <objective>      [run] Create the thread's goal before the first turn
                           (replaces the objective on --resume); needs goals =
                           true in ~/.codex/config.toml. With --template collab
                           the objective also notes the ask channel
-  --budget <tokens>       (run) Token budget for --goal
-  --limit <n>             Number of items shown (peek, threads commands)
-  --full                  Include all item types (peek command)
-  --content-only          Print only result text (no progress lines)
-  --json                  JSON output (threads, peek, peers, tasks, task)
-  --all                   List all threads without the display limit
-  --discover              Merge server-side threads into the local list (threads)
-  --purge                 (delete) Delete server-side; (uninstall) delete the
+  --budget <tokens>       [run] Token budget for --goal
+  --content-only          [run, review, output] Print only the answer (no
+                          progress lines)
+  --last                  [output] Only the latest turn's answer
+  --limit <n>             [threads, peek] Number of items shown
+  --full                  [peek] Include all item types, not just messages
+  --json                  [threads, peek, peers, tasks, task] JSON output
+  --all                   [threads] No display limit; [peers, tasks] every
+                          workspace
+  --discover              [threads] Include threads Codex has that were not
+                          started here
+  --session               [threads] Only threads this session has run
+  --clear                 [kill] Abandon the thread's goal instead of pausing it
+  --guardian              [approve] Act on Guardian denials
+  --unset                 [config] Remove a saved default (no key: all of them)
+  --purge                 [delete] Delete server-side; [uninstall] delete the
                           records in ~/.codex-collab as well
-  --yes                   (skill sync, update, uninstall) Apply without prompting — pass
-                          only after the user has explicitly agreed
-  --check                 (update) Show the latest release without installing
-  --skip                  (update) Mute update notices for the latest release
+  --yes                   [skill sync, update, uninstall] Apply without
+                          prompting — pass only after the user has
+                          explicitly agreed
+  --check                 [update] Show the latest release without installing
+  --skip                  [update] Mute update notices for the latest release
   --                      End of options; remaining args are prompt text
   -v, --version           Print version and exit (before the command only)
+  -h, --help              Print this page ('send --help': the page on
+                          Claude Code sessions)
 
 Exit codes (run, review):
   0  turn completed        3  turn/goal timed out (--timeout; goal is paused;
@@ -421,8 +491,12 @@ Examples:
   codex-collab review -d /path/to/project --content-only
   codex-collab review --mode uncommitted -d /path/to/project --content-only
   codex-collab review "Focus on security issues" --content-only
+  codex-collab run --resume abc123 "keep going" --detach
+  codex-collab output abc123 --last
   codex-collab threads --json
   codex-collab kill abc123
+  codex-collab next -d /path/to/project
+  codex-collab answer q7f3a2c1 "Dual-write; drop the constraints later"
   codex-collab health
 `);
 }

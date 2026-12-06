@@ -166,21 +166,22 @@ export async function handleConfig(args: string[]): Promise<void> {
     if (Object.keys(cfg).length === 0) {
       console.log("No user config set. Using auto-detected defaults.");
       console.log(`\nConfig file: ${config.configFile}`);
-      console.log(`\nAvailable keys: ${Object.keys(VALID_KEYS).join(", ")}`);
-      console.log("Set a value:   codex-collab config <key> <value>");
-      console.log("Unset a value: codex-collab config <key> --unset");
     } else {
       for (const [k, v] of Object.entries(cfg)) {
         console.log(`  ${k}: ${v}`);
       }
       console.log(`\nConfig file: ${config.configFile}`);
     }
+    console.log(`\nAvailable keys: ${Object.keys(VALID_KEYS).join(", ")}`);
+    console.log("Show a value and what it accepts: codex-collab config <key>");
+    console.log("Set a value:   codex-collab config <key> <value>");
+    console.log("Unset a value: codex-collab config <key> --unset");
     return;
   }
 
   const key = positional[0];
   if (!Object.hasOwn(VALID_KEYS, key)) {
-    die(`Unknown config key: ${key}\nValid keys: ${Object.keys(VALID_KEYS).join(", ")}`);
+    die(`Unknown config key: ${key}\nValid keys: ${Object.keys(VALID_KEYS).join(", ")}\n\`codex-collab config <key>\` shows what a key accepts.`);
   }
 
   // Unset
@@ -201,6 +202,7 @@ export async function handleConfig(args: string[]): Promise<void> {
     } else {
       console.log(`${key}: (not set — auto-detected)`);
     }
+    console.log(`Accepts: ${VALID_KEYS[key].hint}`);
     return;
   }
 
