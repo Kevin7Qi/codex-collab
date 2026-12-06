@@ -451,6 +451,13 @@ describe("CLI skill render", () => {
     expect(codex.stdout).toContain("name: claude-collab");
   });
 
+  it("does not accept a render subcommand split out of another flag", () => {
+    const result = run("skill", "--yes=render", "--host=claude");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("skill render --host claude|codex");
+  });
+
   it.each([
     [], ["--host"], ["--host", "unknown"], ["--host", "claude", "--host", "codex"],
     ["--host=codex", "--host=codex"], ["--unknown"], ["--rules"],
