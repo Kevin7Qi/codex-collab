@@ -128,9 +128,9 @@ import { isAlive } from "../process";
 export async function handleConfig(args: string[]): Promise<void> {
   const printIndex = args.indexOf("--print");
   const endOfOptions = args.indexOf("--");
-  if (printIndex !== -1 && (endOfOptions === -1 || printIndex < endOfOptions)) {
+  if (printIndex !== -1) {
     const argCount = endOfOptions === args.length - 1 ? endOfOptions : args.length;
-    if (argCount !== 2 || !args.includes("codex-rule")) {
+    if (argCount !== 2 || !args.includes("codex-rule") || (endOfOptions !== -1 && endOfOptions < printIndex)) {
       die("Usage: codex-collab config codex-rule --print");
     }
     process.stdout.write(expectedCodexRules());

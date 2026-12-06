@@ -498,6 +498,25 @@ describe("CLI config codex-rule --print", () => {
     expect(run("config", "codex-rule", "--print", "--")).toEqual(expected);
   });
 
+  it("also accepts --print before the config key", () => {
+    const expected = run("config", "codex-rule", "--print");
+    expect(expected.exitCode).toBe(0);
+    expect(run("config", "--print", "codex-rule")).toEqual(expected);
+  });
+
+  it("rejects --print combined with a setting change", () => {
+    const before = run("config", "codex-rule");
+    expect(before.exitCode).toBe(0);
+    for (const args of [["--print", "on"], ["on", "--print"], ["on", "--", "--print"]]) {
+      const result = run("config", "codex-rule", ...args);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("Usage: codex-collab config codex-rule --print");
+    }
+    expect(run("config", "codex-rule")).toEqual(before);
+    expect(existsSync(join(TEST_HOME, ".codex", "rules", "codex-collab.rules"))).toBe(false);
+  });
+
   it("rejects arguments after --", () => {
     for (const arg of ["extra", "--"]) {
       const result = run("config", "codex-rule", "--print", "--", arg);
