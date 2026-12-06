@@ -45,31 +45,33 @@ import { die, parseOptions, requireConsent } from "./shared";
 // ---------------------------------------------------------------------------
 
 export async function handleSkill(args: string[]): Promise<void> {
-  const { positional, options } = parseOptions(args);
+  const renderUsage = "Usage: codex-collab skill render --claude|--codex";
+  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]`;
+  const { positional, options } = parseOptions(args, { usage });
   const sub = positional[0];
+
+  if (sub === "render") {
+    if (positional.length !== 1 || args.length !== 2 || options.claude === options.codex) {
+      die(`Choose exactly one skill to render.\n${renderUsage}`);
+    }
+    process.stdout.write(options.codex ? expectedCodexSkillMd() : expectedSkillMd());
+    return;
+  }
 
   // Exactly one positional: a trailing token here is a mistake worth failing
   // on — notably `--yes=false`, which parseOptions expands into `--yes` (set!)
   // plus a stray "false" positional; silently ignoring it would treat an
   // explicitly withheld consent as granted.
   if (positional.length > 1) {
-    die(`Unexpected argument: ${positional[1]}\nUsage: codex-collab skill <sync|render> [--codex] [--yes]`);
-  }
-
-  // render: print the SKILL.md this binary generates (embedded source +
-  // current template table), or with --codex the Codex-side skill. Pure
-  // output — the installers pipe it to a file.
-  if (sub === "render") {
-    process.stdout.write(options.rules ? expectedCodexRules() : options.codex ? expectedCodexSkillMd() : expectedSkillMd());
-    return;
+    die(`Unexpected argument: ${positional[1]}\n${usage}`);
   }
 
   if (sub !== "sync") {
-    die(`Unknown skill subcommand: ${sub ?? "(none)"}\nUsage: codex-collab skill <sync|render> [--codex] [--yes]`);
+    die(`Unknown skill subcommand: ${sub ?? "(none)"}\n${usage}`);
   }
 
-  if (options.codex || options.rules) {
-    die("--codex and --rules apply to `skill render`; `skill sync` covers every file codex-collab installs.");
+  if (options.codex || options.claude) {
+    die("--claude and --codex apply to `skill render`; `skill sync` covers every file codex-collab installs.");
   }
   const dir = skillInstallDir();
   if (!existsSync(dir)) {

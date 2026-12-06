@@ -275,6 +275,8 @@ Commands:
   progress <id>           Show recent activity for thread
   peek <id>               Show recent conversation slice from server
   config [key] [value]    Show or set persistent defaults
+  config codex-rule --print
+                          Print the opt-in Codex exec-policy rule without enabling it
   models [--claude]       List available Codex models (--claude: the Claude
                           models and efforts a session 'send' starts can
                           run on)
@@ -300,10 +302,8 @@ Commands:
                           Claude's SKILL.md and the Codex-side one — shows
                           the diffs and asks before writing (--yes: apply
                           without prompting)
-  skill render [--codex|--rules]
-                          Print the generated SKILL.md to stdout (--codex:
-                          the Codex-side skill; --rules: the opt-in Codex
-                          exec-policy rule); used by the installers
+  skill render --claude|--codex
+                          Print the generated SKILL.md for Claude or Codex
   update                  Check GitHub for a newer release and show its
                           changelog; with consent (prompt or --yes) download,
                           build, and reinstall (--check: report only;
@@ -483,7 +483,6 @@ const BOOLEAN_FLAGS = new Set([
   "--new",
   "--fresh",
   "--codex",
-  "--rules",
   "--claude",
   "--skip",
 ]);

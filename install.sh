@@ -67,7 +67,7 @@ generate_skill_md() {
   # installed SKILL.md before bun even runs, so a render failure (set -e)
   # would leave a dev install with an empty file and the old one gone.
   out_tmp=$(mktemp)
-  bun "$entry" skill render > "$out_tmp"
+  bun "$entry" skill render --claude > "$out_tmp"
   # Remove old file/symlink so a stale symlink is never written through.
   rm -f "$out"
   mv "$out_tmp" "$out"
@@ -96,7 +96,7 @@ offer_or_refresh_codex_rule() {
   case "$setting" in
     *": on")
       out_tmp="$(mktemp)"
-      bun "$entry" skill render --rules > "$out_tmp"
+      bun "$entry" config codex-rule --print > "$out_tmp"
       mkdir -p "$(dirname "$CODEX_RULES_FILE")"
       mv "$out_tmp" "$CODEX_RULES_FILE"
       echo "Refreshed Codex rule at $CODEX_RULES_FILE (config codex-rule is on: Codex runs \`send\` and \`peers stop\` without asking)"

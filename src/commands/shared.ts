@@ -141,11 +141,9 @@ export interface Options {
   name: string | null;
   /** peers: every workspace, not only this one (also lifts `threads`' limit). */
   all: boolean;
-  /** skill render: the Codex-side skill instead of Claude's. */
+  /** skill render: the Codex-side skill. */
   codex: boolean;
-  /** skill render: the opt-in Codex exec-policy rule. */
-  rules: boolean;
-  /** models: the Claude models a started session can run on, not Codex's. */
+  /** skill render: the Claude-side skill; models: the Claude models a started session can run on. */
   claude: boolean;
   timeout: number;
   limit: number;
@@ -351,7 +349,6 @@ export function defaultOptions(): Options {
     newSession: false,
     all: false,
     codex: false,
-    rules: false,
     claude: false,
     timeout: config.defaultTimeout,
     limit: config.threadsListLimit,
@@ -385,11 +382,11 @@ function hasFlagValue(argv: string[], i: number): boolean {
   return !(next.length > 1 && next.startsWith("-") && !/^-\d/.test(next));
 }
 
-function unknownOption(arg: string): never {
-  die(`Unknown option: ${arg}\nRun codex-collab --help for usage`);
+function unknownOption(arg: string, usage = "Run codex-collab --help for usage"): never {
+  die(`Unknown option: ${arg}\n${usage}`);
 }
 
-export function parseOptions(args: string[], { allowResume = true } = {}): { positional: string[]; options: Options } {
+export function parseOptions(args: string[], { allowResume = true, usage }: { allowResume?: boolean; usage?: string } = {}): { positional: string[]; options: Options } {
   const options = defaultOptions();
   const positional: string[] = [];
 
@@ -632,8 +629,6 @@ export function parseOptions(args: string[], { allowResume = true } = {}): { pos
       options.name = argv[++i];
     } else if (arg === "--codex") {
       options.codex = true;
-    } else if (arg === "--rules") {
-      options.rules = true;
     } else if (arg === "--claude") {
       options.claude = true;
     } else if (arg === "--yes") {
@@ -644,7 +639,7 @@ export function parseOptions(args: string[], { allowResume = true } = {}): { pos
       options.skip = true;
     } else if (arg !== "-" && arg.startsWith("-")) {
       // Bare "-" is a positional by Unix convention (`run -` = prompt on stdin).
-      unknownOption(arg);
+      unknownOption(arg, usage);
     } else {
       positional.push(arg);
     }
