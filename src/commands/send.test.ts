@@ -1,34 +1,40 @@
 // src/commands/send.test.ts — `send` and `peers` against a fake Claude Code session
 //
-// The fake session is a unix socket served by this test process, registered
-// (under this process's pid) in an isolated registry; the CLI runs as a
+// The fake session is a local endpoint served by this test process, registered
+// under a holder's pid in an isolated registry; the CLI runs as a
 // subprocess against an isolated HOME, so its task records, and its
 // receiver's transient registration and socket, never touch the real ones.
 // The reply leg is exercised for real: the fake connects back to the address
 // the receiver advertised.
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test as bunTest, type TestOptions } from "bun:test";
+import { spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { spawnedSessionName } from "../claude-sessions";
+import { basename, delimiter, dirname, join } from "node:path";
+import { markSpawnedSessionStopped, readSpawnedSessions, spawnedSessionName } from "../claude-sessions";
+import { resolveWorkspaceDir, workspaceKey } from "../config";
 import { choiceNotAppliedNote, composeMessage, nextExpiryLook, senderName, splitTarget, sweepDeadReceivers, watchForBlocked, watchForLost, watchForStalledTurn } from "./send";
 import { formatSessions, unverifiedNotice, whereItLives } from "./peers";
-import { channelName, writeMessage } from "../claude-channel";
+import { channelName, hostIdentity, hostLogFile, messageIdsSince, readHostClaim, readHostState, readMessage, writeMessage } from "../claude-channel";
 import { createRun, registerThread } from "../threads";
 import type { RunRecord } from "../types";
 import { hookCommand, installCodexHooks, noteHookRan } from "../codex-hooks";
-import type { TaskRecord } from "../claude-tasks";
-import { buildRegistryEntry, procStartOf, workspaceSuffix } from "../claude-registry";
+import { listTasks, loadTask, taskLogFile, updateTask, type TaskRecord } from "../claude-tasks";
+import { buildRegistryEntry, matchesPeerAuth, newPeerToken, peerAuthFrame, procStartOf, removePeerEntry, spawnRegistryHolder, workspaceSuffix, writePeerEntry } from "../claude-registry";
 import { buildEnvelope, parseEnvelope } from "../claude-envelope";
 import { codexThreadId, insideCodexSandbox } from "../codex-session";
 import { replyComesByItself } from "./task-outcome";
+import { isLocalWindowsPipe, localAddress, localSocketAcceptsConnections } from "../local-ipc";
+import { replaceFileSync } from "../atomic-replace";
 
-const CLI = join(import.meta.dir, "..", "cli.ts");
+const installedCli = join(import.meta.dir, "..", "cli.ts");
 const TEST_HOME = mkdtempSync(join(tmpdir(), "codex-collab-send-home-"));
+const onWindows = process.platform === "win32";
+const CLI = onWindows ? join(TEST_HOME, "cli.ts") : installedCli;
+const proxyDir = join(TEST_HOME, "codex-proxy");
 const REGISTRY = join(TEST_HOME, "sessions");
 const JOBS = join(TEST_HOME, "jobs");
 const WS = join(TEST_HOME, "ws");
@@ -39,10 +45,40 @@ const WS = join(TEST_HOME, "ws");
 let THREAD = randomUUID();
 /** Where the hook notes that Codex ran it in a thread, under this HOME. */
 const HOOK_RUNS = join(TEST_HOME, ".codex-collab", "hook-runs");
+const DROP_LOG = join(TEST_HOME, "pipe-drop.log");
 
-// Unix sockets, sleep, ps and sh fakes: none of it exists on Windows, where
-// codex-collab does not support the messaging `send` rides on there anyway.
-const describeUnix = process.platform === "win32" ? describe.skip : describe;
+type FixtureTrace = {
+  startedAt: number;
+  home?: string;
+  commands: Array<{ command: string; result: () => CliRun }>;
+  replyErrors: string[];
+  pipeSteps: string[];
+  interrupt?: { pid: number; requestedAt: number };
+};
+let fixtureTrace: FixtureTrace | undefined;
+
+function withFixtureEvidence(register: typeof bunTest) {
+  return (name: string, fn: () => void | Promise<unknown>, options?: number | TestOptions) => register(name, async () => {
+    const trace: FixtureTrace = { startedAt: Date.now(), commands: [], replyErrors: [], pipeSteps: [] };
+    fixtureTrace = trace;
+    try {
+      await fn();
+    } catch (error) {
+      try { console.error(fixtureEvidence(name, trace)); } catch (diagnosticError) {
+        console.error(`Could not read Windows fixture evidence for ${name}:`, diagnosticError);
+      }
+      throw error;
+    } finally {
+      if (fixtureTrace === trace) fixtureTrace = undefined;
+    }
+  }, options);
+}
+
+const test = onWindows ? Object.assign(withFixtureEvidence(bunTest), {
+  skipIf: (condition: boolean) => withFixtureEvidence(bunTest.skipIf(condition)),
+}) : bunTest;
+
+const fixturePath = (bin: string) => [bin, process.env.PATH ?? ""].join(delimiter);
 // Each case spawns the CLI; the reaper cases also wait out a linger.
 setDefaultTimeout(30_000);
 
@@ -51,7 +87,8 @@ interface FakeSession {
   socketPath: string;
   received: Array<{ fromName: string; replyPath: string; text: string }>;
   reply: ((text: string) => string | null) | null;
-  server: ReturnType<typeof Bun.listen>;
+  server: { stop(force?: boolean): void };
+  token?: string;
   entryPath: string;
   stop(): void;
 }
@@ -61,70 +98,71 @@ let n = 0;
 
 /** A fake Claude session: registered, listening, replying (unless told not
  *  to) by connecting back to the sender's advertised address. */
-function startFake(name: string, opts: { reply?: ((text: string) => string | null) | null; cwd?: string; status?: string; kind?: string } = {}): FakeSession {
-  const socketPath = join(tmpdir(), `cc-fake-${process.pid}-${++n}.sock`);
-  try { unlinkSync(socketPath); } catch { /* none */ }
+function startFake(name: string, opts: { reply?: ((text: string) => string | null) | null; cwd?: string; status?: string; kind?: string; registry?: string } = {}): FakeSession {
+  const socketPath = onWindows
+    ? `\\\\.\\pipe\\LOCAL\\claude-test-${randomUUID()}`
+    : join(tmpdir(), `cc-fake-${process.pid}-${++n}.sock`);
   const fake: FakeSession = {
     name,
     socketPath,
     received: [],
     reply: opts.reply === undefined ? (t) => `pong: ${t.split("\n")[0]}` : opts.reply,
-    server: null as unknown as ReturnType<typeof Bun.listen>,
-    entryPath: join(REGISTRY, `${process.pid}.json`),
+    server: { stop() {} },
+    token: newPeerToken(),
+    entryPath: join(opts.registry ?? REGISTRY, `${process.pid}.json`),
     stop() {
       try { this.server.stop(true); } catch { /* stopped */ }
       try { unlinkSync(socketPath); } catch { /* gone */ }
-      try { unlinkSync(this.entryPath); } catch { /* gone */ }
+      removePeerEntry(this.entryPath, socketPath);
     },
   };
-  let buffer = "";
-  fake.server = Bun.listen({
-    unix: socketPath,
-    socket: {
-      data(_sock, chunk) {
-        buffer += chunk.toString();
-        let idx: number;
-        while ((idx = buffer.indexOf("\n")) !== -1) {
-          const line = buffer.slice(0, idx);
-          buffer = buffer.slice(idx + 1);
-          const msg = parseEnvelope(line);
-          if (!msg) continue;
-          fake.received.push({ fromName: msg.fromName, replyPath: msg.replyPath, text: msg.text });
-          const answer = fake.reply ? fake.reply(msg.text) : null;
-          if (answer !== null) {
-            const out = Bun.connect({
-              unix: msg.replyPath,
-              socket: {
-                open(s) {
-                  s.write(buildEnvelope({ text: answer, ourSocketPath: socketPath, ourName: name, mode: "prompting" }));
-                  s.end();
-                },
-                data() {},
-                error() {},
-              },
-            });
-            void out;
-          }
+  const sockets = new Set<Socket>();
+  const server = createServer(socket => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    socket.setEncoding("utf8");
+    let buffer = "";
+    let authorized = fake.token === undefined;
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        if (!authorized) {
+          if (!matchesPeerAuth(line, fake.token!)) { socket.destroy(); return; }
+          authorized = true;
+          continue;
         }
-      },
-      open() {},
-      error() {},
-    },
+        const msg = parseEnvelope(line);
+        if (!msg) continue;
+        fake.received.push({ fromName: msg.fromName, replyPath: msg.replyPath, text: msg.text });
+        const answer = fake.reply?.(msg.text);
+        if (answer != null) speak(fake, msg.replyPath, answer);
+      }
+    });
   });
-  fakes.push(fake);
+  server.listen(socketPath);
+  fake.server = { stop(force) {
+    if (force) for (const socket of sockets) socket.destroy();
+    server.close();
+  } };
+  if (opts.registry === undefined) fakes.push(fake);
   return fake;
 }
 
 /** Register `fake` under a live process of its own (a sleeper), so several
  *  fakes can coexist with filename === pid. */
 function registerFake(fake: FakeSession, opts: { cwd?: string; status?: string; kind?: string; sessionId?: string; jobId?: string } = {}): ReturnType<typeof spawn> {
-  const sleeper = spawn("sleep", ["300"], { stdio: "ignore" });
-  sleepers.push(sleeper);
+  const sleeper = spawnRegistryHolder();
+  const registry = fake.entryPath ? dirname(fake.entryPath) : REGISTRY;
+  if (registry === REGISTRY) sleepers.push(sleeper);
   const pid = sleeper.pid!;
   // ps needs a moment before it reports the child.
   const start = procStartOf(pid);
-  fake.entryPath = join(REGISTRY, `${pid}.json`);
-  writeFileSync(fake.entryPath, JSON.stringify({
+  fake.entryPath = join(registry, `${pid}.json`);
+  writePeerEntry(fake.entryPath, {
     ...buildRegistryEntry({
       pid,
       cwd: opts.cwd ?? WS,
@@ -137,7 +175,7 @@ function registerFake(fake: FakeSession, opts: { cwd?: string; status?: string; 
     status: opts.status ?? "idle",
     kind: opts.kind ?? "interactive",
     ...(opts.jobId ? { jobId: opts.jobId } : {}),
-  }));
+  }, fake.token);
   return sleeper;
 }
 
@@ -148,6 +186,10 @@ const sleepers: ReturnType<typeof spawn>[] = [];
 function cliEnv(extra: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined) env[k] = v;
+  if (onWindows) {
+    env.USERPROFILE = TEST_HOME;
+    for (const key of Object.keys(env)) if (/^path$/i.test(key)) delete env[key];
+  }
   delete env.CODEX_SANDBOX;
   delete env.CODEX_SANDBOX_NETWORK_DISABLED;
   // Fast polls: a receiver left waiting by one test sees its session gone,
@@ -160,13 +202,37 @@ function cliEnv(extra: Record<string, string>): Record<string, string> {
   // A thread's mailbox is looked at often, and its channel host looks for
   // its sessions often: one a test leaves behind goes within a second of
   // that test's cleanup.
-  return { ...env, HOME: TEST_HOME, CODEX_HOME: join(TEST_HOME, ".codex"), CODEX_COLLAB_CLAUDE_CONFIG: join(TEST_HOME, ".claude.json"), CODEX_COLLAB_SESSIONS_DIR: REGISTRY, CODEX_COLLAB_JOBS_DIR: JOBS, CODEX_COLLAB_NO_UPDATE_CHECK: "1", CODEX_COLLAB_REAP_POLL_MS: "500", CODEX_COLLAB_LOST_POLL_MS: "100", CODEX_COLLAB_TASK_POLL_MS: "50", CODEX_COLLAB_RESTART_GRACE_MS: "1500", CODEX_COLLAB_CONTINUE_GRACE_MS: "1500", CODEX_COLLAB_INBOX_POLL_MS: "50", CODEX_COLLAB_CHANNEL_CHECK_MS: "300", CODEX_THREAD_ID: THREAD, ...extra };
+  return { ...env, HOME: TEST_HOME, CODEX_HOME: join(TEST_HOME, ".codex"), CODEX_COLLAB_CLAUDE_CONFIG: join(TEST_HOME, ".claude.json"), CODEX_COLLAB_SESSIONS_DIR: REGISTRY, CODEX_COLLAB_JOBS_DIR: JOBS, CODEX_COLLAB_NO_UPDATE_CHECK: "1", CODEX_COLLAB_REAP_POLL_MS: "500", CODEX_COLLAB_LOST_POLL_MS: "100", CODEX_COLLAB_TASK_POLL_MS: "50", CODEX_COLLAB_RESTART_GRACE_MS: "1500", CODEX_COLLAB_CONTINUE_GRACE_MS: "1500", CODEX_COLLAB_INBOX_POLL_MS: "50", CODEX_COLLAB_CHANNEL_CHECK_MS: "300", CODEX_THREAD_ID: THREAD, ...extra,
+    ...(onWindows ? { PATH: [proxyDir, extra.PATH ?? process.env.PATH ?? ""].join(delimiter) } : {}) };
 }
 
 /** Speak to a sender's advertised reply address as `fake`. */
-function speak(fake: FakeSession, replyPath: string, text: string): void {
+function speak(fake: FakeSession, replyPath: string, text: string, trace = fixtureTrace): void {
   const line = buildEnvelope({ text, ourSocketPath: fake.socketPath, ourName: fake.name, mode: "prompting" });
-  Bun.connect({ unix: replyPath, socket: { open(s) { s.write(line); s.end(); }, data() {}, error() {} } });
+  sendFixtureEnvelope(replyPath, line, dirname(fake.entryPath), trace);
+}
+
+function fixtureAuthFrame(path: string, registry = REGISTRY): string {
+  const previous = process.env.CODEX_COLLAB_SESSIONS_DIR;
+  try {
+    process.env.CODEX_COLLAB_SESSIONS_DIR = registry;
+    return peerAuthFrame(path);
+  } finally {
+    if (previous === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR;
+    else process.env.CODEX_COLLAB_SESSIONS_DIR = previous;
+  }
+}
+
+function endpointExists(path: string): boolean | Promise<boolean> {
+  return isLocalWindowsPipe(path) ? localSocketAcceptsConnections(path) : existsSync(path);
+}
+
+function sendFixtureEnvelope(path: string, line: string, registry = REGISTRY, trace = fixtureTrace): void {
+  const payload = fixtureAuthFrame(path, registry) + line;
+  const socket = connect({ path }, () => socket.end(payload));
+  socket.on("error", (error: NodeJS.ErrnoException) => {
+    trace?.replyErrors.push(`${new Date().toISOString()} ${path}: ${error.message}`);
+  });
 }
 
 /** Wait until a fake session has taken in `n` messages. A `send` returns
@@ -177,9 +243,9 @@ async function got(fake: FakeSession, n = 1): Promise<void> {
   await waitFor(() => fake.received.length >= n, 10_000);
 }
 
-async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
+async function waitFor(cond: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
   const until = Date.now() + ms;
-  while (!cond()) {
+  while (!(await cond())) {
     if (Date.now() > until) throw new Error("waitFor: condition not met");
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -189,9 +255,13 @@ interface CliRun { stdout: string; stderr: string; code: number }
 
 /** Start the CLI and keep watching it: `stdout()` is what it printed so far. */
 function runCliLive(args: string[], env: Record<string, string> = {}, input?: string): { child: ReturnType<typeof spawn>; stdout: () => string; done: Promise<CliRun> } {
-  const child = spawn("bun", ["run", CLI, ...args], {
-    cwd: WS,
-    env: cliEnv(env),
+  return spawnCli(args, WS, cliEnv(env), input);
+}
+
+function spawnCli(args: string[], cwd: string, env: Record<string, string>, input?: string, { entry = CLI, timeout = 25_000, trace = fixtureTrace }: { entry?: string; timeout?: number | null; trace?: FixtureTrace } = {}) {
+  const child = spawn(process.execPath, ["run", entry, ...args], {
+    cwd,
+    env,
     stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
   });
   let stdout = "";
@@ -199,9 +269,13 @@ function runCliLive(args: string[], env: Record<string, string> = {}, input?: st
   child.stdout!.on("data", (d) => { stdout += d.toString(); });
   child.stderr!.on("data", (d) => { stderr += d.toString(); });
   if (input !== undefined) child.stdin!.end(input);
-  const timer = setTimeout(() => child.kill("SIGKILL"), 25_000);
+  const timer = timeout === null ? undefined : setTimeout(() => child.kill("SIGKILL"), timeout);
   const done = new Promise<CliRun>((resolve) => {
     child.on("close", (code, signal) => { clearTimeout(timer); resolve({ stdout, stderr, code: code ?? (signal ? 128 : -1) }); });
+  });
+  trace?.commands.push({
+    command: `${args[0]} (pid ${child.pid ?? "not started"})`,
+    result: () => ({ stdout, stderr, code: child.exitCode ?? (child.signalCode ? 128 : -1) }),
   });
   return { child, stdout: () => stdout, done };
 }
@@ -209,19 +283,24 @@ function runCliLive(args: string[], env: Record<string, string> = {}, input?: st
 /** The CLI, run from `cwd` with exactly `env`, without blocking this
  *  process: it serves the fake sessions a send delivers to. */
 function runCliIn(args: string[], cwd: string, env: Record<string, string>): Promise<CliRun> {
-  const child = spawn("bun", ["run", CLI, ...args], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  let stdout = "";
-  let stderr = "";
-  child.stdout!.on("data", (d) => { stdout += d.toString(); });
-  child.stderr!.on("data", (d) => { stderr += d.toString(); });
-  const timer = setTimeout(() => child.kill("SIGKILL"), 25_000);
-  return new Promise((resolve) => {
-    child.on("close", (code, signal) => { clearTimeout(timer); resolve({ stdout, stderr, code: code ?? (signal ? 128 : -1) }); });
-  });
+  return spawnCli(args, cwd, env).done;
 }
 
 function runCli(args: string[], env: Record<string, string> = {}, input?: string): Promise<CliRun> {
   return runCliLive(args, env, input).done;
+}
+
+function runCliSync(args: string[], options: SpawnSyncOptionsWithStringEncoding) {
+  const result = spawnSync(process.execPath, ["run", CLI, ...args], options);
+  fixtureTrace?.commands.push({
+    command: `${args[0]} (pid ${result.pid || "not started"})`,
+    result: () => ({
+      stdout: result.stdout ?? "",
+      stderr: result.stderr || result.error?.message || "",
+      code: result.status ?? (result.signal ? 128 : -1),
+    }),
+  });
+  return result;
 }
 
 function writeConfig(cfg: Record<string, unknown>): void {
@@ -234,7 +313,29 @@ function removeConfig(): void {
 }
 
 /** Our hooks as `config codex-hook on` writes them, for a stand-in install. */
-const HOOK_COMMAND = hookCommand("/opt/bun", "/home/u/.local/bin/codex-collab");
+const HOOK_COMMAND = onWindows ? hookCommand(process.execPath, CLI) : hookCommand("/opt/bun", "/home/u/.local/bin/codex-collab");
+
+function standInSharedServer(control: string, options: {
+  fetch: (req: Request, server: Bun.Server<undefined>) => Response;
+  websocket: Bun.WebSocketHandler<undefined>;
+}, proxy = proxyDir) {
+  const server = onWindows ? Bun.serve({ ...options, hostname: "127.0.0.1", port: 0 }) : Bun.serve({ ...options, unix: control });
+  if (onWindows) {
+    writeFileSync(control, "");
+    mkdirSync(proxy, { recursive: true });
+    writeFileSync(join(proxy, "codex.cmd"), `@echo off\r\n"${process.execPath}" "%~dp0proxy.cjs"\r\n`);
+    writeFileSync(join(proxy, "proxy.cjs"), `
+      const socket = require("node:net").connect(${server.port}, "127.0.0.1");
+      process.stdin.pipe(socket).pipe(process.stdout);
+    `);
+  }
+  return { stop(force?: boolean) {
+    server.stop(force);
+    if (onWindows) {
+      rmSync(control, { force: true });
+    }
+  } };
+}
 
 /** Codex runs the hooks in THREAD: they are on (with `cfg`), ours are in its
  *  hooks file, and the hook has run there with them — which also hands over
@@ -243,10 +344,68 @@ function hooksRunning(cfg: Record<string, unknown> = {}): () => void {
   const hooksFile = join(TEST_HOME, ".codex", "hooks.json");
   installCodexHooks(HOOK_COMMAND, hooksFile);
   writeConfig({ "codex-hook": "on", ...cfg });
-  spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+  runCliSync(["hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
   return () => {
     removeConfig();
     rmSync(hooksFile, { force: true });
+  };
+}
+
+function wakeFixture() {
+  const home = mkdtempSync(join(TEST_HOME, "wake-"));
+  const cwd = join(home, "ws");
+  const registry = join(home, "sessions");
+  const codex = join(home, ".codex");
+  const data = join(home, ".codex-collab");
+  const proxy = join(home, "codex-proxy");
+  const thread = randomUUID();
+  const trace = fixtureTrace;
+  if (trace) trace.home = home;
+  for (const dir of [cwd, registry, data]) mkdirSync(dir);
+  const env = cliEnv({
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: codex,
+    CODEX_THREAD_ID: thread,
+    CODEX_COLLAB_SESSIONS_DIR: registry,
+    CODEX_COLLAB_JOBS_DIR: join(home, "jobs"),
+    CODEX_COLLAB_CLAUDE_CONFIG: join(home, ".claude.json"),
+  });
+  if (onWindows) env.PATH = [proxy, env.PATH].join(delimiter);
+  const state = join(data, "workspaces", workspaceKey(cwd));
+  const hook = () => spawnCli(["hook"], cwd, env, JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: thread }), { timeout: null, trace }).done;
+  let fake: FakeSession | undefined;
+  let sleeper: ReturnType<typeof spawn> | undefined;
+  return {
+    home, cwd, codex, proxy, thread, state, hook,
+    async enableHooks() {
+      installCodexHooks(HOOK_COMMAND, join(codex, "hooks.json"));
+      writeFileSync(join(data, "config.json"), JSON.stringify({ "codex-hook": "on", "codex-wake": "on" }));
+      expect((await hook()).code).toBe(0);
+      expect(existsSync(join(data, "hook-runs", thread))).toBe(true);
+    },
+    start(name: string) {
+      fake = startFake(name, { reply: null, registry });
+      sleeper = registerFake(fake, { cwd });
+      return fake;
+    },
+    send(message: string, entry?: string) {
+      return spawnCli(["send", message, "--no-wait"], cwd, env, undefined, { entry, timeout: entry ? null : undefined, trace }).done;
+    },
+    speak(fake: FakeSession, text: string) {
+      speak(fake, fake.received[0].replyPath, text, trace);
+    },
+    inboxTexts() {
+      return messageIdsSince(state, thread).map(id => readMessage(state, thread, id)?.text);
+    },
+    stop() {
+      fake?.stop();
+      try { sleeper?.kill(); } catch { /* gone */ }
+      const host = readHostClaim(state);
+      if (host && hostIdentity(host) === "live") {
+        try { signalCli(host.pid); } catch { /* gone */ }
+      }
+    },
   };
 }
 
@@ -259,6 +418,10 @@ function hooksRunning(cfg: Record<string, unknown> = {}): () => void {
  *  confirming look finds the entry still live and signals the sleeper. */
 function writeFakeClaude(binDir: string, socketPath: string, sessionId = "s", opts: { stopDelaySec?: number; untrusted?: boolean; trustGate?: boolean } = {}): void {
   mkdirSync(binDir, { recursive: true });
+  if (onWindows) {
+    writeWindowsClaude(binDir, { ...opts, sessionId, socketPath, token: fakes.find(fake => fake.socketPath === socketPath)?.token });
+    return;
+  }
   writeFileSync(join(binDir, "claude"), `#!/bin/sh
 case "$1" in
   --bg)
@@ -303,6 +466,10 @@ function writeFakeClaudeNamed(binDir: string, sessions: Array<{ name: string; so
   // `sessionId` is all but the last character: each start gets one more, the
   // number of the start, as Claude Code gives a resumed session a new id.
   mkdirSync(binDir, { recursive: true });
+  if (onWindows) {
+    writeWindowsClaude(binDir, { sessions: sessions.map(session => ({ ...session, token: fakes.find(fake => fake.socketPath === session.socketPath)?.token })) });
+    return;
+  }
   writeFileSync(join(binDir, "claude"), `#!/bin/sh
 case "$1" in
   --bg)
@@ -331,25 +498,35 @@ esac
 `, { mode: 0o755 });
 }
 
+function writeWindowsClaude(binDir: string, options: Record<string, unknown>): void {
+  const exe = join(binDir, "claude.exe");
+  if (!existsSync(exe)) linkSync(join(TEST_HOME, "claude.exe"), exe);
+  writeFileSync(join(binDir, "fake-claude.json"), JSON.stringify(options));
+}
+
 /** End the fake session a spawn-path test started, and leave its record
  *  stopped at `when` — as if its reaper had stopped it then. */
 async function stopSpawnedAt(binDir: string, when: Date): Promise<void> {
   killFakeSleepers(binDir);
   for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
   await new Promise((r) => setTimeout(r, 900)); // its reaper sees it gone
+  markSpawnedRecordsStopped(when);
+}
+
+function markSpawnedRecordsStopped(when: Date): void {
   const root = join(TEST_HOME, ".codex-collab", "workspaces");
   for (const d of readdirSync(root)) {
-    const f = join(root, d, "spawned-claude.json");
-    if (!existsSync(f)) continue;
-    const records = JSON.parse(readFileSync(f, "utf-8")) as Array<Record<string, unknown>>;
-    writeFileSync(f, JSON.stringify(records.map((r) => ({ ...r, stoppedAt: when.toISOString() }))));
+    const stateDir = join(root, d);
+    for (const record of readSpawnedSessions(stateDir)) {
+      markSpawnedSessionStopped(stateDir, record.id, when);
+    }
   }
 }
 
 /** The reapers still running under the test HOME. Each keeps a log named
  *  for its session and its pid while it runs, and is taken for one only
  *  while that pid runs `reap-claude`. */
-function liveReapers(): number[] {
+function liveReapers(id?: string): number[] {
   const root = join(TEST_HOME, ".codex-collab", "workspaces");
   const pids: number[] = [];
   let dirs: string[] = [];
@@ -358,8 +535,13 @@ function liveReapers(): number[] {
     let names: string[] = [];
     try { names = readdirSync(join(root, d, "reapers")); } catch { continue; }
     for (const name of names) {
+      if (id && !name.startsWith(id + "-")) continue;
       const m = /-(\d+)\.log$/.exec(name);
       if (!m) continue;
+      if (onWindows) {
+        if (alive(Number(m[1]))) pids.push(Number(m[1]));
+        continue;
+      }
       const ps = spawnSync("ps", ["-p", m[1], "-o", "args="], { encoding: "utf-8" });
       if (ps.status === 0 && ps.stdout.includes("reap-claude")) pids.push(Number(m[1]));
     }
@@ -404,6 +586,57 @@ function taskIdOf(stdout: string): string {
   const m = /as task ([0-9a-f]{8})\./.exec(stdout);
   if (!m) throw new Error(`no task id in: ${stdout}`);
   return m[1];
+}
+
+function fixtureEvidence(name: string, trace: FixtureTrace): string {
+  const out = [`Windows fixture evidence: ${name}`];
+  const taskIds = new Set<string>();
+  for (const { command, result } of trace.commands.slice(-6)) {
+    const { stdout, stderr, code } = result();
+    for (const match of stdout.matchAll(/ as task ([0-9a-f]{8})\./g)) taskIds.add(match[1]);
+    out.push(`${command}, exit ${code}: stdout: ${stdout.trim().slice(-700) || "(empty)"}`,
+      `stderr: ${stderr.trim().slice(-1500) || "(empty)"}`);
+  }
+  const tail = (file: string, limit = 12) => {
+    try { return readFileSync(file, "utf-8").trim().split(/\r?\n/).slice(-limit).join("\n").slice(-2400) || "(empty)"; }
+    catch (error) { return `(${(error as NodeJS.ErrnoException).code ?? "unreadable"})`; }
+  };
+  if (trace.pipeSteps.length) out.push(...trace.pipeSteps, `pipe-drop.log: ${tail(DROP_LOG, 4)}`);
+  if (trace.interrupt) {
+    const { pid, requestedAt } = trace.interrupt;
+    const marker = join(TEST_HOME, `signal-${pid}`);
+    out.push(`${new Date(requestedAt).toISOString()} requested SIGINT for PID ${pid}`,
+      `interrupt marker at failure: ${tail(marker, 1)}`, `interrupt child trace: ${tail(marker + ".log", 4)}`);
+  }
+  if (trace.replyErrors.length) out.push("Fixture reply socket errors:", ...trace.replyErrors.slice(-8));
+
+  const root = join(trace.home ?? TEST_HOME, ".codex-collab", "workspaces");
+  const dirs = existsSync(root) ? readdirSync(root) : [];
+  const modified = (file: string) => {
+    try { return statSync(file).mtimeMs; } catch { return 0; }
+  };
+  const tasks = dirs.flatMap(dir => {
+    const state = join(root, dir);
+    const tasksDir = join(state, "tasks");
+    if (!existsSync(tasksDir)) return [];
+    return readdirSync(tasksDir).flatMap(file => {
+      const id = /^([0-9a-f]{8})\.(?:json|log)$/.exec(file)?.[1];
+      if (!id) return [];
+      const time = modified(join(tasksDir, file));
+      return time >= trace.startedAt || taskIds.has(id) ? [{ id, state, time }] : [];
+    });
+  }).sort((a, b) => b.time - a.time);
+  const receivers = [...new Map(tasks.map(task => [task.id, task])).values()].slice(0, 4);
+  if (!receivers.length) out.push("receiver logs: (no task recorded during this test)");
+  for (const { id, state } of receivers) {
+    const record = loadTask(state, id);
+    out.push(`receiver ${id} (${record?.status ?? "no record"}): ${tail(taskLogFile(state, id))}`);
+  }
+  const hosts = dirs.map(dir => ({ dir, file: hostLogFile(join(root, dir)) }))
+    .sort((a, b) => modified(b.file) - modified(a.file)).slice(0, 2);
+  if (!hosts.length) out.push("host logs: (none)");
+  for (const { dir, file } of hosts) out.push(`host.log of ${dir}: ${tail(file)}`);
+  return out.join("\n");
 }
 
 /** What a channel host said it did, and the task it should have seen, for
@@ -487,6 +720,7 @@ function hostState(): { pid: number; control: string } | null {
 
 /** The pids of the reapers running for the session `id`. */
 function reapersOf(id: string): number[] {
+  if (onWindows) return liveReapers(id);
   const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
   // This run's own: every test's fake sessions have the same job ids, and
   // another run of these tests on the machine has reapers of its own. A reaper's
@@ -526,11 +760,94 @@ beforeEach(() => {
   THREAD = randomUUID();
 });
 
-beforeAll(() => {
+beforeAll(async () => {
   mkdirSync(REGISTRY, { recursive: true });
   mkdirSync(WS, { recursive: true });
   spawnSync("git", ["init", "-q", WS]);
+  if (onWindows) {
+    writeFileSync(CLI, `
+      import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+      import { Server, Socket } from "node:net";
+      const root = ${JSON.stringify(TEST_HOME)};
+      const signal = root + "/signal-" + process.pid;
+      const drop = root + "/drop-" + process.pid;
+      const pause = process.argv[2] === "recv-task"
+        ? root + "/pause-" + process.pid + "-" + process.argv[3]
+        : null;
+      const listeners = new Map();
+      if (process.argv[2] === "recv-task" && process.env.TEST_STALL_DELIVERY) {
+        const write = Socket.prototype.write;
+        Socket.prototype.write = function (data, callback, ...rest) {
+          if (typeof data === "string" && data.includes(process.env.TEST_STALL_DELIVERY) && typeof callback === "function") {
+            return write.call(this, data, error => {
+              if (error) callback(error);
+            });
+          }
+          return write.call(this, data, callback, ...rest);
+        };
+      }
+      if (process.argv[2] === "channel-host") {
+        const listen = Server.prototype.listen;
+        Server.prototype.listen = function (address, ...rest) {
+          if (typeof address === "string") listeners.set(address, this);
+          return listen.call(this, address, ...rest);
+        };
+      }
+      const watcher = setInterval(() => {
+        if (pause && existsSync(pause)) {
+          unlinkSync(pause);
+          writeFileSync(pause + ".ready", "");
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+        }
+        if (existsSync(signal)) {
+          const name = readFileSync(signal, "utf8");
+          unlinkSync(signal);
+          if (process.argv[2] === "send") {
+            try {
+              appendFileSync(signal + ".log", new Date().toISOString() + " marker read: " +
+                JSON.stringify(name) + ", listeners: " + process.listenerCount(name) + "\\n");
+            } catch {}
+          }
+          process.emit(name);
+        }
+        if (existsSync(drop)) {
+          const address = readFileSync(drop, "utf8");
+          unlinkSync(drop);
+          const listener = listeners.get(address);
+          listener?.close();
+          try { appendFileSync(${JSON.stringify(DROP_LOG)}, new Date().toISOString() + " host " + process.pid + " consumed drop: " + address + " (listener found: " + Boolean(listener) + ")\\n"); } catch {}
+        }
+      }, 20);
+      watcher.unref();
+      await import(${JSON.stringify(installedCli)});
+    `);
+    const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe" });
+    const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
+    if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
+  }
 });
+
+// Windows kill terminates without dispatching the CLI's signal handler.
+function signalCli(pid: number, signal: "SIGTERM" | "SIGINT" = "SIGTERM"): void {
+  if (onWindows) {
+    if (signal === "SIGINT" && fixtureTrace) fixtureTrace.interrupt = { pid, requestedAt: Date.now() };
+    const marker = join(TEST_HOME, `signal-${pid}`);
+    const tmp = marker + ".tmp";
+    writeFileSync(tmp, signal);
+    replaceFileSync(tmp, marker);
+  } else process.kill(pid, signal);
+}
+
+async function pauseReceiver(pid: number, taskId: string): Promise<void> {
+  if (!onWindows) {
+    process.kill(pid, "SIGSTOP");
+    return;
+  }
+  const request = join(TEST_HOME, `pause-${pid}-${taskId}`);
+  writeFileSync(request, "");
+  await waitFor(() => existsSync(request + ".ready"));
+  expect(existsSync(request)).toBe(false);
+}
 
 afterEach(() => {
   for (const f of fakes) f.stop();
@@ -547,14 +864,30 @@ afterAll(async () => {
   // Every host these tests started has gone by itself once its sessions did
   // (the case below says so); one still running here is stopped, so that no
   // run leaves a process behind whatever failed.
-  for (const pid of hostsRunning()) { try { process.kill(pid, "SIGTERM"); } catch { /* gone */ } }
-  await waitFor(() => hostsRunning().length === 0, 5000).catch(() => {});
-  rmSync(TEST_HOME, { recursive: true, force: true });
+  const hosts = hostsRunning();
+  for (const pid of hosts) { try { signalCli(pid); } catch { /* gone */ } }
+  await waitFor(() => hosts.every(pid => !alive(pid)), 5000).catch(() => {});
+  if (onWindows) {
+    // A reaper's working directory keeps the fixture open until it exits.
+    await settleSpawnState();
+  }
+  rmSync(TEST_HOME, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 
 /** The channel hosts running for this run's workspaces: their command line
  *  names the folder, which is under this run's HOME. */
 function hostsRunning(): number[] {
+  if (onWindows) {
+    const homes = [TEST_HOME, ...readdirSync(TEST_HOME).filter(name => name.startsWith("wake-")).map(name => join(TEST_HOME, name))];
+    return homes.flatMap(home => {
+      const root = join(home, ".codex-collab", "workspaces");
+      if (!existsSync(root)) return [];
+      return readdirSync(root).flatMap(dir => {
+        const claim = readHostClaim(join(root, dir));
+        return claim && hostIdentity(claim) === "live" ? [claim.pid] : [];
+      });
+    });
+  }
   const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
   const home = [TEST_HOME, realpathSync(TEST_HOME)];
   return table.split("\n")
@@ -574,7 +907,7 @@ function contacts(): Array<{ name: string; sessionId: string | null }> {
   return [];
 }
 
-describeUnix("send helpers", () => {
+describe("send helpers", () => {
   test("insideCodexSandbox reads Codex's markers", () => {
     expect(insideCodexSandbox({})).toBe(false);
     expect(insideCodexSandbox({ CODEX_SANDBOX: "seatbelt" })).toBe(true);
@@ -584,19 +917,19 @@ describeUnix("send helpers", () => {
 
   test("sweepDeadReceivers removes what a dead process left, but not a socket bound at its path since it was asked", async () => {
     // A temp root and registry of its own: a socket path has a ~104-byte ceiling.
-    const tmp = mkdtempSync("/tmp/ccs-");
+    const tmp = mkdtempSync(join(tmpdir(), "ccs-"));
     const saved = { sessions: process.env.CODEX_COLLAB_SESSIONS_DIR, tmp: process.env.TMPDIR };
     process.env.CODEX_COLLAB_SESSIONS_DIR = join(tmp, "sessions");
     process.env.TMPDIR = tmp;
     let server: ReturnType<typeof createServer> | null = null;
     try {
-      const root = join(tmp, `codex-collab-${process.getuid!()}`);
+      const root = join(tmp, `codex-collab-${process.getuid?.() ?? "u"}`);
       mkdirSync(join(tmp, "sessions"), { recursive: true });
       mkdirSync(root, { recursive: true });
-      const dead = spawnSync("true").pid!;
+      const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
       const leftBy = (name: string) => {
-        const socket = join(root, `thread-${name}.sock`);
-        writeFileSync(socket, "");
+        const socket = localAddress(root, `thread-${name}`);
+        if (!onWindows) writeFileSync(socket, "");
         const entry = join(tmp, "sessions", `${name}.json`);
         writeFileSync(entry, JSON.stringify({ pid: dead, messagingSocketPath: socket }));
         return { socket, entry };
@@ -608,15 +941,15 @@ describeUnix("send helpers", () => {
       const removed = await sweepDeadReceivers(async (socket) => {
         // A host starts while the sweep asks, and listens where the dead one did.
         if (socket === taken.socket) {
-          unlinkSync(socket);
+          if (!onWindows) unlinkSync(socket);
           server = createServer();
           await new Promise<void>((r) => server!.listen(socket, r));
         }
         return true;
       });
       expect(removed).toBe(2);
-      expect([existsSync(gone.entry), existsSync(gone.socket)]).toEqual([false, false]);
-      expect([existsSync(taken.entry), existsSync(taken.socket)]).toEqual([false, true]);
+      expect([existsSync(gone.entry), await endpointExists(gone.socket)]).toEqual([false, false]);
+      expect([existsSync(taken.entry), await endpointExists(taken.socket)]).toEqual([false, true]);
     } finally {
       (server as ReturnType<typeof createServer> | null)?.close();
       if (saved.sessions === undefined) delete process.env.CODEX_COLLAB_SESSIONS_DIR; else process.env.CODEX_COLLAB_SESSIONS_DIR = saved.sessions;
@@ -661,7 +994,7 @@ describeUnix("send helpers", () => {
   });
 });
 
-describeUnix("peers", () => {
+describe("peers", () => {
   test("formatSessions aligns columns and annotates spawned sessions", () => {
     const out = formatSessions([
       { pid: 1, name: "Explore", status: "idle", kind: "interactive", cwd: "/", entrypoint: "cli", tmux: null, socketPath: "/s", sessionId: null, procStart: null, verified: true, statusUpdatedAt: null, spawned: null },
@@ -752,7 +1085,7 @@ describeUnix("peers", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 600 });
     try {
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       // Nothing live yet, so this starts the session it will later stop.
       expect((await runCli(["send", "hello"], env)).code).toBe(0);
       const mine = startFake("the-users-own", { reply: () => "ok" });
@@ -790,7 +1123,7 @@ describeUnix("peers", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 600 });
     try {
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       const id = taskIdOf((await runCli(["send", "a long job", "--no-wait"], env)).stdout);
       const stopped = await runCli(["peers", "stop", spawnedSessionName(WS)], env);
       expect(stopped.code).toBe(0);
@@ -808,7 +1141,7 @@ describeUnix("peers", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 600 });
     try {
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       expect((await runCli(["send", "hello"], env)).code).toBe(0);
       // A new session id, as /clear gives one: the pid and its start time
       // still say it is the process started here.
@@ -833,7 +1166,7 @@ describeUnix("peers", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 600 });
     try {
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       expect((await runCli(["send", "hello"], env)).code).toBe(0);
       // Seen from another pid domain its process cannot be checked, so no
       // signal follows a `claude stop` that did nothing.
@@ -865,7 +1198,7 @@ describeUnix("peers", () => {
   });
 });
 
-describeUnix("a turn that ended on an error", () => {
+describe("a turn that ended on an error", () => {
   const sid = "55555555-5555-4555-8555-555555555555";
   const projects = join(TEST_HOME, "projects-watch");
   const transcript = (lines: string[]) => writeFileSync(join(projects, "-ws", `${sid}.jsonl`), lines.join("\n") + "\n");
@@ -891,7 +1224,7 @@ describeUnix("a turn that ended on an error", () => {
 
   /** A live registry entry for a sleeper, at whatever status. */
   const live = (status: string) => {
-    const sleeper = spawn("sleep", ["300"], { stdio: "ignore" });
+    const sleeper = spawnRegistryHolder();
     sleepers.push(sleeper);
     const pid = sleeper.pid!;
     writeFileSync(join(REGISTRY, `${pid}.json`), JSON.stringify({
@@ -928,7 +1261,7 @@ describeUnix("a turn that ended on an error", () => {
   });
 });
 
-describeUnix("send", () => {
+describe("send", () => {
   test("delivers to the only live session from the thread's address, prints its reply, and keeps the address while the session runs", async () => {
     const fake = startFake("fake-claude");
     registerFake(fake);
@@ -957,7 +1290,7 @@ describeUnix("send", () => {
     await waitFor(() => !alive(receiver));
     expect(existsSync(join(REGISTRY, `${receiver}.json`))).toBe(false);
     expect(addressEntries()).toHaveLength(1);
-    expect(existsSync(fake.received[0].replyPath)).toBe(true);
+    expect(await endpointExists(fake.received[0].replyPath)).toBe(true);
   });
 
   test("a reply that comes after send stopped waiting is kept: exit 3 says the task goes on, and task wait / result / status collect it", async () => {
@@ -1000,7 +1333,7 @@ describeUnix("send", () => {
     expect(result.stdout).toContain("  done, at last");
     // The thread's address, which the reply came to, is the thread's: it
     // stays while the session runs.
-    expect(existsSync(fake.received[0].replyPath)).toBe(true);
+    expect(await endpointExists(fake.received[0].replyPath)).toBe(true);
     const listed = await runCli(["tasks"]);
     expect(listed.stdout).toMatch(new RegExp(`${id} +replied +slow-claude .* take your time`));
     expect(JSON.parse((await runCli(["task", "status", id, "--json"])).stdout)).toEqual(expect.objectContaining({ id, status: "replied" }));
@@ -1152,10 +1485,10 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
     try {
-      expect((await runCli(["send", "hello"], { PATH: `${binDir}:${process.env.PATH}` })).code).toBe(0);
+      expect((await runCli(["send", "hello"], { PATH: fixturePath(binDir) })).code).toBe(0);
       await waitFor(() => reapersOf("cafe0001").length === 1, 10_000);
       const [reaper] = reapersOf("cafe0001");
-      process.kill(reaper, "SIGTERM");
+      signalCli(reaper);
       await waitFor(() => reapersOf("cafe0001").length === 0, 10_000);
       const logs = reaperLogs();
       expect(logs.map((f) => basename(f))).toEqual([`cafe0001-${reaper}.log`]);
@@ -1176,7 +1509,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 2 });
     try {
-      const r = await runCli(["send", "are you there?"], { PATH: `${binDir}:${process.env.PATH}` });
+      const r = await runCli(["send", "are you there?"], { PATH: fixturePath(binDir) });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("No Claude Code session is live in this workspace — starting one in the background…");
       expect(r.stdout).toContain(`Started ${fake.name} (a background Claude Code session on the user's Claude Code default model, high effort; it stops after 2s idle).`);
@@ -1206,7 +1539,7 @@ describeUnix("send", () => {
       expect(listed.stdout).toContain(`resumes ${fake.name}, stopped`);
       expect(listed.stdout).toContain("with its conversation so far (`--new` starts a new session instead)");
       // The next send picks the conversation up again instead of starting over.
-      const again = await runCli(["send", "still there?"], { PATH: `${binDir}:${process.env.PATH}` });
+      const again = await runCli(["send", "still there?"], { PATH: fixturePath(binDir) });
       expect(again.code).toBe(0);
       expect(again.stdout).toMatch(new RegExp(`No Claude Code session is live in this workspace — resuming ${fake.name.replace(/[()]/g, "\\$&")}, stopped \\S+ ago, with its conversation so far…`));
       expect(again.stdout).toContain(`Resumed ${fake.name} (its conversation so far is intact; on the user's Claude Code default model, high effort;`);
@@ -1228,7 +1561,7 @@ describeUnix("send", () => {
     // The user's default for started sessions; the flags outrank it.
     writeConfig({ linger: 60, "spawn-model": "haiku", "spawn-effort": "low" });
     try {
-      const r = await runCli(["send", "design question", "--model", "opus", "--effort", "high"], { PATH: `${binDir}:${process.env.PATH}` });
+      const r = await runCli(["send", "design question", "--model", "opus", "--effort", "high"], { PATH: fixturePath(binDir) });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain(`Started ${fake.name} (a background Claude Code session on opus, high effort; it stops after`);
       const args = readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
@@ -1236,7 +1569,7 @@ describeUnix("send", () => {
       expect(args[args.indexOf("--effort") + 1]).toBe("high");
       expect(spawnedRecords()).toContainEqual(expect.objectContaining({ model: "opus", effort: "high" }));
       // The session is live now: `peers` shows what it was asked for.
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       const lastArgs = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
       const bgs = () => readFileSync(join(binDir, "bg.log"), "utf-8");
       const entryOf = () => readdirSync(REGISTRY).map((f) => join(REGISTRY, f)).find((f) => {
@@ -1295,7 +1628,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60, "spawn-model": "haiku", "spawn-effort": "low" });
     try {
-      const r = await runCli(["send", "quick lookup"], { PATH: `${binDir}:${process.env.PATH}` });
+      const r = await runCli(["send", "quick lookup"], { PATH: fixturePath(binDir) });
       expect(r.code).toBe(0);
       expect(r.stdout).toContain("a background Claude Code session on haiku, low effort;");
       const args = readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
@@ -1312,7 +1645,7 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-spawn-effort");
     const fake = startFake(spawnedSessionName(WS), { reply: () => "ok" });
     writeFakeClaude(binDir, fake.socketPath);
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     const argsOf = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
     writeConfig({ linger: 60, "spawn-model": "opus", "spawn-effort": "auto" });
     try {
@@ -1340,7 +1673,7 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-spawn-untrusted");
     const fake = startFake(spawnedSessionName(WS), { reply: () => "ok" });
     writeFakeClaude(binDir, fake.socketPath);
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     writeConfig({ linger: 60 });
     try {
       // A session started while the folder was trusted, then stopped.
@@ -1354,9 +1687,10 @@ describeUnix("send", () => {
       expect(resume.stdout).toContain(`resuming ${fake.name}`);
       expect(resume.stdout).not.toContain("starting a new session instead");
       // The folder as it is on disk (on macOS, /var is /private/var).
-      const folder = realpathSync(WS);
+      const folder = resolveWorkspaceDir(WS);
       expect(resume.stderr).toContain(`Error: Claude Code will not start a session in ${folder}, because the folder is not trusted.`);
-      expect(resume.stderr).toContain(`Claude Code says: Workspace not trusted. Run \`claude\` in ${folder} once and accept the trust prompt, then retry.`);
+      const claudeCwd = onWindows ? join(folder) : folder;
+      expect(resume.stderr).toContain(`Claude Code says: Workspace not trusted. Run \`claude\` in ${claudeCwd} once and accept the trust prompt, then retry.`);
       expect(spawnedRecords()).toContainEqual(expect.objectContaining({ id: "cafe0001", stoppedAt: expect.any(String) }));
       // A new session is refused the same way, and says the same.
       const fresh = await runCli(["send", "three", "--fresh"], env);
@@ -1376,8 +1710,8 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-spawn-trust");
     const fake = startFake(spawnedSessionName(WS), { reply: () => "ok" });
     writeFakeClaude(binDir, fake.socketPath, "s", { trustGate: true });
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
-    const folder = realpathSync(WS);
+    const env = { PATH: fixturePath(binDir) };
+    const folder = resolveWorkspaceDir(WS);
     const codexConfig = join(TEST_HOME, ".codex", "config.toml");
     const claudeConfig = join(TEST_HOME, ".claude.json");
     mkdirSync(join(TEST_HOME, ".codex"), { recursive: true });
@@ -1413,7 +1747,7 @@ describeUnix("send", () => {
 
   test("config spawn-trust codex is refused when Codex runs it, and taken from the user's terminal", () => {
     removeConfig();
-    const run = (args: string[], env: Record<string, string>) => spawnSync("bun", ["run", CLI, ...args], { cwd: WS, env, encoding: "utf-8" });
+    const run = (args: string[], env: Record<string, string>) => runCliSync(args, { cwd: WS, env, encoding: "utf-8" });
     const underCodex = cliEnv({});
     const terminal = cliEnv({});
     delete terminal.CODEX_THREAD_ID;
@@ -1443,7 +1777,7 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-spawn-new");
     const own = startFake(spawnedSessionName(WS), { reply: () => "from codex-collab's own" });
     writeFakeClaude(binDir, own.socketPath);
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     const argsOf = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
     writeConfig({ linger: 60 });
     try {
@@ -1481,13 +1815,7 @@ describeUnix("send", () => {
         if (entry.name === own.name) unlinkSync(join(REGISTRY, f));
       }
       await new Promise((resolve) => setTimeout(resolve, 900)); // its reaper sees it gone
-      const root = join(TEST_HOME, ".codex-collab", "workspaces");
-      for (const d of readdirSync(root)) {
-        const f = join(root, d, "spawned-claude.json");
-        if (!existsSync(f)) continue;
-        const records = JSON.parse(readFileSync(f, "utf-8")) as Array<Record<string, unknown>>;
-        writeFileSync(f, JSON.stringify(records.map((rec) => ({ ...rec, stoppedAt: new Date().toISOString() }))));
-      }
+      markSpawnedRecordsStopped(new Date());
       const listed = await runCli(["peers"]);
       expect(listed.stdout).toContain("Stopped, each resumed with its conversation by a send that names it:");
       expect(listed.stdout).toMatch(new RegExp(`${own.name.replace(/[()]/g, "\\$&")}  stopped .* ago  ·  codex-collab send ${JSON.stringify(own.name).replace(/[()]/g, "\\$&")} "…"`));
@@ -1512,7 +1840,7 @@ describeUnix("send", () => {
       { name: main.name, socketPath: main.socketPath, sessionId: "00000000-0000-4000-8000-0000000000a" },
       { name: docs.name, socketPath: docs.socketPath, sessionId: "00000000-0000-4000-8000-0000000000d" },
     ]);
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     const starts = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
     writeConfig({ linger: 600 });
     try {
@@ -1665,7 +1993,7 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-label-clash");
     const fake = startFake(name, { reply: () => "ok" });
     writeFakeClaudeNamed(binDir, [{ name, socketPath: fake.socketPath, sessionId: "00000000-0000-4000-8000-0000000000c" }]);
-    const env = cliEnv({ PATH: `${binDir}:${process.env.PATH}` });
+    const env = cliEnv({ PATH: fixturePath(binDir) });
     try {
       expect((await runCliIn(["send", "--new", "--name", "docs", "hello"], ws, env)).stdout).toContain(`Started ${name}`);
       const second = await runCliIn(["send", "--new", "--name", "abc-docs", "hello"], ws, env);
@@ -1735,7 +2063,7 @@ describeUnix("send", () => {
     const binDir = join(TEST_HOME, "bin-spawn-fresh");
     const fake = startFake(spawnedSessionName(WS), { reply: () => "ok" });
     writeFakeClaude(binDir, fake.socketPath);
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     const argsOf = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
     const stopAt = (when: Date) => stopSpawnedAt(binDir, when);
     writeConfig({ linger: 60 });
@@ -1794,7 +2122,7 @@ describeUnix("send", () => {
     writeConfig({ linger: 60 });
     try {
       const started = Date.now();
-      const live = runCliLive(["send", "edit the file", "--model", "haiku", "--timeout", "60"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      const live = runCliLive(["send", "edit the file", "--model", "haiku", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       // What Claude Code reports for a session asking a question nobody is
       // attached to answer — as it does where auto mode is unavailable.
@@ -1995,52 +2323,68 @@ describeUnix("send", () => {
     }
   });
 
-  /** A task to a started session that asks the user a question through
-   *  Remote Control: `maxSec` is all the task's own time, `linger` the
-   *  session's. The question opens and is answered, and the reply comes, at
-   *  the given seconds after the task was created — without a CLI start in
-   *  between, which would blur the timing. Resolves with the task's outcome,
-   *  and its record as it stood just after the answer. */
+  /** An observed busy turn shows the receiver has armed its watches. */
   async function questionThenReply(name: string, o: { maxSec: number; linger: number; open: number; answer: number; reply: number | null; pollMs?: number }): Promise<{ outcome: string; afterAnswer: { createdAt: string; expiresAt: string }; endedSec: number }> {
     await settleSpawnState();
     const binDir = join(TEST_HOME, `bin-${name}`);
-    const fake = startFake(spawnedSessionName(WS), { reply: null });
+    const fake = startFake(spawnedSessionName(WS));
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: o.linger });
-    const env = { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: String(o.pollMs ?? 50), CODEX_COLLAB_TASK_MAX_WAIT_SEC: String(o.maxSec) };
+    const launchEnv = { PATH: fixturePath(binDir) };
+    const env = { ...launchEnv, CODEX_COLLAB_BUSY_POLL_MS: "20", CODEX_COLLAB_BLOCKED_POLL_MS: String(o.pollMs ?? 50), CODEX_COLLAB_TASK_MAX_WAIT_SEC: String(o.maxSec) };
     try {
+      const warm = await runCli(["send", "warm up the thread address"], launchEnv);
+      expect(warm.stdout).toContain("pong: warm up the thread address");
+      expect(taskRecord(taskIdOf(warm.stdout))?.senderName).toBe(channelName(WS, THREAD));
+      fake.received.length = 0;
+      fake.reply = null;
       // The task's own time is the longer of its maximum and the --timeout,
       // so the --timeout is kept below it.
-      const sent = await runCli(["send", "redo the title line", "--no-wait", "--timeout", "1"], env);
-      const id = / as task ([0-9a-f]{8})\./.exec(sent.stdout)![1];
-      const record = () => {
-        const ws = readdirSync(join(TEST_HOME, ".codex-collab", "workspaces")).find((d) => existsSync(join(TEST_HOME, ".codex-collab", "workspaces", d, "tasks", `${id}.json`)))!;
-        return JSON.parse(readFileSync(join(TEST_HOME, ".codex-collab", "workspaces", ws, "tasks", `${id}.json`), "utf-8"));
+      const message = "redo the title line";
+      const send = runCli(["send", message, "--no-wait", "--timeout", "1"], env);
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      let initial: { stateDir: string; task: TaskRecord } | undefined;
+      await waitFor(() => {
+        if (!existsSync(root)) return false;
+        for (const dir of readdirSync(root)) {
+          const stateDir = join(root, dir);
+          const task = listTasks(stateDir).find(task => task.threadId === THREAD && task.message === message && task.status === "running");
+          if (task) { initial = { stateDir, task }; return true; }
+        }
+        return false;
+      });
+      const { stateDir, task: { id, createdAt, expiresAt, joinedTurn, target } } = initial!;
+      expect(joinedTurn).toBe(false);
+      expect(Date.parse(expiresAt) - Date.parse(createdAt)).toBe(o.maxSec * 1000);
+      const setBusy = () => {
+        const file = join(REGISTRY, `${target.pid}.json`);
+        const entry = JSON.parse(readFileSync(file, "utf-8"));
+        writeFileSync(file, JSON.stringify({ ...entry, status: "busy", statusUpdatedAt: Date.now() }));
       };
-      const t0 = Date.parse(record().createdAt);
-      expect(Date.parse(record().expiresAt) - t0).toBe(o.maxSec * 1000);
+      bridged("cafe0001");
+      setBusy();
+      let armedAt: string | undefined;
+      await waitFor(() => !!(armedAt = loadTask(stateDir, id)?.busySeenAt));
+      const t0 = Date.parse(armedAt!);
       const at = async (sec: number) => {
         const wait = t0 + sec * 1000 - Date.now();
         if (wait < 0) throw new Error(`${name}: ${sec}s was already past when it came (${-wait}ms late)`);
         await new Promise((r) => setTimeout(r, wait));
       };
-      bridged("cafe0001");
       await at(o.open);
       atPrompt(fake.name, Date.now());
       await at(o.answer);
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
-        if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "busy", statusUpdatedAt: Date.now() }));
-      }
+      setBusy();
       await new Promise((r) => setTimeout(r, 300));
-      const afterAnswer = record();
+      const afterAnswer = loadTask(stateDir, id)!;
       if (o.reply !== null) {
+        await got(fake);
         await at(o.reply);
         speak(fake, fake.received[0].replyPath, "title line redone");
       }
+      expect(taskIdOf((await send).stdout)).toBe(id);
       const done = await runCli(["task", "wait", id, "--timeout", "20"], env);
-      return { outcome: /status: (\w+)/.exec(done.stdout)![1], afterAnswer, endedSec: (Date.now() - t0) / 1000 };
+      return { outcome: /status: (\w+)/.exec(done.stdout)![1], afterAnswer, endedSec: (Date.now() - Date.parse(createdAt)) / 1000 };
     } finally {
       removeConfig();
       killFakeSleepers(binDir);
@@ -2094,7 +2438,7 @@ describeUnix("send", () => {
     const fake = startFake(spawnedSessionName(WS), { reply: null });
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
-    const env = { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" };
+    const env = { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" };
     try {
       const live = runCliLive(["send", "redo the title line", "--timeout", "3"], env);
       await waitFor(() => fake.received.length === 1, 15_000);
@@ -2128,7 +2472,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 2 });
     try {
-      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       bridged("cafe0001");
       atPrompt(fake.name, Date.now() - 10_000);
@@ -2152,7 +2496,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
     try {
-      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       bridged("cafe0001", true);
       atPrompt(fake.name, Date.now());
@@ -2188,7 +2532,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 2 });
     try {
-      const env = { PATH: `${binDir}:${process.env.PATH}` };
+      const env = { PATH: fixturePath(binDir) };
       const a = runCli(["send", "first"], env);
       const b = runCli(["send", "second"], env);
       await waitFor(() => fake.received.length === 2, 15_000);
@@ -2219,7 +2563,7 @@ describeUnix("send", () => {
     await waitFor(() => fake.received.length === 1 && /as task/.test(live.stdout()));
     const id = taskIdOf(live.stdout());
     expect(addressEntries()).toHaveLength(1);
-    live.child.kill("SIGINT");
+    signalCli(live.child.pid!, "SIGINT");
     expect((await live.done).code).toBe(130);
     // The message was delivered and Claude is working on it: interrupting the
     // command that asked cannot take that back, so the answer is kept.
@@ -2248,7 +2592,7 @@ describeUnix("send", () => {
       try { return String(JSON.parse(readFileSync(join(REGISTRY, f), "utf-8")).name).includes(id); } catch { return false; }
     });
     expect(own).toEqual([]);
-    expect(existsSync(fake.received[0].replyPath)).toBe(false);
+    expect(await endpointExists(fake.received[0].replyPath)).toBe(false);
   });
 
   test("a session that goes away before it replies ends the task as lost, and a receiver that is killed as failed", async () => {
@@ -2256,6 +2600,7 @@ describeUnix("send", () => {
     registerFake(fake);
     const sent = await runCli(["send", "are you staying?", "--no-wait"]);
     const id = taskIdOf(sent.stdout);
+    await got(fake);
     // The session exits: Claude Code removes its entry and its socket.
     fake.stop();
     const lost = await runCli(["task", "wait", id, "--timeout", "20"]);
@@ -2285,11 +2630,11 @@ describeUnix("send", () => {
     await got(other, 1);
     const leftover = other.received[0].replyPath;
     expect(existsSync(join(REGISTRY, `${receiver}.json`))).toBe(true);
-    expect(existsSync(leftover)).toBe(true);
+    expect(await endpointExists(leftover)).toBe(!onWindows);
     other.reply = () => "here";
     expect((await runCli(["send", "--to", "staying-claude", "still there?"], { CODEX_THREAD_ID: "" })).stdout).toContain("  here");
     expect(existsSync(join(REGISTRY, `${receiver}.json`))).toBe(false);
-    expect(existsSync(leftover)).toBe(false);
+    expect(await endpointExists(leftover)).toBe(false);
   });
 
   test("a session is lost only once its registration has stayed gone: one unreadable moment is no evidence", async () => {
@@ -2326,7 +2671,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
     try {
-      const sent = await runCli(["send", "long job", "--no-wait"], { PATH: `${binDir}:${process.env.PATH}` });
+      const sent = await runCli(["send", "long job", "--no-wait"], { PATH: fixturePath(binDir) });
       const id = taskIdOf(sent.stdout);
       // The session ends before it replies.
       killFakeSleepers(binDir);
@@ -2397,7 +2742,7 @@ describeUnix("send", () => {
     expect(inboxTexts().find((t) => t.startsWith(`task ${id} `))).toMatch(/is still open \(dying-claude ended its turn without replying: 529 server_error at [^)]+\)\. dying-claude is a session the user works in/);
     expect((await runCli(["task", "status", id], env)).stdout).toContain("529 server_error");
     // That report printed the error: no hook hands the notice over again.
-    const hooked = spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv(env), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+    const hooked = runCliSync(["hook"], { cwd: WS, env: cliEnv(env), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
     expect(hooked.stdout).not.toContain(`task ${id} `);
     // And the reply, whenever the turn is picked up again, still arrives.
     speak(fake, fake.received[0].replyPath, "recovered later");
@@ -2429,7 +2774,7 @@ describeUnix("send", () => {
         type: "assistant", timestamp: new Date(Date.now() + 10_000).toISOString(),
         isApiErrorMessage: true, apiErrorStatus: 529, error: "server_error",
       }) + "\n");
-      const r = await runCli(["send", "the whole job", "--timeout", "25"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "40" });
+      const r = await runCli(["send", "the whole job", "--timeout", "25"], { PATH: fixturePath(binDir), CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "40" });
       // Nobody is attached to set this one going again.
       expect(r.code).toBe(1);
       expect(r.stdout).toMatch(/status: failed/);
@@ -2486,7 +2831,7 @@ describeUnix("send", () => {
         JSON.stringify({ type: "assistant", timestamp: new Date(Date.now() + 10_100).toISOString() }),
         "",
       ].join("\n"));
-      const env = { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "20" };
+      const env = { PATH: fixturePath(binDir), CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "20" };
       const live = runCliLive(["send", "a long job", "--timeout", "25"], env);
       await waitFor(() => fake.received.length === 1, 15_000);
       // Long past the watcher's twenty looks at 20ms, and still nothing.
@@ -2509,13 +2854,13 @@ describeUnix("send", () => {
     // Registered and alive, but nothing listens at its socket any more.
     fake.server.stop(true);
     try { unlinkSync(fake.socketPath); } catch { /* gone */ }
-    writeFileSync(fake.socketPath, "");
+    if (!onWindows) writeFileSync(fake.socketPath, "");
     const r = await runCli(["send", "--to", "deaf-claude", "hello?"]);
     expect(r.code).toBe(1);
     expect(r.stderr).toContain("Could not reach deaf-claude");
     expect(r.stderr).toContain("`codex-collab peers` shows who is live");
     expect(r.stdout).not.toContain("Sent to");
-    unlinkSync(fake.socketPath);
+    if (!onWindows) unlinkSync(fake.socketPath);
 
     const none = await runCli(["task", "status", "ffffffff"]);
     expect(none.code).toBe(1);
@@ -2576,12 +2921,13 @@ describeUnix("send", () => {
     // but a regular file is.
     const fifo = join(WS, "task-pipe");
     rmSync(fifo, { force: true });
-    spawnSync("mkfifo", [fifo]);
+    if (onWindows) mkdirSync(fifo);
+    else spawnSync("mkfifo", [fifo]);
     const piped = await runCli(["send", "--file", fifo]);
     expect(piped.code).toBe(1);
     expect(piped.stderr).toContain(`Could not read the message from ${fifo}: not a regular file`);
     expect((await runCli(["send", "--file", WS])).stderr).toContain("not a regular file");
-    rmSync(fifo, { force: true });
+    rmSync(fifo, { force: true, recursive: true });
     const both = await runCli(["send", "--file", file, "-"]);
     expect(both.code).toBe(1);
     expect(both.stderr).toContain("--file and - each say where the message comes from: give one of them.");
@@ -2680,7 +3026,7 @@ describeUnix("send", () => {
     const fake = startFake(spawnedSessionName(WS), { reply: (t) => `resumed says: ${t.split("\n")[0]}` });
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 600 });
-    const env = { PATH: `${binDir}:${process.env.PATH}` };
+    const env = { PATH: fixturePath(binDir) };
     try {
       expect((await runCli(["send", "one"], env)).stdout).toContain(`Started ${fake.name}`);
       // The session goes (its reaper records it stopped), and the user has a
@@ -2739,10 +3085,11 @@ describeUnix("send", () => {
     await waitFor(() => first.received.length === 1);
     const replyPath = first.received[0].replyPath;
     // Which file is at the reply address: one made there again is another.
-    const fileAt = (path: string): string | null => {
+    const listenerAt = async (path: string): Promise<string | null> => {
+      if (onWindows) return await endpointExists(path) ? fixtureAuthFrame(path) || null : null;
       try { const s = lstatSync(path, { bigint: true }); return `${s.ino}:${s.ctimeNs}`; } catch { return null; }
     };
-    const address = fileAt(replyPath);
+    const address = await listenerAt(replyPath);
     expect(address).not.toBeNull();
     // It dies mid-turn; Claude Code brings the job back as a new process,
     // under the same job and session id, with a socket of its own — after
@@ -2759,7 +3106,7 @@ describeUnix("send", () => {
     expect((await runCli(["task", "status", id])).stdout).toMatch(/restarted .* ago, by Claude Code after its process exited/);
     // The address the reply goes to stayed open all the while the task
     // waited: never closed, and opened again only when next asked for.
-    expect(fileAt(replyPath)).toBe(address);
+    expect(await listenerAt(replyPath)).toBe(address);
     // The new process finishes the turn and replies.
     speak(second, replyPath, "finished after the restart");
     const waited = await runCli(["task", "wait", id, "--timeout", "20"]);
@@ -2878,24 +3225,36 @@ describeUnix("send", () => {
   });
 
   test("a delivery cut off at the handshake's limit is reported as one that may have reached the session", async () => {
+    const verifyCutOff = async (name: string, message: string, env: Record<string, string>) => {
+      const r = await runCli(["send", name, "-", "--no-wait"], { CODEX_COLLAB_HANDSHAKE_MS: "4000", ...env }, message);
+      expect(r.code).toBe(1);
+      expect(r.stderr).toContain("The message was not confirmed delivered within 4s");
+      expect(r.stderr).toContain(`so the message may have reached ${name}`);
+      expect(r.stdout).not.toContain("Sent to");
+    };
+    if (onWindows) {
+      // Windows pipes can buffer the write without a reader. Hold its
+      // completion callback so the receiver never confirms delivery.
+      const stuck = startFake("stuck-claude", { reply: null });
+      registerFake(stuck);
+      const message = `stall-delivery-${randomUUID()}`;
+      await verifyCutOff(stuck.name, message, { TEST_STALL_DELIVERY: message });
+      expect(stuck.received[0]?.text).toStartWith(message);
+      return;
+    }
     // A session that listens and never accepts: the connection waits in the
     // backlog, a long message fills the socket, and the receiver is left
     // delivering. (Bun's own servers read whatever arrives, paused or not.)
     const socketPath = join(tmpdir(), `cc-stuck-${process.pid}.sock`);
     try { unlinkSync(socketPath); } catch { /* none */ }
     const listener = spawn("python3", ["-c", `import socket, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(${JSON.stringify(socketPath)})\ns.listen(4)\ntime.sleep(60)`], { stdio: "ignore" });
-    const server = { close: () => listener.kill() };
-    await waitFor(() => existsSync(socketPath));
-    const stuck = { name: "stuck-claude", socketPath, entryPath: "" } as FakeSession;
-    registerFake(stuck);
     try {
-      const r = await runCli(["send", "stuck-claude", "-", "--no-wait"], { CODEX_COLLAB_HANDSHAKE_MS: "4000" }, "x".repeat(4 * 1024 * 1024));
-      expect(r.code).toBe(1);
-      expect(r.stderr).toContain("The message was not confirmed delivered within 4s");
-      expect(r.stderr).toContain("so the message may have reached stuck-claude");
-      expect(r.stdout).not.toContain("Sent to");
+      await waitFor(() => existsSync(socketPath));
+      const stuck = { name: "stuck-claude", socketPath, entryPath: "" } as FakeSession;
+      registerFake(stuck);
+      await verifyCutOff(stuck.name, "x".repeat(4 * 1024 * 1024), {});
     } finally {
-      server.close();
+      listener.kill();
       try { unlinkSync(socketPath); } catch { /* gone */ }
     }
   });
@@ -2908,7 +3267,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath, "s", { stopDelaySec: 1 });
     writeConfig({ linger: 60 });
     try {
-      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       for (const f of readdirSync(REGISTRY)) {
         const file = join(REGISTRY, f);
@@ -2935,7 +3294,7 @@ describeUnix("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
     try {
-      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: `${binDir}:${process.env.PATH}`, CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       // At a prompt, and seen from another pid domain: `claude stop` does
       // nothing, and no signal can follow it.
@@ -2957,7 +3316,7 @@ describeUnix("send", () => {
   });
 });
 
-describeUnix("a Codex thread's address", () => {
+describe("a Codex thread's address", () => {
   test("follow-ups that join one turn share the thread's address, and one reply answers them all", async () => {
     const fake = startFake("busy-claude", { reply: null });
     registerFake(fake, { status: "busy" });
@@ -2979,7 +3338,7 @@ describeUnix("a Codex thread's address", () => {
     const fake = startFake("slow-claude", { reply: null });
     registerFake(fake);
     const COMES = "its reply comes to this thread by itself when it arrives, so there is no need to check on it";
-    const hook = (input: Record<string, unknown>) => spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ session_id: THREAD, ...input }), encoding: "utf-8" });
+    const hook = (input: Record<string, unknown>) => runCliSync(["hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ session_id: THREAD, ...input }), encoding: "utf-8" });
     // The user turned the hooks on: ours are in Codex's hooks file.
     const hooksFile = join(TEST_HOME, ".codex", "hooks.json");
     installCodexHooks(HOOK_COMMAND, hooksFile);
@@ -3051,7 +3410,7 @@ describeUnix("a Codex thread's address", () => {
   });
 
   test("a task that ends without a reply leaves the thread a notice the hooks hand over, unless a report already said how it ended", async () => {
-    const hook = () => spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" }).stdout;
+    const hook = () => runCliSync(["hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" }).stdout;
     hook(); // whatever earlier cases left for the thread
     const first = startFake("leaving-claude", { reply: null });
     registerFake(first);
@@ -3076,7 +3435,7 @@ describeUnix("a Codex thread's address", () => {
     registerFake(fourth);
     const id4 = taskIdOf((await runCli(["send", "--to", "waiting-claude", "format", "--no-wait"])).stdout);
     const receiver = (taskRecord(id4)!.receiver as { pid: number }).pid;
-    process.kill(receiver, "SIGTERM");
+    signalCli(receiver);
     await waitFor(() => inboxTexts().some((t) => t.startsWith(`task ${id4} `)), 10_000);
     expect(inboxTexts().find((t) => t.startsWith(`task ${id4} `))).toBe(`task ${id4} ("format") to waiting-claude failed (the process collecting the reply was stopped before a reply came; an answer that still comes reaches this thread as a message).`);
     hook();
@@ -3096,7 +3455,7 @@ describeUnix("a Codex thread's address", () => {
     const line = JSON.stringify({ ...JSON.parse(buildEnvelope({ text: "pong once", ourSocketPath: fake.socketPath, ourName: fake.name, mode: "prompting" })), msg_id: `retry-${id}` }) + "\n";
     for (let i = 0; i < 2; i++) {
       await got(fake, 1);
-      Bun.connect({ unix: fake.received[0].replyPath, socket: { open(s) { s.write(line); s.end(); }, data() {}, error() {} } });
+      sendFixtureEnvelope(fake.received[0].replyPath, line);
       await new Promise((r) => setTimeout(r, 150));
     }
     await waitFor(() => inboxTexts().includes("pong once"));
@@ -3110,7 +3469,7 @@ describeUnix("a Codex thread's address", () => {
     registerFake(fake);
     const r = await runCli(["send", "--to", "plain-claude", "printed once"]);
     expect(r.stdout).toContain("  pong: printed once");
-    const hooked = spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+    const hooked = runCliSync(["hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
     expect(hooked.stdout).not.toContain("printed once");
   });
 
@@ -3188,8 +3547,7 @@ describeUnix("a Codex thread's address", () => {
     mkdirSync(dirname(control), { recursive: true });
     const started: Array<Record<string, unknown>> = [];
     const asked: string[] = [];
-    const server = Bun.serve({
-      unix: control,
+    const server = standInSharedServer(control, {
       fetch(req, srv) {
         if (srv.upgrade(req)) return undefined as unknown as Response;
         return new Response("not a websocket", { status: 400 });
@@ -3224,7 +3582,7 @@ describeUnix("a Codex thread's address", () => {
       expect(asked).toContain("thread/resume");
       // Handed over: no hook gives it to Codex again. (Only this reply: a
       // receiver of an earlier case may end now and tell the thread.)
-      const hooked = spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+      const hooked = runCliSync(["hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
       expect(hooked.stdout).not.toContain("job finished: all green");
     } finally {
       restore();
@@ -3249,7 +3607,7 @@ describeUnix("a Codex thread's address", () => {
     // answer is the task's reply, and there is nothing to tell.
     const other = taskIdOf((await runCli(["send", "--to", "steady-claude", "a short one", "--no-wait"])).stdout);
     const second = (taskRecord(other)!.receiver as { pid: number }).pid;
-    process.kill(second, "SIGSTOP");
+    await pauseReceiver(second, other);
     await got(fake, 2);
     speak(fake, fake.received[1].replyPath, "short answer");
     await waitFor(() => inboxTexts().includes("short answer"));
@@ -3267,11 +3625,11 @@ describeUnix("a Codex thread's address", () => {
     const state = readdirSync(root).map((d) => join(root, d)).find((d) => existsSync(join(d, "channels", THREAD)))!;
     const fake = startFake("steady-claude", { reply: null });
     registerFake(fake);
-    // An update the session sent as the next delivery started, in the same
-    // millisecond: stored here a little ahead, so that it surely shares it.
-    const early = writeMessage(state, THREAD, { fromName: "steady-claude", replyPath: fake.socketPath, text: "an update from before" }, Date.now() + 5000);
+    // An update already present is excluded even if its timestamp looks new.
+    writeMessage(state, THREAD, { fromName: "steady-claude", replyPath: fake.socketPath, text: "an update from before" }, Date.now() + 5000);
+    const before = messageIdsSince(state, THREAD);
     const id = taskIdOf((await runCli(["send", "--to", "steady-claude", "a long one", "--no-wait"])).stdout);
-    expect(taskRecord(id)!.mailboxBefore).toEqual([early.id]);
+    expect(taskRecord(id)!.mailboxBefore).toEqual(before);
     await new Promise((r) => setTimeout(r, 800));
     expect(taskRecord(id)!.status).toBe("running");
     // Its receiver killed outright: the host does not take it for the answer either.
@@ -3280,12 +3638,47 @@ describeUnix("a Codex thread's address", () => {
     expect(taskRecord(id)!.reply).toBeUndefined();
   });
 
+  for (const collector of ["receiver", "host"]) test(`the ${collector} accepts a new reply stamped before delivery started`, async () => {
+    const fake = startFake("swift-claude", { reply: null });
+    registerFake(fake);
+    const id = taskIdOf((await runCli(["send", "--to", fake.name, "reply quickly", "--no-wait"])).stdout);
+    const root = join(TEST_HOME, ".codex-collab", "workspaces");
+    const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
+    const task = loadTask(state, id)!;
+    const pid = task.receiver!.pid;
+    if (collector === "host") await pauseReceiver(pid, id);
+    const reply = writeMessage(state, THREAD, { fromName: fake.name, replyPath: fake.socketPath, text: "the quick reply" }, Date.parse(task.deliveryStartedAt!) - 1);
+    expect(task.mailboxBefore).not.toContain(reply.id);
+    if (collector === "host") process.kill(pid, "SIGKILL");
+    await waitFor(() => loadTask(state, id)?.status === "replied");
+    expect(loadTask(state, id)?.reply?.id).toBe(reply.id);
+  });
+
+  test("the host does not recover an earlier reply for a task with a legacy mailbox snapshot", async () => {
+    const fake = startFake("legacy-claude", { reply: null });
+    registerFake(fake);
+    const id = taskIdOf((await runCli(["send", "--to", fake.name, "a long one", "--no-wait"])).stdout);
+    const root = join(TEST_HOME, ".codex-collab", "workspaces");
+    const state = readdirSync(root).map(dir => join(root, dir)).find(dir => loadTask(dir, id))!;
+    const task = loadTask(state, id)!;
+    const pid = task.receiver!.pid;
+    await pauseReceiver(pid, id);
+    const cutoff = Date.parse(task.deliveryStartedAt!);
+    const message = { fromName: fake.name, replyPath: fake.socketPath, text: "an earlier reply" };
+    writeMessage(state, THREAD, message, cutoff - 1);
+    const sameMillisecond = writeMessage(state, THREAD, message, cutoff);
+    updateTask(state, id, { mailboxBefore: [sameMillisecond.id], mailboxSnapshotComplete: undefined });
+    process.kill(pid, "SIGKILL");
+    await waitFor(() => loadTask(state, id)?.status !== "running");
+    expect(loadTask(state, id)?.status).toBe("failed");
+    expect(loadTask(state, id)?.reply).toBeUndefined();
+  });
+
   test("with codex-wake on, a task that ends without a reply wakes a thread idle on the shared app-server with its notice", async () => {
     const control = join(TEST_HOME, ".codex", "app-server-control", "app-server-control.sock");
     mkdirSync(dirname(control), { recursive: true });
     const started: Array<Record<string, unknown>> = [];
-    const server = Bun.serve({
-      unix: control,
+    const server = standInSharedServer(control, {
       fetch(req, srv) {
         if (srv.upgrade(req)) return undefined as unknown as Response;
         return new Response("not a websocket", { status: 400 });
@@ -3322,12 +3715,12 @@ describeUnix("a Codex thread's address", () => {
   });
 
   test("with codex-wake on, a message that came while the thread was in a turn is the hooks': no turn is started for it later", async () => {
-    const control = join(TEST_HOME, ".codex", "app-server-control", "app-server-control.sock");
+    const fixture = wakeFixture();
+    const control = join(fixture.codex, "app-server-control", "app-server-control.sock");
     mkdirSync(dirname(control), { recursive: true });
     let status = "active";
     const started: unknown[] = [];
-    const server = Bun.serve({
-      unix: control,
+    const server = standInSharedServer(control, {
       fetch(req, srv) {
         if (srv.upgrade(req)) return undefined as unknown as Response;
         return new Response("not a websocket", { status: 400 });
@@ -3338,26 +3731,26 @@ describeUnix("a Codex thread's address", () => {
           if (msg.id === undefined) return;
           if (msg.method === "turn/start") started.push(msg.params);
           const result = msg.method === "initialize" ? { userAgent: "fake-shared/1.0" }
-            : msg.method === "thread/read" ? { thread: { id: THREAD, status: { type: status } } } : {};
+            : msg.method === "thread/read" ? { thread: { id: fixture.thread, status: { type: status } } } : {};
           ws.send(JSON.stringify({ id: msg.id, result }));
         },
       },
-    });
-    const restore = hooksRunning({ "codex-wake": "on" });
+    }, fixture.proxy);
     try {
-      const fake = startFake("busy-claude", { reply: null });
-      registerFake(fake);
-      await runCli(["send", "while you work", "--no-wait"]);
+      await fixture.enableHooks();
+      const fake = fixture.start("busy-claude");
+      const sent = await fixture.send("while you work");
+      expect(sent.code).toBe(0);
       await got(fake, 1);
-      speak(fake, fake.received[0].replyPath, "a reply mid-turn");
-      await waitFor(() => inboxTexts().includes("a reply mid-turn"));
+      fixture.speak(fake, "a reply mid-turn");
+      await waitFor(() => fixture.inboxTexts().includes("a reply mid-turn"));
       // Looked at once it came, in a turn; then the turn ends.
       await new Promise((r) => setTimeout(r, 2600));
       status = "idle";
       await new Promise((r) => setTimeout(r, 1500));
       expect(started).toEqual([]);
     } finally {
-      restore();
+      fixture.stop();
       server.stop(true);
     }
   });
@@ -3367,14 +3760,9 @@ describeUnix("a Codex thread's address", () => {
     // the host resumes it as a detached run, by the CLI it was started
     // from. Here that is a stand-in which is the CLI for everything but
     // `run`: there it notes what it was given, and is slow to start.
-    rmSync(join(TEST_HOME, ".codex", "app-server-control"), { recursive: true, force: true });
-    const host = hostState();
-    if (host) {
-      try { process.kill(host.pid, "SIGTERM"); } catch { /* gone */ }
-      await waitFor(() => hostState() === null, 5000);
-    }
-    const resumed = join(TEST_HOME, `resumed-${THREAD}.jsonl`);
-    const standIn = join(TEST_HOME, `wake-cli-${THREAD}.ts`);
+    const fixture = wakeFixture();
+    const resumed = join(fixture.home, "resumed.jsonl");
+    const standIn = join(fixture.home, "wake-cli.ts");
     writeFileSync(standIn, `import { appendFileSync } from "node:fs";
 if (process.argv[2] === "run") {
   const text = await Bun.stdin.text();
@@ -3387,27 +3775,25 @@ if (process.argv[2] === "run") {
     const runs = (): Array<{ args: string[]; text: string }> => {
       try { return readFileSync(resumed, "utf-8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
     };
-    const restore = hooksRunning({ "codex-wake": "on" });
     try {
-      const fake = startFake("twice-claude", { reply: null });
-      registerFake(fake);
-      const sent = spawnSync("bun", ["run", standIn, "send", "long job", "--no-wait"], { cwd: WS, env: cliEnv({}), encoding: "utf-8" });
-      expect(sent.status).toBe(0);
+      await fixture.enableHooks();
+      const fake = fixture.start("twice-claude");
+      const sent = await fixture.send("long job", standIn);
+      expect(sent.code).toBe(0);
       await got(fake, 1);
-      const root = join(TEST_HOME, ".codex-collab", "workspaces");
-      const state = readdirSync(root).map((d) => join(root, d)).find((d) => existsSync(join(d, "channels", THREAD)))!;
-      const shortId = registerThread(state, THREAD, { cwd: WS });
+      const { state, thread, cwd } = fixture;
+      const shortId = registerThread(state, thread, { cwd });
       createRun(state, {
-        runId: "run-1", threadId: THREAD, shortId, kind: "task", phase: null, status: "completed", pid: null,
+        runId: "run-1", threadId: thread, shortId, kind: "task", phase: null, status: "completed", pid: null,
         sessionId: null, logFile: "logs/x.log", logOffset: 0, prompt: "p", model: null,
         startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), elapsed: null,
         output: null, filesChanged: null, commandsRun: null, error: null,
       } as RunRecord);
-      speak(fake, fake.received[0].replyPath, "the first reply");
+      fixture.speak(fake, "the first reply");
       await waitFor(() => runs().length === 1, 10_000);
       // The run is starting: the second reply lands now.
-      speak(fake, fake.received[0].replyPath, "the second reply");
-      await waitFor(() => inboxTexts().includes("the second reply"));
+      fixture.speak(fake, "the second reply");
+      await waitFor(() => fixture.inboxTexts().includes("the second reply"));
       // Past the host's wait before a wake, and the stand-in's start.
       await new Promise((r) => setTimeout(r, 6000));
       expect(runs()).toHaveLength(1);
@@ -3415,11 +3801,11 @@ if (process.argv[2] === "run") {
       expect(runs()[0].text).toContain("the first reply");
       expect(runs()[0].text).not.toContain("the second reply");
       // The second is the hooks' to hand over, once; the first was handed over.
-      const hooked = spawnSync("bun", ["run", CLI, "hook"], { cwd: WS, env: cliEnv({}), input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: THREAD }), encoding: "utf-8" });
+      const hooked = await fixture.hook();
       expect(hooked.stdout).toContain("the second reply");
       expect(hooked.stdout).not.toContain("the first reply");
     } finally {
-      restore();
+      fixture.stop();
     }
   });
 
@@ -3460,7 +3846,7 @@ if (process.argv[2] === "run") {
       // Two quiet seconds: gone, though the session is still there, and whom
       // it talked to with it. The host forgets them once the address is shut,
       // so the look waits for both.
-      await waitFor(() => addressEntries().length === 0 && !existsSync(socket) && contacts().length === 0, 8000);
+      await waitFor(async () => addressEntries().length === 0 && !await endpointExists(socket) && contacts().length === 0, 8000);
       expect(contacts()).toEqual([]);
       const again = await runCli(["send", "--to", "lasting-claude", "twice"]);
       expect(again.stdout).toContain("  pong: twice");
@@ -3485,8 +3871,9 @@ if (process.argv[2] === "run") {
       writeConfig({ "address-idle": 1 });
       // Past the idle limit twice over, between two of the receiver's asks.
       await new Promise((r) => setTimeout(r, 2500));
-      if (!existsSync(socket)) console.error(hostEvidence(id));
-      expect(existsSync(socket)).toBe(true);
+      const listening = await endpointExists(socket);
+      if (!listening) console.error(hostEvidence(id));
+      expect(listening).toBe(true);
       speak(slow, socket, "still here");
       await waitFor(() => taskRecord(id)?.status === "replied", 10_000);
       expect((taskRecord(id)!.reply as { text: string }).text).toBe("still here");
@@ -3498,14 +3885,34 @@ if (process.argv[2] === "run") {
   test("a socket removed under a running host is made again where it was, and the reply still comes", async () => {
     const fake = startFake("swept-claude");
     registerFake(fake);
-    expect((await runCli(["send", "--to", "swept-claude", "before"])).code).toBe(0);
+    const before = await runCli(["send", "--to", "swept-claude", "before"]);
+    expect(before.code).toBe(0);
     const socket = fake.received[0].replyPath;
     // Temp space cleared while the host runs: its socket is gone.
-    unlinkSync(socket);
+    if (onWindows) {
+      const id = taskIdOf(before.stdout);
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      const state = readdirSync(root).map(dir => join(root, dir))
+        .find(dir => existsSync(join(dir, "tasks", `${id}.json`)))!;
+      const pid = readHostState(state)!.pid;
+      const hostLog = hostLogFile(state);
+      const logOffset = readFileSync(hostLog, "utf-8").length;
+      const reopened = `opened ${channelName(WS, THREAD)} for Codex thread ${THREAD}`;
+      const removed = `its socket ${socket} was removed; listening there again`;
+      fixtureTrace?.pipeSteps.push(`${new Date().toISOString()} requested pipe drop from host ${pid}: ${socket}`);
+      writeFileSync(join(TEST_HOME, `drop-${pid}`), socket);
+      await waitFor(() => {
+        const log = readFileSync(hostLog, "utf-8").slice(logOffset);
+        const drop = log.indexOf(removed);
+        return drop !== -1 && log.indexOf(reopened, drop + removed.length) !== -1;
+      });
+      fixtureTrace?.pipeSteps.push(`${new Date().toISOString()} observed host reopen the pipe`);
+      expect(readHostState(state)?.pid).toBe(pid);
+    } else unlinkSync(socket);
     const after = await runCli(["send", "--to", "swept-claude", "after"]);
     expect(after.stdout).toContain("  pong: after");
     expect(fake.received[1].replyPath).toBe(socket);
-    expect(existsSync(socket)).toBe(true);
+    expect(await endpointExists(socket)).toBe(true);
     expect(addressEntries()).toHaveLength(1);
   });
 
@@ -3519,11 +3926,11 @@ if (process.argv[2] === "run") {
     const holder = entry.pid as number;
     expect(alive(holder)).toBe(true);
     const socket = fake.received[0].replyPath;
-    expect(existsSync(socket)).toBe(true);
+    expect(await endpointExists(socket)).toBe(true);
     // The session exits: Claude Code removes its entry.
     fake.stop();
-    await waitFor(() => addressEntries().length === 0 && !existsSync(socket) && !alive(holder), 5000);
-    await waitFor(() => !alive(host.pid) && hostState() === null && !existsSync(host.control), 5000);
+    await waitFor(async () => addressEntries().length === 0 && !await endpointExists(socket) && !alive(holder), 5000);
+    await waitFor(async () => !alive(host.pid) && hostState() === null && !await endpointExists(host.control), 5000);
   });
 
   test("a host started while another has claimed the addresses leaves them to it, and one started after that host went takes them", async () => {
@@ -3536,10 +3943,10 @@ if (process.argv[2] === "run") {
     const claimant = () => (existsSync(claim) ? JSON.parse(readFileSync(claim, "utf-8")).pid as number : null);
     // A host has the claim while it runs, and lets go when it stops.
     expect(claimant()).toBe(first.pid);
-    process.kill(first.pid, "SIGTERM");
+    signalCli(first.pid);
     await waitFor(() => !alive(first.pid) && claimant() === null, 5000);
     // One getting ready: its claim, and no state yet (a stand-in process).
-    const getting = spawn("sleep", ["30"], { stdio: "ignore" });
+    const getting = spawnRegistryHolder();
     try {
       writeFileSync(claim, JSON.stringify({ pid: getting.pid, procStart: null, pidDomain: null, startedAt: new Date().toISOString() }));
       const second = await runCli(["channel-host", "--dir", WS]);
@@ -3553,7 +3960,7 @@ if (process.argv[2] === "run") {
       const third = runCliLive(["channel-host", "--dir", WS]);
       await waitFor(() => !!hostState() && alive(hostState()!.pid), 10_000);
       expect(claimant()).toBe(hostState()!.pid);
-      third.child.kill("SIGTERM");
+      signalCli(third.child.pid!);
       await third.done;
       expect(claimant()).toBeNull();
     } finally {

@@ -8,7 +8,7 @@
 
 import { resolve } from "node:path";
 import { describeModelChoice, promptNow, remoteControlReaches } from "../claude-sessions";
-import { FINAL_STATUSES, loadTask, nextTurnAfter, settled, type TaskRecord, type TaskStatus } from "../claude-tasks";
+import { FINAL_STATUSES, loadSettled, nextTurnAfter, type TaskRecord, type TaskStatus } from "../claude-tasks";
 import { describeTrouble, describeTurnError, turnEndedOnError, turnTrouble } from "../claude-transcript";
 import { sanitizeForTerminal } from "../questions";
 import { channelName, claimDelivery, isThreadId, messagesSince, noticesAbout, type ChannelMessage } from "../claude-channel";
@@ -152,9 +152,8 @@ export async function waitForTask(stateDir: string, id: string, timeoutMs: numbe
   const pollMs = Number(process.env.CODEX_COLLAB_TASK_POLL_MS) || 250;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const record = loadTask(stateDir, id);
-    if (!record) return null;
-    const now = settled(record);
+    const now = loadSettled(stateDir, id);
+    if (!now) return null;
     if (FINAL_STATUSES.has(now.status) || Date.now() >= deadline) return now;
     await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))));
   }

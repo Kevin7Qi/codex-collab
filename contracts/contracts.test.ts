@@ -378,7 +378,7 @@ describe.skipIf(!ENABLED || registryBlocked !== null)("claude background-session
       const pid = entry.pid as number;
       // The job's state names the same session.
       expect(jobSessionId(id)).toBe(sessionId);
-      expect(listClaudeSessions({ cwd: process.cwd(), all: true }).find((s) => s.pid === pid)).toEqual(expect.objectContaining({ kind: "bg", jobId: id, sessionId }));
+      expect((await listClaudeSessions({ cwd: process.cwd(), all: true })).find((s) => s.pid === pid)).toEqual(expect.objectContaining({ kind: "bg", jobId: id, sessionId }));
 
       // Every status it reports is one codex-collab knows, and the turn ends
       // idle, its job done, with nothing counted in flight.

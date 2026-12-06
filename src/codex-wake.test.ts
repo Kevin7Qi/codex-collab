@@ -177,6 +177,22 @@ describe("waking a thread of codex-collab's own that no server holds", () => {
     expect(isDelivered(ws, THREAD, m.id)).toBe(false);
   });
 
+  test("an absent control socket falls back to resuming our own thread", async () => {
+    const { root, ws } = fresh();
+    ran(ws);
+    writeMessage(ws, THREAD, { fromName: "claude(a)", replyPath: "/a", text: "hello" });
+    const r = runner();
+    const socket = process.env.CODEX_COLLAB_SERVER_SOCKET;
+    process.env.CODEX_COLLAB_SERVER_SOCKET = join(root, "absent.sock");
+    try {
+      expect(await wakeThread(THREAD, { root, hooksRun: true, resume: r.resume })).toEqual({ woke: true, messages: 1 });
+      expect(r.asked).toHaveLength(1);
+    } finally {
+      if (socket === undefined) delete process.env.CODEX_COLLAB_SERVER_SOCKET;
+      else process.env.CODEX_COLLAB_SERVER_SOCKET = socket;
+    }
+  });
+
   test("one the shared server holds is woken there, ours or not", async () => {
     const { root, ws } = fresh();
     ran(ws);

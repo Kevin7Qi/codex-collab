@@ -8,7 +8,7 @@
 
 import { resolveStateDir } from "../config";
 import { describeModelChoice, sessionStatusNow } from "../claude-sessions";
-import { FINAL_STATUSES, listTasks, loadTask, resolveTaskId, settled, type TaskRecord, repliesByMessage } from "../claude-tasks";
+import { FINAL_STATUSES, listTasks, loadSettled, resolveTaskId, type TaskRecord, repliesByMessage } from "../claude-tasks";
 import { claimDelivery, isNotice, isThreadId, messagesSince, threadStateDirs, type ChannelMessage } from "../claude-channel";
 import { die, parseOptions } from "./shared";
 import { listed } from "../format";
@@ -23,9 +23,9 @@ function taskOrDie(stateDir: string, typed: string | undefined, usage: string): 
       ? `"${typed}" matches several tasks: ${matches.join(", ")} — give more of the id.`
       : `No task "${typed}" in this workspace. \`codex-collab tasks\` lists them; a task belongs to the workspace it was sent from (-d <dir>).`);
   }
-  const record = loadTask(stateDir, id);
+  const record = loadSettled(stateDir, id);
   if (!record) die(`Task ${id} could not be read.`);
-  return settled(record);
+  return record;
 }
 
 function describeTarget(record: TaskRecord): string {
@@ -142,7 +142,7 @@ export async function handleMessages(args: string[]): Promise<void> {
 /** `tasks`: this workspace's tasks, newest first. */
 export async function handleTasks(args: string[]): Promise<void> {
   const { options } = parseOptions(args);
-  const all = listTasks(resolveStateDir(options.dir)).map((t) => settled(t));
+  const all = listTasks(resolveStateDir(options.dir), loadSettled);
   const shown = all.slice(0, options.limit);
   if (options.json) {
     console.log(JSON.stringify(shown, null, 2));

@@ -3,6 +3,7 @@
 
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createRun } from "../threads";
@@ -56,11 +57,13 @@ function makeHome(): Home {
   return { root, home, codexHome, temp, dataDir, workspace, env };
 }
 
-async function uninstall(h: Home, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(["bun", "run", CLI, "uninstall", ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function runCli(h: Home, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(["bun", "run", CLI, ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, stdout, stderr };
 }
+
+const uninstall = (h: Home, ...args: string[]) => runCli(h, "uninstall", ...args);
 
 /** The plan, and a check that everything it would remove is the test's. */
 async function plan(h: Home): Promise<string> {
@@ -97,7 +100,12 @@ function install(h: Home): { checkout: string; mailboxes: string } {
     symlinkSync(join(checkout, "src", "cli.ts"), join(bin, "codex-collab"));
   }
   mkdirSync(join(h.codexHome, "skills", "claude-collab"), { recursive: true });
-  writeFileSync(join(h.codexHome, "skills", "claude-collab", "SKILL.md"), "codex skill\n");
+  const codexSkill = join(h.codexHome, "skills", "claude-collab", "SKILL.md");
+  writeFileSync(codexSkill, "codex skill\n");
+  if (windows) writeFileSync(join(h.codexHome, "skills", "claude-collab", ".codex-collab-install.json"), JSON.stringify({
+    path: codexSkill,
+    sha256: createHash("sha256").update(readFileSync(codexSkill)).digest("hex"),
+  }));
   mkdirSync(join(h.codexHome, "rules"), { recursive: true });
   writeFileSync(join(h.codexHome, "rules", "codex-collab.rules"), "rule\n");
   writeFileSync(join(h.codexHome, "rules", "default.rules"), "theirs\n");
@@ -154,9 +162,7 @@ describe("uninstall", () => {
     const done = await uninstall(h, "--yes");
     expect(done.code).toBe(0);
     expect(done.stdout).toContain("codex-collab is uninstalled.");
-    // install.ps1 installs no Codex skill: one of that name on Windows is
-    // someone else's.
-    expect(existsSync(join(h.codexHome, "skills", "claude-collab"))).toBe(windows);
+    expect(existsSync(join(h.codexHome, "skills", "claude-collab"))).toBe(false);
     for (const gone of [
       join(h.home, ".claude", "skills", "codex-collab"),
       join(h.home, ".local", "bin", "codex-collab"),
@@ -246,6 +252,48 @@ describe("uninstall", () => {
       expect(done.stdout).toContain(`from ${dir}; the folder stays, with files codex-collab did not put there.`);
     }
     expect(existsSync(join(skills[0], "scripts"))).toBe(false);
+  });
+
+  test.skipIf(!windows).each(["unmarked", "edited", "wrong path"])("keeps the %s Windows Codex skill", async (state) => {
+    const h = makeHome();
+    install(h);
+    const dir = join(h.codexHome, "skills", "claude-collab");
+    const skill = join(dir, "SKILL.md");
+    const marker = join(dir, ".codex-collab-install.json");
+    if (state === "unmarked") rmSync(marker);
+    if (state === "edited") writeFileSync(skill, "my skill\n");
+    if (state === "wrong path") {
+      const ownership = JSON.parse(readFileSync(marker, "utf-8"));
+      writeFileSync(marker, JSON.stringify({ ...ownership, path: join(h.root, "SKILL.md") }));
+    }
+    const done = await uninstall(h, "--yes");
+    expect(done.code).toBe(0);
+    expect(readFileSync(skill, "utf-8")).toBe(state === "edited" ? "my skill\n" : "codex skill\n");
+  });
+
+  test.skipIf(!windows).each(["missing", "owned", "unmarked", "edited"])("sync and uninstall respect ownership of a %s Windows Codex skill", async (state) => {
+    const h = makeHome();
+    install(h);
+    rmSync(join(h.dataDir, "config.json"));
+    const dir = join(h.codexHome, "skills", "claude-collab");
+    const skill = join(dir, "SKILL.md");
+    const marker = join(dir, ".codex-collab-install.json");
+    if (state === "missing") rmSync(dir, { recursive: true });
+    if (state === "unmarked") rmSync(marker);
+    if (state === "edited") writeFileSync(skill, "my skill\n");
+    const sync = await runCli(h, "skill", "sync", "--yes");
+    expect(sync.code).toBe(0);
+    expect(sync.stdout).toContain(`Updated ${skill}`);
+    const generated = readFileSync(skill, "utf-8");
+    expect(generated).toContain("name: claude-collab");
+    const done = await uninstall(h, "--yes");
+    expect(done.code).toBe(0);
+    if (state === "owned" || state === "missing") {
+      expect(existsSync(skill)).toBe(false);
+      expect(existsSync(marker)).toBe(false);
+    } else {
+      expect(readFileSync(skill, "utf-8")).toBe(generated);
+    }
   });
 
   unixOnly("takes out a linked skill folder as a link, and leaves what it leads to", async () => {

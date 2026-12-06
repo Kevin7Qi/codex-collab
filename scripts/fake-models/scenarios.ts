@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createConnection, createServer } from "node:net";
 import { ensureConnection, isBrokerAlive, loadBrokerState, parseEndpoint } from "../../src/broker";
 import { connectToBroker } from "../../src/broker-client";
-import { channelSocketPath, openChannel, readHostClaim, startHost } from "../../src/claude-channel";
+import { channelSocketPath, openChannel, readHostClaim, startHost, writeMessage } from "../../src/claude-channel";
 import { buildEnvelope, parseEnvelope } from "../../src/claude-envelope";
 import { procStartTicksOf, sessionsDir } from "../../src/claude-registry";
 import { listClaudeSessions, parseBackgroundId, readSpawnedSessions } from "../../src/claude-sessions";
@@ -18,11 +18,11 @@ import { readThreadLog } from "../../src/commands/threads";
 import { config, resolveStateDir } from "../../src/config";
 import { readPeerState } from "../../src/peer";
 import { isProcessAlive } from "../../src/process";
-import { connectShared } from "../../src/shared-server";
+import { connectAppServer, connectShared, controlSocketPath } from "../../src/shared-server";
 import { codexRulesInSync } from "../../src/skill";
 import type { ThreadStartResponse, TurnCompletedParams } from "../../src/types";
 import { loadUpdateState, REPO_SLUG } from "../../src/update";
-import { toolCommand } from "./setup";
+import { fixtureClaudeProjectKey, toolCommand } from "./setup";
 
 const cwd = process.cwd();
 const home = homedir();
@@ -37,10 +37,10 @@ const modelLog = join(home, "model.jsonl");
 const jobs = new Set<string>();
 let claudeUsed = false;
 
-async function command(argv: string[], env: Record<string, string> = {}, input?: string) {
+async function command(argv: string[], env: Record<string, string> = {}, input?: string, timeout = 40_000) {
   const proc = Bun.spawn(argv, {
     cwd, env: { ...process.env, ...env }, stdin: input === undefined ? "ignore" : new Blob([input]),
-    stdout: "pipe", stderr: "pipe", timeout: 40_000, killSignal: "SIGKILL",
+    stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL",
   });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   appendFileSync(commandLog, `$ ${argv.join(" ")}\nexit ${code}\n${stdout}${stderr}\n`);
@@ -59,17 +59,17 @@ function claude(...args: string[]) {
   return toolCommand("claude", ...args);
 }
 
-async function until<T>(look: () => T | undefined, label: string, timeout = 8000): Promise<T> {
+async function until<T>(look: () => T | undefined | Promise<T | undefined>, label: string, timeout = 8000): Promise<T> {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
-    const value = look();
+    const value = await look();
     if (value !== undefined) return value;
     await Bun.sleep(75);
   }
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-function waitForTurn(client: AppServerClient, threadId: string) {
+function waitForTurn(client: AppServerClient, threadId: string, timeoutMs = 10_000) {
   const { promise, resolve } = Promise.withResolvers<TurnCompletedParams["turn"]>();
   const off = client.on("turn/completed", params => {
     const event = params as TurnCompletedParams;
@@ -78,7 +78,7 @@ function waitForTurn(client: AppServerClient, threadId: string) {
   return {
     async wait() {
       const { promise: timeout, reject } = Promise.withResolvers<never>();
-      const timer = setTimeout(() => reject(new Error(`No turn completion for ${threadId}`)), 10_000);
+      const timer = setTimeout(() => reject(new Error(`No turn completion for ${threadId}`)), timeoutMs);
       try { return await Promise.race([promise, timeout]); }
       finally { clearTimeout(timer); off(); }
     },
@@ -371,6 +371,90 @@ async function send() {
   assert.match(await ok([...cli, "messages"], env), /FIXTURE_MAILBOX_REPLY/);
 }
 
+async function shared() {
+  const socketPath = controlSocketPath();
+  assert(!existsSync(socketPath), "Expected an isolated profile without a running Codex daemon");
+  const daemonDir = join(home, ".codex", "app-server-daemon");
+  if (process.platform === "win32") {
+    await ok(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+      $ErrorActionPreference = 'Stop'
+      $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+      $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($owner)
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+        $owner, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+      [System.IO.Directory]::CreateDirectory($env:CODEX_COLLAB_FIXTURE_DAEMON_DIR, $acl) | Out-Null
+    `], { CODEX_COLLAB_FIXTURE_DAEMON_DIR: daemonDir });
+  } else {
+    mkdirSync(daemonDir, { mode: 0o700 });
+  }
+  writeFileSync(join(daemonDir, "settings.json"), JSON.stringify({ updater: { autoUpdateEnabled: false } }));
+  let client: AppServerClient | undefined;
+  let started = false;
+  await ok([...cli, "config", "server", "shared"]);
+  try {
+    await ok([...cli, "config", "codex-hook", "on"]);
+    const start = await command(toolCommand("codex", "app-server", "daemon", "start"), {}, undefined, 120_000);
+    assert.equal(start.code, 0, start.output);
+    started = true;
+    const attached = client = await connectAppServer();
+    assert.deepEqual(attached.server, { kind: "shared", socketPath });
+
+    const listHooks = async () => {
+      const { data } = await attached.request<{
+        data: Array<{ hooks: Array<{ key: string; currentHash: string; trustStatus: string }> }>;
+      }>("hooks/list", { cwds: [cwd] });
+      return data.flatMap(entry => entry.hooks);
+    };
+    const hooks = await listHooks();
+    assert.equal(hooks.length, 3, "Expected only the three installed codex-collab hooks");
+    await attached.request("config/batchWrite", {
+      edits: hooks.map(hook => ({
+        keyPath: `hooks.state.${JSON.stringify(hook.key)}.trusted_hash`,
+        value: hook.currentHash,
+        mergeStrategy: "upsert",
+      })),
+      reloadUserConfig: true,
+    });
+
+    assert((await listHooks()).every(hook => hook.trustStatus === "trusted"), "Codex did not trust the fixture hooks");
+    const hookResults: unknown[] = [];
+    attached.on("hook/completed", event => hookResults.push(event));
+    const { thread: { id } } = await thread(attached);
+    writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_HOOK_MAIL" });
+    const first = waitForTurn(attached, id, 25_000);
+    await turn(attached, id, "FIXTURE_SHARED");
+    assert.equal((await first.wait()).status, "completed");
+    assert.match(logs(), /FIXTURE_SHARED_OK/);
+    assert(hookRanIn(id), `Hook execution not recorded: ${JSON.stringify(hookResults)}`);
+    assert.match(logs(), /"receivedSharedHookMail":true/, "The regular shared turn did not receive the mailbox message from the hook");
+
+    const offset = logs().length;
+    writeMessage(stateDir, id, { fromName: "fixture-claude", replyPath: "/fixture", text: "FIXTURE_SHARED_WAKE" });
+    const woken = waitForTurn(attached, id, 25_000);
+    // Bun -e takes argv[1] from its first positional argument; use the CLI's hook identity.
+    const wake = await command([cli[0], "-e", `
+      const { wakeThread } = await import(process.argv[3]);
+      console.log(JSON.stringify(await wakeThread(process.argv[2])));
+    `, cli[1], id, join(import.meta.dir, "../../src/codex-wake.ts")]);
+    assert.equal(wake.code, 0, wake.output);
+    assert.deepEqual(JSON.parse(wake.stdout), { woke: true, messages: 1 });
+    assert.equal((await woken.wait()).status, "completed");
+    assert.match(logs().slice(offset), /FIXTURE_SHARED_WAKE_OK/);
+  } finally {
+    try {
+      try { await client?.close(); }
+      finally {
+        if (started || existsSync(socketPath)) await ok(toolCommand("codex", "app-server", "daemon", "stop"));
+      }
+    } finally {
+      await ok([...cli, "config", "codex-hook", "off"]);
+      await ok([...cli, "config", "server", "auto"]);
+    }
+  }
+}
+
 async function claudeSessions() {
   claudeUsed = true;
   const label = "fixture-restart";
@@ -380,7 +464,7 @@ async function claudeSessions() {
   const env = await sender();
   const send = (...args: string[]) => ok([...cli, "send", "--timeout", "20", ...args], env);
   const active = () => readSpawnedSessions(stateDir).find(session => session.label === label && !session.stoppedAt);
-  const idle = (pid: number) => until(() => listClaudeSessions({ cwd, stateDir })
+  const idle = (pid: number) => until(async () => (await listClaudeSessions({ cwd, stateDir }))
     .find(session => session.pid === pid && session.status === "idle"), `Claude pid ${pid} to become idle`, 12000);
   const started = await send("--fresh", "--name", label, "--model", "opus", "--effort", "high", first);
   assert.match(started, /FIXTURE_RESTART_FIRST_REPLY/);
@@ -524,7 +608,7 @@ async function claudeRouting() {
     await ok(argv("--to", first.session.name, "--no-wait", marker), env);
     try {
       await reachesModel(marker);
-      await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.pid === first.session.pid && s.status === "busy"), "Claude busy status");
+      await until(async () => (await listClaudeSessions({ cwd, stateDir })).find(s => s.pid === first.session.pid && s.status === "busy"), "Claude busy status");
       const restart = await command(argv("--to", alpha, "--effort", "low", "FIXTURE_ROUTING_FORBIDDEN_RESTART"), env);
       assert.equal(restart.code, 1, restart.output);
       assert.match(restart.output, /cannot be restarted.*it is in a turn/);
@@ -548,7 +632,7 @@ async function claudeRouting() {
     assert(ownJob, launched);
     jobs.add(ownJob);
     try {
-      const user = await until(() => listClaudeSessions({ cwd, stateDir }).find(s => s.name === ownName && s.status === "idle"), "user-owned Claude session");
+      const user = await until(async () => (await listClaudeSessions({ cwd, stateDir })).find(s => s.name === ownName && s.status === "idle"), "user-owned Claude session");
       assert.equal(user.spawned, null);
       const attempt = await ok(argv("--to", ownName, "--model", "haiku", "FIXTURE_RESTART_ROUTING_USER"), env);
       assert.match(attempt, /user's own session.*did not apply/);
@@ -556,7 +640,7 @@ async function claudeRouting() {
       const stop = await command([...cli, "peers", "stop", ownName]);
       assert.equal(stop.code, 1, stop.output);
       assert.match(stop.output, /not ours to stop/);
-      assert(listClaudeSessions({ cwd, stateDir }).some(s => s.name === ownName && s.pid === user.pid));
+      assert((await listClaudeSessions({ cwd, stateDir })).some(s => s.name === ownName && s.pid === user.pid));
     } finally { await ok(claude("stop", ownJob)); }
   } finally {
     for (const label of [alpha, beta]) if (active(label)) await ok([...cli, "peers", "stop", label]);
@@ -630,7 +714,7 @@ async function claudeTrust() {
   const file = join(home, ".claude.json");
   const saved = readFileSync(file, "utf8");
   const profile = JSON.parse(saved);
-  delete profile.projects[realpathSync(cwd)];
+  delete profile.projects[fixtureClaudeProjectKey(cwd)];
   writeFileSync(file, JSON.stringify(profile));
   const label = "fixture-trust";
   const args = [...cli, "send", "--new", "--name", label, "--dir", cwd, "--timeout", "15", "FIXTURE_SEND trust"];
@@ -1079,7 +1163,7 @@ async function realApproval() {
 
 const scenarios: Record<string, () => Promise<void>> = {
   run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
-  "live-progress": liveProgress, steer, "hook-wake": hookWake, "consult-isolation": consultIsolation, admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "real-approval": realApproval, "install-state": installState,
+  "live-progress": liveProgress, steer, "hook-wake": hookWake, "consult-isolation": consultIsolation, admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "real-approval": realApproval, "install-state": installState, shared,
 };
 const selected = process.argv[2];
 if (selected && !Object.hasOwn(scenarios, selected)) throw new Error(`Unknown scenario "${selected}"; choose ${Object.keys(scenarios).join(", ")}`);
@@ -1090,11 +1174,11 @@ try {
   for (const [name, scenario] of Object.entries(scenarios)) {
     if (interrupted || (selected && selected !== name)) continue;
     if (process.platform === "win32" && name === "steer") {
-      console.log(`SKIP ${name} (shared app-server sockets unavailable on Windows)`);
+      console.log(`SKIP ${name} (alternate shared socket fixture is not ported to Windows)`);
       continue;
     }
-    if (process.platform === "win32" && ["send", "claude-sessions", "claude-routing", "hook-wake", "delivery", "claude-trust", "delivery-settings", "peer", "peer-default", "peer-topics", "consult-isolation"].includes(name)) {
-      console.log(`SKIP ${name} (Claude cross-session messaging unavailable on Windows)`);
+    if (process.platform === "win32" && ["claude-sessions", "claude-routing", "hook-wake", "delivery", "peer-topics", "consult-isolation"].includes(name)) {
+      console.log(`SKIP ${name} (scenario fixture is not ported to Windows)`);
       continue;
     }
     try {

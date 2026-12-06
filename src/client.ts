@@ -14,6 +14,7 @@ import { acquireLockAsync } from "./lock";
 import type { InitializeParams, InitializeResponse, RequestId } from "./types";
 import { config } from "./config";
 import type { ServerInfo } from "./shared-server";
+import { windowsLaunch } from "./windows-launcher";
 import {
   createRpcEndpoint,
   type NotificationHandler,
@@ -123,15 +124,14 @@ export async function connectDirect(opts?: ConnectOptions): Promise<AppServerCli
   // commands). The CLI's own pgroup is untouched. Not used on Windows, where
   // detached also detaches the console; tree termination there is taskkill /T.
   const detached = process.platform !== "win32";
-  // On Windows, npm installs `codex` as a `codex.cmd` shim, which
-  // child_process.spawn refuses to launch without a shell (EINVAL since the
-  // CVE-2024-27980 hardening). Wrap with `cmd.exe /c` — the same thing
-  // Bun.spawn did implicitly; windowsHide keeps the console window away.
-  const argv = process.platform === "win32" ? ["cmd.exe", "/c", ...command] : command;
-  const proc = childSpawn(argv[0], argv.slice(1), {
+  const launch = process.platform === "win32"
+    ? windowsLaunch(command, opts?.env, opts?.cwd)
+    : { file: command[0], args: command.slice(1), env: opts?.env ? { ...process.env, ...opts.env } : undefined, windowsVerbatimArguments: false };
+  const proc = childSpawn(launch.file, launch.args, {
     stdio: ["pipe", "pipe", "pipe"],
     cwd: opts?.cwd,
-    env: opts?.env ? { ...process.env, ...opts.env } : undefined,
+    env: launch.env,
+    windowsVerbatimArguments: launch.windowsVerbatimArguments,
     detached,
     windowsHide: true,
   });
@@ -576,14 +576,6 @@ function isTransientStartupFailure(e: unknown): boolean {
   // loses the race — the spawn 'error' event, or the handshake write into a
   // stdin that was never opened — so neither wording is in the retry set.
   //
-  // Windows is different and deliberately left alone: commands run through a
-  // `cmd.exe /c` shim, so the shim always spawns and a missing binary reads
-  // exactly like an app-server that started and died. It is retried, costing
-  // one extra spawn before the same error surfaces. That ambiguity predates
-  // this retry — the install hint never fired on Windows either — and the
-  // only ways to break the tie are a localized cmd.exe message or a magic
-  // exit code, both worse than paying a second of latency on a broken
-  // install.
   return msg.includes("App server process exited unexpectedly");
 }
 

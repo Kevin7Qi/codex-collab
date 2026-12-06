@@ -4,7 +4,6 @@
  * and connection logic with fallback to direct connection.
  */
 
-import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn as childSpawn } from "node:child_process";
@@ -15,6 +14,7 @@ import { connectAppServer } from "./shared-server";
 import { config, resolveStateDir } from "./config";
 import { acquireLockAsync, LockTimeoutError } from "./lock";
 import { terminateProcessTree, isProcessAlive, processLooksLikeBun } from "./process";
+import { localSocketAcceptsConnections } from "./local-ipc";
 
 /** Grace a terminated broker gets before SIGKILL. Long enough for its own
  *  shutdown to close the app-server it spawned rather than orphan it. Hygiene,
@@ -185,24 +185,7 @@ export async function isBrokerAlive(endpoint: string | null, timeoutMs = 150): P
     return false;
   }
 
-  return new Promise<boolean>((resolve) => {
-    let resolved = false;
-    const done = (value: boolean) => {
-      if (resolved) return;
-      resolved = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(value);
-    };
-
-    const socket = new net.Socket();
-    socket.on("connect", () => done(true));
-    socket.on("error", () => done(false));
-
-    const timer = setTimeout(() => done(false), timeoutMs);
-
-    socket.connect({ path: target.path });
-  });
+  return localSocketAcceptsConnections(target.path, timeoutMs);
 }
 
 // ─── Spawn lock ───────────────────────────────────────────────────────────
@@ -367,7 +350,7 @@ function spawnBrokerServer(
 
   // Use node's child_process.spawn — Bun.spawn does not expose `detached`,
   // and we need a new process group for SIGINT isolation.
-  const proc = childSpawn("bun", args, {
+  const proc = childSpawn(process.execPath, args, {
     stdio: ["ignore", logFd, logFd],
     cwd,
     detached: true,

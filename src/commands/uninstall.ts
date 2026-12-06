@@ -21,7 +21,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { config, mailboxRoot } from "../config";
 import { codexHooksPath, forgetHookRuns, hooksAfterOurs, ourHooksPrint, removeCodexHooks } from "../codex-hooks";
-import { codexRulesInstallPath, codexSkillInstallDir, removeCodexRules, skillInstallDir } from "../skill";
+import { CODEX_SKILL_MARKER, codexRulesInstallPath, codexSkillInstallDir, ownsWindowsCodexSkill, removeCodexRules, skillInstallDir } from "../skill";
 import { listRuns } from "../threads";
 import { listTasks, settled } from "../claude-tasks";
 import { jobHasWorkInFlight, locateSpawnedSession, markSpawnedSessionStopped, readSpawnedSessions, stopSpawnedSession } from "../claude-sessions";
@@ -436,10 +436,22 @@ async function makePlan(records: RecordsChoice): Promise<Plan> {
   if (existsSync(rule)) {
     plan.removals.push({ what: `the Codex rule ${rule}`, run: () => { removeCodexRules(rule); return existsSync(rule) ? `could not remove ${rule}` : null; } });
   }
-  // install.ps1 installs no Codex skill: one of that name on Windows is
-  // someone else's.
   const codexSkill = codexSkillInstallDir();
-  if (process.platform !== "win32" && existsSync(codexSkill)) plan.removals.push(installedFolder("the Codex skill", codexSkill, ["SKILL.md"]));
+  if (process.platform === "win32") {
+    if (ownsWindowsCodexSkill(codexSkill)) {
+      const step = installedFolder("the Codex skill", codexSkill, ["SKILL.md", CODEX_SKILL_MARKER]);
+      plan.removals.push({
+        what: step.what,
+        run: () => ownsWindowsCodexSkill(codexSkill)
+          ? step.run()
+          : { said: `Kept the Codex skill at ${codexSkill}; installer ownership no longer matches.` },
+      });
+    } else if (existsSync(codexSkill)) {
+      plan.stays.push(`the Codex skill ${codexSkill}, which is not an unchanged Windows installer copy`);
+    }
+  } else if (existsSync(codexSkill)) {
+    plan.removals.push(installedFolder("the Codex skill", codexSkill, ["SKILL.md"]));
+  }
 
   const stale = staleRegistryEntries();
   if (stale.length > 0) {
