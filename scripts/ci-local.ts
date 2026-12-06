@@ -1,7 +1,7 @@
 // scripts/ci-local.ts — run what CI runs, the way CI runs it.
 //
 // CI's hosts have no `claude` on PATH, so everything that adapts to Claude
-// Code's presence — `skill render --claude` and its peer-only block, the peer
+// Code's presence — `skill render --host claude` and its peer-only block, the peer
 // capability probe — takes the other branch there. A suite that is green
 // on a developer's machine, where `claude` is installed, has not been run
 // the way CI runs it. This hides `claude` (a PATH of the few tools the

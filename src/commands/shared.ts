@@ -141,9 +141,9 @@ export interface Options {
   name: string | null;
   /** peers: every workspace, not only this one (also lifts `threads`' limit). */
   all: boolean;
-  /** skill render: the Codex-side skill. */
-  codex: boolean;
-  /** skill render: the Claude-side skill; models: the Claude models a started session can run on. */
+  /** skill render: the host that loads the generated skill. */
+  skillHost: string | null;
+  /** models: the Claude models a started session can run on, not Codex's. */
   claude: boolean;
   timeout: number;
   limit: number;
@@ -348,7 +348,7 @@ export function defaultOptions(): Options {
     name: null,
     newSession: false,
     all: false,
-    codex: false,
+    skillHost: null,
     claude: false,
     timeout: config.defaultTimeout,
     limit: config.threadsListLimit,
@@ -386,7 +386,10 @@ function unknownOption(arg: string, usage = "Run codex-collab --help for usage")
   die(`Unknown option: ${arg}\n${usage}`);
 }
 
-export function parseOptions(args: string[], { allowResume = true, usage }: { allowResume?: boolean; usage?: string } = {}): { positional: string[]; options: Options } {
+export function parseOptions(
+  args: string[],
+  { allowResume = true, allowSkillHost = false, usage = "Run codex-collab --help for usage" }: { allowResume?: boolean; allowSkillHost?: boolean; usage?: string } = {},
+): { positional: string[]; options: Options } {
   const options = defaultOptions();
   const positional: string[] = [];
 
@@ -627,8 +630,10 @@ export function parseOptions(args: string[], { allowResume = true, usage }: { al
         process.exit(1);
       }
       options.name = argv[++i];
-    } else if (arg === "--codex") {
-      options.codex = true;
+    } else if (arg === "--host" && allowSkillHost) {
+      if (options.skillHost !== null) die(`--host may only be specified once.\n${usage}`);
+      if (!hasFlagValue(argv, i)) die(`--host requires a value.\n${usage}`);
+      options.skillHost = argv[++i];
     } else if (arg === "--claude") {
       options.claude = true;
     } else if (arg === "--yes") {

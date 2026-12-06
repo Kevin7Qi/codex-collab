@@ -67,7 +67,7 @@ generate_skill_md() {
   # installed SKILL.md before bun even runs, so a render failure (set -e)
   # would leave a dev install with an empty file and the old one gone.
   out_tmp=$(mktemp)
-  bun "$entry" skill render --claude > "$out_tmp"
+  bun "$entry" skill render --host claude > "$out_tmp"
   # Remove old file/symlink so a stale symlink is never written through.
   rm -f "$out"
   mv "$out_tmp" "$out"
@@ -75,13 +75,13 @@ generate_skill_md() {
 
 # The Codex-side skill: what a Codex session reads to learn that
 # `codex-collab peers` / `send` reach the Claude Code sessions in its
-# workspace. Same renderer, `--codex`.
+# workspace. Same renderer, `--host codex`.
 generate_codex_skill_md() {
   local entry="$1" out="$2" out_tmp
   # Render OUTSIDE Codex's skills directory: a failed render (set -e) must
   # not leave a stray file where Codex scans for skills.
   out_tmp="$(mktemp)"
-  bun "$entry" skill render --codex > "$out_tmp"
+  bun "$entry" skill render --host codex > "$out_tmp"
   mkdir -p "$(dirname "$out")"
   mv "$out_tmp" "$out"
 }

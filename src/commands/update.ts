@@ -45,17 +45,19 @@ import { die, parseOptions, requireConsent } from "./shared";
 // ---------------------------------------------------------------------------
 
 export async function handleSkill(args: string[]): Promise<void> {
-  const renderUsage = "Usage: codex-collab skill render --claude|--codex";
-  const renderFlags = "  --claude: Claude Code loads it to work with Codex\n  --codex: Codex loads it to work with Claude Code";
-  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]\n${renderFlags}`;
-  const { positional, options } = parseOptions(args, { usage });
+  const renderUsage = "Usage: codex-collab skill render --host claude|codex";
+  const hosts = "  claude: Claude Code loads the skill to work with Codex\n  codex: Codex loads the skill to work with Claude Code";
+  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]\n${hosts}`;
+  const { positional, options } = parseOptions(args, { allowSkillHost: true, usage });
   const sub = positional[0];
 
   if (sub === "render") {
-    if (positional.length !== 1 || args.length !== 2 || options.claude === options.codex) {
-      die(`Choose exactly one skill to render.\n${renderUsage}\n${renderFlags}`);
+    const host = options.skillHost;
+    const expectedLength = args.some(arg => arg.startsWith("--host=")) ? 2 : 3;
+    if (positional.length !== 1 || args.length !== expectedLength || (host !== "claude" && host !== "codex")) {
+      die(`Choose exactly one supported host.\n${renderUsage}\n${hosts}`);
     }
-    process.stdout.write(options.codex ? expectedCodexSkillMd() : expectedSkillMd());
+    process.stdout.write(host === "codex" ? expectedCodexSkillMd() : expectedSkillMd());
     return;
   }
 
@@ -71,9 +73,10 @@ export async function handleSkill(args: string[]): Promise<void> {
     die(`Unknown skill subcommand: ${sub ?? "(none)"}\n${usage}`);
   }
 
-  if (options.codex || options.claude) {
-    die("--claude and --codex apply to `skill render`; `skill sync` covers every file codex-collab installs.");
+  if (options.skillHost !== null) {
+    die("--host applies to `skill render`; `skill sync` covers every file codex-collab installs.");
   }
+  if (options.claude) die(`Unknown option: --claude\n${usage}`);
   const dir = skillInstallDir();
   if (!existsSync(dir)) {
     die(`No installed skill at ${dir} — run the installer first (install.sh / install.ps1).`);
