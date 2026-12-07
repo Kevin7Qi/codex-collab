@@ -19,6 +19,7 @@ import { resolveMailboxDir } from "../config";
 import { listPendingQuestions, sanitizeForTerminal, QUESTION_POLL_INTERVAL_MS } from "../questions";
 import { listRuns } from "../threads";
 import { shellQuote } from "../approvals";
+import { isAlive } from "../process";
 import { getWorkspacePaths, parseOptions, readPidFile } from "./shared";
 import type { QuestionRecord, RunRecord } from "../types";
 
@@ -87,12 +88,7 @@ export function isRunAlive(run: RunRecord, pidsDir: string): boolean {
 }
 
 function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== "ESRCH";
-  }
+  return isAlive(pid);
 }
 
 /** "expires in 4m" / "expires in 40s", empty when unparseable. */

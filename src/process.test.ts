@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { terminateProcessTree, isProcessAlive, waitForProcessTreeExit } from "./process";
+import { describe, expect, spyOn, test } from "bun:test";
+import { terminateProcessTree, isProcessAlive, isAlive, inspectWindowsProcess, waitForProcessTreeExit } from "./process";
 import { spawn } from "child_process";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
@@ -169,6 +169,33 @@ describe("isProcessAlive", () => {
     // As non-root, kill(1, 0) throws EPERM — should still report alive.
     if (process.platform !== "win32" && process.getuid?.() !== 0) {
       expect(isProcessAlive(1)).toBe(true);
+    }
+  });
+
+  test.skipIf(process.platform !== "win32")("uses Win32 OpenProcess instead of process.kill(pid, 0) on Windows", async () => {
+    const kill = spyOn(process, "kill");
+    try {
+      const self = inspectWindowsProcess(process.pid);
+      expect(self.state).toBe("live");
+      if (self.state === "live") expect(self.startTime).toMatch(/^\d{18}$/);
+      expect(isProcessAlive(process.pid)).toBe(true);
+      expect(isAlive(process.pid)).toBe(true);
+      expect(inspectWindowsProcess(99999999)).toEqual({ state: "dead" });
+      expect(inspectWindowsProcess(0)).toEqual({ state: "dead" });
+      expect(inspectWindowsProcess(-1)).toEqual({ state: "dead" });
+      expect(isProcessAlive(99999999)).toBe(false);
+      expect(isAlive(99999999)).toBe(false);
+
+      // An exited process whose handle is still open elsewhere must read as dead.
+      const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", windowsHide: true });
+      const pid = child.pid!;
+      await new Promise<void>((r) => child.once("exit", () => r()));
+      expect(inspectWindowsProcess(pid)).toEqual({ state: "dead" });
+      expect(isProcessAlive(pid)).toBe(false);
+      expect(isAlive(pid)).toBe(false);
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
     }
   });
 });

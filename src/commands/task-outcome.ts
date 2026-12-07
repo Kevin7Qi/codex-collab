@@ -7,6 +7,7 @@
 // Nothing here parses a command line.
 
 import { resolve } from "node:path";
+import type { procIdentity } from "../claude-registry";
 import { describeModelChoice, promptNow, remoteControlReaches } from "../claude-sessions";
 import { FINAL_STATUSES, loadSettled, nextTurnAfter, type TaskRecord, type TaskStatus } from "../claude-tasks";
 import { describeTrouble, describeTurnError, turnEndedOnError, turnTrouble } from "../claude-transcript";
@@ -148,11 +149,16 @@ export function laterFromSession(stateDir: string, record: TaskRecord): ChannelM
 
 /** Poll a task until it is final or `timeoutMs` has passed; returns it as it
  *  then stands. null when the record has disappeared. */
-export async function waitForTask(stateDir: string, id: string, timeoutMs: number): Promise<TaskRecord | null> {
+export async function waitForTask(
+  stateDir: string,
+  id: string,
+  timeoutMs: number,
+  identify?: typeof procIdentity,
+): Promise<TaskRecord | null> {
   const pollMs = Number(process.env.CODEX_COLLAB_TASK_POLL_MS) || 250;
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const now = loadSettled(stateDir, id);
+    const now = loadSettled(stateDir, id, identify);
     if (!now) return null;
     if (FINAL_STATUSES.has(now.status) || Date.now() >= deadline) return now;
     await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))));

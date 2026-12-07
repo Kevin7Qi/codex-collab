@@ -24,6 +24,7 @@ import {
   type WorkspacePaths,
 } from "./shared";
 import { formatAge } from "../format";
+import { isAlive } from "../process";
 
 const POLL_INTERVAL_MS = 300;
 
@@ -71,12 +72,7 @@ function readNewBytes(logPath: string, offset: number, maxOffset: number | null 
  *  thread-level check. Exported for tests. */
 export function runIsLive(run: RunRecord, pidsDir: string): boolean {
   if (typeof run.pid === "number" && run.pid > 0) {
-    try {
-      process.kill(run.pid, 0);
-      return true;
-    } catch (e) {
-      return (e as NodeJS.ErrnoException).code !== "ESRCH";
-    }
+    return isAlive(run.pid);
   }
   return isThreadProcessAlive(pidsDir, run.shortId);
 }

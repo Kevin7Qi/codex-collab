@@ -50,6 +50,7 @@ import { localAddress, privateSocketUmask } from "./local-ipc";
 import { matchesPeerAuth, newPeerToken, peerAuthFrame, removePeerEntry, writePeerEntry } from "./claude-registry";
 import { type InboundMessage, parseEnvelope, peerModeFor, buildEnvelope } from "./claude-envelope";
 import { buildDelegation } from "./codex-session";
+import { isAlive } from "./process";
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 
@@ -692,7 +693,7 @@ export function peerCapability(): { ok: boolean; reason: string } {
         // reflection, and reports messaging as supported on a Claude Code
         // that binds no sockets. hasLiveSessions already excludes them.
         if (isCodexCollabSocket(entry.messagingSocketPath)) continue;
-        process.kill(entry.pid, 0);
+        if (!isAlive(entry.pid)) continue;
         live++;
         if (typeof entry.messagingSocketPath === "string") reachable++;
       } catch { /* dead or unreadable — not a live session */ }
