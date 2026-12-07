@@ -211,6 +211,7 @@ export async function handleConfig(args: string[]): Promise<void> {
     } else {
       console.log(`${key}: (not set — auto-detected)`);
     }
+    console.log(`Accepts: ${VALID_KEYS[key].hint}`);
     return;
   }
 

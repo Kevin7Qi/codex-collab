@@ -7,6 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import pkg from "../package.json";
 import { shellOperators } from "./test-helpers";
+import { HELP_COMMANDS } from "./help";
 
 setDefaultTimeout(10_000);
 
@@ -75,22 +76,40 @@ describe("CLI version", () => {
 });
 
 describe("CLI valid commands", () => {
-  it("--help prints usage and exits 0", () => {
+  it("--help prints a short index of the commands and exits 0", () => {
     const { stdout, exitCode } = run("--help");
     expect(exitCode).toBe(0);
-    expect(stdout).toContain("codex-collab");
-    expect(stdout).toContain("Usage:");
-    expect(stdout).toContain("messages [<id>]");
-    expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
-    expect(stdout).toContain("8  thread held by another Codex process");
-    expect(stdout).toMatch(/--json\s+JSON output \(threads, peek, peers, tasks, task\)/);
-    expect(stdout).toContain("skill render --host claude|codex");
-    expect(stdout).toContain("claude: Claude Code loads it to work with Codex");
-    expect(stdout).toContain("codex: Codex loads it to work with Claude Code");
-    expect(stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
+    expect(stdout).toContain("Usage: codex-collab <command>");
+    expect(stdout).toContain("codex-collab <command> --help");
+    const lines = stdout.trimEnd().split("\n");
+    expect(lines.length).toBeLessThanOrEqual(60);
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(80);
+    for (const command of HELP_COMMANDS) expect(stdout).toMatch(new RegExp(`\\b${command}\\b`));
+    // The index names no harness: which ones a session can reach changes.
+    expect(stdout).not.toContain("Claude");
   });
 
-  it("send, peers, task, tasks and messages --help print the page for working with Claude Code; other commands print the general help", () => {
+  it("<command> --help prints that command's page, not the index", () => {
+    for (const command of HELP_COMMANDS) {
+      const { stdout, exitCode } = run(command, "--help");
+      expect(exitCode).toBe(0);
+      expect(stdout, command).not.toContain("Usage: codex-collab <command>");
+      expect(stdout, command).toMatch(new RegExp(`\\b${command}\\b`));
+      for (const line of stdout.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    }
+    const runPage = run("run", "--help").stdout;
+    expect(runPage).toMatch(/resume the run or\s+rerun the review with a longer --timeout/);
+    expect(runPage).toContain("8  thread held by another Codex process");
+    expect(run("review", "--help").stdout).toContain("8  thread held by another Codex process");
+    expect(run("threads", "--help").stdout).toMatch(/--json\s+JSON output/);
+    const skill = run("skill", "--help").stdout;
+    expect(skill).toContain("skill render --host claude|codex");
+    expect(skill).toContain("claude: Claude Code loads it to work with Codex");
+    expect(skill).toContain("codex: Codex loads it to work with Claude Code");
+    expect(run("config", "--help").stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
+  });
+
+  it("send, peers, task, tasks and messages --help print the page for working with Claude Code", () => {
     for (const command of ["send", "peers", "task", "tasks", "messages"]) {
       const { stdout, exitCode } = run(command, "--help");
       expect(exitCode).toBe(0);
@@ -111,9 +130,6 @@ describe("CLI valid commands", () => {
       for (const line of examples) expect(shellOperators(line), line).toEqual([]);
       expect(stdout).toContain("--file <path>         Read the message from a file. Run by Codex, it reads\n                        only inside the folder the Codex session works in.");
     }
-    const general = run("run", "--help");
-    expect(general.stdout).toContain("Usage: codex-collab <command>");
-    expect(general.stdout).toContain("'codex-collab send --help' covers");
   });
 
   it("no args prints help and exits 0", () => {

@@ -242,8 +242,8 @@ describe("CLI help mentions peek", () => {
     expect(r.stdout).toContain("peek");
   });
 
-  test("--help lists --full option", () => {
-    const r = runCli(["--help"]);
+  test("peek --help lists --full option", () => {
+    const r = runCli(["peek", "--help"]);
     expect(r.exitCode).toBe(0);
     expect(r.stdout).toContain("--full");
   });
