@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { peerCapability, COLLAB_MODES, readConfiguredMode, resolveCollabMode, readPeerState, type PeerState } from "../peer";
 import { SERVER_PREFERENCES, controlSocketPath, serverPreference } from "../shared-server";
 import { CLAUDE_EFFORTS, CLAUDE_MODEL_TIERS, DEFAULT_SPAWN_AUTOCOMPACT, DEFAULT_SPAWN_EFFORT, DEFAULT_SPAWN_LINGER_SEC, DEFAULT_SPAWN_RESUME_SEC, describeModelChoice, isAutocompactWindow, isModelName, isSpawnEffortSetting, spawnEffortFor } from "../claude-sessions";
-import { codexRuleEnabled, codexRulesInSync, codexRulesInstallPath, codexSkillInSync, codexSkillInstallDir, installCodexRules, removeCodexRules } from "../skill";
+import { codexRuleEnabled, codexRulesInSync, codexRulesInstallPath, codexSkillInSync, codexSkillInstallDir, expectedCodexRules, installCodexRules, removeCodexRules } from "../skill";
 import { claudeConfigFile, claudeTrusts, codexConfigFile, codexTrust, isSpawnTrustSetting, trustReachesHome } from "../claude-trust";
 import { codexHookEnabled, codexHooksInSync, codexHooksPath, forgetHookRuns, hooksAfterOurs, installCodexHooks, lastHookRun, ourHooksPrint, removeCodexHooks, restoreCodexHooks, snapshotCodexHooks } from "../codex-hooks";
 import { DEFAULT_ADDRESS_IDLE_SEC, claimEveryMessage } from "../claude-channel";
@@ -126,6 +126,16 @@ import { isAlive } from "../process";
 // ---------------------------------------------------------------------------
 
 export async function handleConfig(args: string[]): Promise<void> {
+  const printIndex = args.indexOf("--print");
+  const endOfOptions = args.indexOf("--");
+  if (printIndex !== -1) {
+    const argCount = endOfOptions === args.length - 1 ? endOfOptions : args.length;
+    if (argCount !== 2 || !args.includes("codex-rule") || (endOfOptions !== -1 && endOfOptions < printIndex)) {
+      die("Usage: codex-collab config codex-rule --print");
+    }
+    process.stdout.write(expectedCodexRules());
+    return;
+  }
   const { positional, options } = parseOptions(args);
 
   const VALID_KEYS: Record<string, { validate: (v: string) => boolean; hint: string }> = {

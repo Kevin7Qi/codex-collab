@@ -78,9 +78,8 @@ function Generate-SkillMd {
     $prevEncoding = [Console]::OutputEncoding
     try {
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-        $renderArgs = @("skill", "render")
-        if ($Codex) { $renderArgs += "--codex" }
-        $lines = & bun $Entry @renderArgs
+        $skillHost = if ($Codex) { "codex" } else { "claude" }
+        $lines = & bun $Entry skill render --host $skillHost
         if ($LASTEXITCODE -ne 0) { throw "'skill render' failed with exit code $LASTEXITCODE" }
     } finally {
         [Console]::OutputEncoding = $prevEncoding

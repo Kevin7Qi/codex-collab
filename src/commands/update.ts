@@ -45,32 +45,39 @@ import { die, parseOptions, requireConsent } from "./shared";
 // ---------------------------------------------------------------------------
 
 export async function handleSkill(args: string[]): Promise<void> {
-  const { positional, options } = parseOptions(args);
+  const renderUsage = "Usage: codex-collab skill render --host claude|codex";
+  const hosts = "  claude: Claude Code loads the skill to work with Codex\n  codex: Codex loads the skill to work with Claude Code";
+  const usage = `${renderUsage}\n       codex-collab skill sync [--yes]\n${hosts}`;
+  const { positional, options } = parseOptions(args, { allowSkillHost: true, usage });
   const sub = positional[0];
+
+  if (sub === "render") {
+    const host = options.skillHost;
+    const expectedLength = args.some(arg => arg.startsWith("--host=")) ? 2 : 3;
+    const argCount = args.at(-1) === "--" ? args.length - 1 : args.length;
+    if (positional.length !== 1 || !args.includes("render") || argCount !== expectedLength || (host !== "claude" && host !== "codex")) {
+      die(`Choose exactly one supported host.\n${renderUsage}\n${hosts}`);
+    }
+    process.stdout.write(host === "codex" ? expectedCodexSkillMd() : expectedSkillMd());
+    return;
+  }
 
   // Exactly one positional: a trailing token here is a mistake worth failing
   // on — notably `--yes=false`, which parseOptions expands into `--yes` (set!)
   // plus a stray "false" positional; silently ignoring it would treat an
   // explicitly withheld consent as granted.
   if (positional.length > 1) {
-    die(`Unexpected argument: ${positional[1]}\nUsage: codex-collab skill <sync|render> [--codex] [--yes]`);
-  }
-
-  // render: print the SKILL.md this binary generates (embedded source +
-  // current template table), or with --codex the Codex-side skill. Pure
-  // output — the installers pipe it to a file.
-  if (sub === "render") {
-    process.stdout.write(options.rules ? expectedCodexRules() : options.codex ? expectedCodexSkillMd() : expectedSkillMd());
-    return;
+    die(`Unexpected argument: ${positional[1]}\n${usage}`);
   }
 
   if (sub !== "sync") {
-    die(`Unknown skill subcommand: ${sub ?? "(none)"}\nUsage: codex-collab skill <sync|render> [--codex] [--yes]`);
+    die(`Unknown skill subcommand: ${sub ?? "(none)"}\n${usage}`);
   }
 
-  if (options.codex || options.rules) {
-    die("--codex and --rules apply to `skill render`; `skill sync` covers every file codex-collab installs.");
+  if (options.skillHost !== null) {
+    die("--host applies to `skill render`; `skill sync` covers every file codex-collab installs.");
   }
+  if (options.claude) die(`Unknown option: --claude\n${usage}`);
   const dir = skillInstallDir();
   if (!existsSync(dir)) {
     die(`No installed skill at ${dir} — run the installer first (install.sh / install.ps1).`);
