@@ -29,6 +29,8 @@ bun run test:ci       # typecheck + tests the way CI runs them: no `claude` on P
 
 RUN_INTEGRATION=1 bun test   # include integration tests (requires codex CLI + credentials)
 RUN_UPDATE_E2E=1 bun test src/update-e2e.test.ts   # self-update E2E against a local mock release host (POSIX, requires codex CLI)
+CODEX_COLLAB_CONTRACTS=1 bun test contracts/   # contract tests against the live codex and claude CLIs (signed in; spends a few trivial model turns)
+bun run test:fake-models   # real CLIs against scripted loopback model APIs, no sign-in (see scripts/fake-models/README.md)
 ```
 
 All tests must pass and type checking must be clean before submitting a PR.
@@ -68,10 +70,11 @@ The codebase is organized into focused modules:
 ```bash
 # 1. Bump the version
 #    edit package.json "version" (e.g. 0.3.0), commit
-# 2. Tag and publish — release notes double as the changelog `update` shows users
+# 2. Tag and publish — release notes double as the changelog `update` shows users,
+#    so write them by hand: short, only what users care about, no PR list
 git tag v0.3.0
 git push origin main v0.3.0
-gh release create v0.3.0 --generate-notes
+gh release create v0.3.0 --notes-file notes.md
 ```
 
 The tag must be `v<version>` matching `package.json` — `update` compares the release tag against the binary's embedded version and downloads the tag's source tarball (built locally by the release's own installer).

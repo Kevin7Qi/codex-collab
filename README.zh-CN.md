@@ -114,6 +114,8 @@ codex-collab health
 powershell -ExecutionPolicy Bypass -File install.ps1 -Dev
 ```
 
+运行 `bun run test:fake-models`，可在无需登录的情况下，用真实的 Codex 与 Claude Code CLI 对接脚本化的本地回环模型 API。它使用 PATH 上的 Git、Bun 和这两个 CLI；加上 `--install` 可下载并缓存固定版本的 CLI（需要 Node.js，首次运行还需能访问 npm registry）。各场景与局限见[测试工具说明](scripts/fake-models/README.md)。
+
 </details>
 
 ### 卸载
@@ -179,6 +181,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `progress <id>` | 查看近期活动（日志尾部） |
 | `peek <id>` | 从 app server 查看最近的会话片段 |
 | `config [key] [value]` | 查看或设置持久化默认值 |
+| `config codex-rule --print` | 打印 Codex exec-policy 规则，但不启用也不安装它 |
 | `models` | 列出可用模型 |
 | `templates` | 列出可用提示词模板 |
 
@@ -192,6 +195,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `delete <id> [--purge]` | 归档会话（可用 `codex unarchive` 恢复）并删除本地文件；`--purge` 则在服务端永久删除 |
 | `clean` | 清理过期日志和失效映射 |
 | `skill sync [--yes]` | 当已安装的 SKILL.md 与可执行文件或模板集不一致时重新生成。先打印 diff，确认后才写入 |
+| `skill render --host claude\|codex` | 打印生成的 SKILL.md（`claude`：Claude Code 加载、用于与 Codex 协作的技能；`codex`：Codex 加载、用于与 Claude Code 协作的技能）。供安装脚本使用 |
 | `update` | 检查是否有新版本，确认后下载安装。详见[升级](#升级) |
 | `uninstall [--yes] [--purge]` | 从本机移除 codex-collab，确认后执行；除非你要求一并删除（`--purge`），其记录会保留。详见[卸载](#卸载) |
 | `health` | 检查依赖项、登录状态，显示 broker 当前连接的 app-server，并报告 Codex 端技能安装与执行策略状态 |
@@ -310,7 +314,7 @@ codex-collab peer up      # 启动 broker 并注册 Codex；单独执行 `peer` 
 
 在 Codex 会话中，`codex-collab send <name> "message"` 将消息作为一项任务交给工作区内的某个 Claude Code 会话并等待回复（默认 600 秒）。等待时限只约束命令本身：发出后四小时内到达的回复同样会被保存，可用 `task wait` / `task result` 取回（退出码 0 已回复、3 仍在进行、5 停在确认提示、1 不会再有回复：失败、会话已结束或任务过期）。对于由 `send` 启动的会话，它停在你可通过 Remote Control 应答的提示上等待的时间不计入这四小时；你应答之后，它至少还有 `linger` 秒用于回复。无存活会话时 `send` 自动启动后台会话，空闲 60 分钟后停止。每次 `send` 与 `peers stop` 需经审批，`config codex-rule on`（实验性）可免除。安装脚本安装的 `claude-collab` 技能为 Codex 描述了这些命令。
 
-每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on` 后，若该线程在 Codex 的共享 app-server 上处于空闲，则会为它新开一个轮次送达。
+每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on`（需要 `codex-hook`）后，若该线程在 Codex 的共享 app-server 上处于空闲，或是 codex-collab 自己运行过的线程（以一次分离运行恢复），则会为它新开一个轮次送达。
 
 | 命令 | 说明 |
 |------|------|

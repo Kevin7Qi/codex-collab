@@ -114,7 +114,7 @@ Use `--dev` to symlink source files for live-reloading instead of building a bun
 powershell -ExecutionPolicy Bypass -File install.ps1 -Dev
 ```
 
-Run `bun run test:fake-models` to exercise the real Codex and Claude Code CLIs against scripted loopback model APIs, without signing in. It uses Git, Bun, and both CLIs on PATH; add `--install` to download and cache pinned CLI versions (requires Node.js and npm registry access on the first run). See [the harness guide](scripts/fake-models/README.md) for individual scenarios and limitations.
+Run `bun run test:fake-models` to exercise the real Codex and Claude Code CLIs against scripted loopback model APIs, without signing in. It uses Git, Bun, and both CLIs on PATH; add `--install` to download and cache pinned CLI versions (needs Node.js, and npm registry access on the first run). See [the harness guide](scripts/fake-models/README.md) for individual scenarios and limitations.
 
 </details>
 
@@ -181,6 +181,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `progress <id>` | Recent activity (tail of the log) |
 | `peek <id>` | Recent conversation slice from the server |
 | `config [key] [value]` | Show or set persistent defaults |
+| `config codex-rule --print` | Print the Codex exec-policy rule without enabling or installing it |
 | `models` | List available models |
 | `templates` | List available prompt templates |
 
@@ -194,6 +195,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `delete <id> [--purge]` | Archive a thread (recoverable via `codex unarchive`) and delete local files; `--purge` deletes it server-side instead |
 | `clean` | Delete old logs and stale mappings |
 | `skill sync [--yes]` | Regenerate the installed SKILL.md when it drifts from the binary or template set. Prints the diff, applies only on confirmation |
+| `skill render --host claude\|codex` | Print the generated SKILL.md (`claude`: the one Claude Code loads to work with Codex; `codex`: the one Codex loads to work with Claude Code). Used by the installers |
 | `update` | Check for a newer release and install it with confirmation. See [Upgrading](#upgrading) |
 | `uninstall [--yes] [--purge]` | Remove codex-collab from this machine, with confirmation; its records stay unless you say they go too (`--purge`). See [Uninstalling](#uninstalling) |
 | `health` | Check dependencies and authentication, name the app-server the broker runs on, and report Codex-side skill and exec-policy status |
@@ -310,7 +312,7 @@ After `peer up`, `ListAgents` shows `codex(myproject-a1b2c3)` — message it and
 
 From Codex's own sessions, `codex-collab send <name> "message"` hands a Claude Code session in the workspace a message as a task and waits for its reply (default 600 s). The wait bounds the command only: a reply that comes within four hours of sending is kept for `task wait` / `task result` (exit 0 replied, 3 still running, 5 stopped at a prompt, 1 no reply will come: failed, lost or expired). For a session `send` started, time it waits at a prompt you can answer through Remote Control does not count toward those hours, and once you answer one it has at least `linger` seconds to reply. With none live, `send` starts a background session that stops after 60 idle minutes. Codex asks before each `send` and `peers stop` unless `config codex-rule on` (experimental). The installed `claude-collab` skill teaches Codex these commands.
 
-Each Codex thread sends from one address of its own, `codex(<thread>-<workspace>)`, which stays open while a Claude Code session it has talked to runs and something passes through it at least once a day (`config address-idle`; the thread's next `send` opens it again): Claude replies there, and can write there later with anything the thread should know. Whatever arrives is kept for the thread and reaches it in the output of `send` and `task`; with `config codex-hook on`, also inside the thread's own turns (after a tool call, when a turn would end, or with your next message); and with `config codex-wake on`, as a new turn when the thread is idle on Codex's shared app-server.
+Each Codex thread sends from one address of its own, `codex(<thread>-<workspace>)`, which stays open while a Claude Code session it has talked to runs and something passes through it at least once a day (`config address-idle`; the thread's next `send` opens it again): Claude replies there, and can write there later with anything the thread should know. Whatever arrives is kept for the thread and reaches it in the output of `send` and `task`; with `config codex-hook on`, also inside the thread's own turns (after a tool call, when a turn would end, or with your next message); and with `config codex-wake on` (which needs `codex-hook`), as a new turn when the thread is idle on Codex's shared app-server or is one codex-collab ran itself, which it resumes as a detached run.
 
 | Command | Description |
 |---------|-------------|
