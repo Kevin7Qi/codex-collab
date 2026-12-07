@@ -84,6 +84,10 @@ describe("CLI valid commands", () => {
     expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
     expect(stdout).toContain("8  thread held by another Codex process");
     expect(stdout).toMatch(/--json\s+\[threads, peek, peers, tasks, task\] JSON output/);
+    expect(stdout).toContain("skill render --host claude|codex");
+    expect(stdout).toContain("claude: Claude Code loads it to work with Codex");
+    expect(stdout).toContain("codex: Codex loads it to work with Claude Code");
+    expect(stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
   });
 
   it("send, peers, task, tasks and messages --help print the page for working with Claude Code; other commands print the general help", () => {
@@ -420,21 +424,106 @@ describe("CLI questions <id>", () => {
 });
 
 // ---------------------------------------------------------------------------
-// skill render --codex
+// skill render and config codex-rule --print
 // ---------------------------------------------------------------------------
 
-describe("CLI skill render --codex", () => {
+describe("CLI skill render", () => {
   it("prints the Codex-side skill, distinct from Claude's", () => {
-    const codex = run("skill", "render", "--codex");
+    const codex = run("skill", "render", "--host", "codex");
     expect(codex.exitCode).toBe(0);
     expect(codex.stdout).toContain("name: claude-collab");
     expect(codex.stdout).toContain("codex-collab send");
     expect(codex.stdout).not.toContain("<!-- TEMPLATES -->");
-    const claude = run("skill", "render");
+    const claude = run("skill", "render", "--host", "claude");
+    expect(claude.exitCode).toBe(0);
     expect(claude.stdout).not.toBe(codex.stdout);
     // Common to both render modes (the peer-only block is absent without a
     // capable claude on PATH, and always on Windows).
     expect(claude.stdout).toContain("name: codex-collab");
+  });
+
+  it("accepts --host before the command and in equals form", () => {
+    const claude = run("--host", "claude", "skill", "render");
+    expect(claude.exitCode).toBe(0);
+    expect(claude.stdout).toContain("name: codex-collab");
+    const codex = run("skill", "render", "--host=codex");
+    expect(codex.exitCode).toBe(0);
+    expect(codex.stdout).toContain("name: claude-collab");
+  });
+
+  it("accepts a trailing -- without changing the rendered skill", () => {
+    for (const args of [["--host", "codex"], ["--host=claude"]]) {
+      const expected = run("skill", "render", ...args);
+      expect(expected.exitCode).toBe(0);
+      expect(run("skill", "render", ...args, "--")).toEqual(expected);
+    }
+  });
+
+  it("does not accept a render subcommand split out of another flag", () => {
+    const result = run("skill", "--yes=render", "--host=claude");
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("skill render --host claude|codex");
+  });
+
+  it.each([
+    [], ["--host"], ["--host", "unknown"], ["--host", "claude", "--host", "codex"],
+    ["--host=codex", "--host=codex"], ["--unknown"], ["--rules"],
+    ["--claude"], ["--codex"], ["--host", "claude", "--yes"],
+    ["--host", "codex", "--", "extra"], ["--host", "codex", "--", "--"],
+  ].map(flags => [flags]))(
+    "requires exactly one supported host (got %j)",
+    (flags) => {
+      const result = run("skill", "render", ...flags);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("skill render --host claude|codex");
+      expect(result.stderr).toContain("claude: Claude Code loads the skill to work with Codex");
+      expect(result.stderr).toContain("codex: Codex loads the skill to work with Claude Code");
+    },
+  );
+});
+
+describe("CLI config codex-rule --print", () => {
+  it("prints the opt-in rule", () => {
+    const result = run("config", "codex-rule", "--print");
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('prefix_rule(pattern=["codex-collab", "send"], decision="allow")');
+    expect(result.stdout).toContain('prefix_rule(pattern=["codex-collab", "peers", "stop"], decision="allow")');
+  });
+
+  it("accepts a trailing -- without changing the printed rule", () => {
+    const expected = run("config", "codex-rule", "--print");
+    expect(expected.exitCode).toBe(0);
+    expect(run("config", "codex-rule", "--print", "--")).toEqual(expected);
+  });
+
+  it("also accepts --print before the config key", () => {
+    const expected = run("config", "codex-rule", "--print");
+    expect(expected.exitCode).toBe(0);
+    expect(run("config", "--print", "codex-rule")).toEqual(expected);
+  });
+
+  it("rejects --print combined with a setting change", () => {
+    const before = run("config", "codex-rule");
+    expect(before.exitCode).toBe(0);
+    for (const args of [["--print", "on"], ["on", "--print"], ["on", "--", "--print"]]) {
+      const result = run("config", "codex-rule", ...args);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("Usage: codex-collab config codex-rule --print");
+    }
+    expect(run("config", "codex-rule")).toEqual(before);
+    expect(existsSync(join(TEST_HOME, ".codex", "rules", "codex-collab.rules"))).toBe(false);
+  });
+
+  it("rejects arguments after --", () => {
+    for (const arg of ["extra", "--"]) {
+      const result = run("config", "codex-rule", "--print", "--", arg);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("Usage: codex-collab config codex-rule --print");
+    }
   });
 });
 
@@ -473,7 +562,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
 
   it("sync creates a missing Codex skill only with consent, and never writes the rule unasked", () => {
     mkdirSync(claudeDir, { recursive: true });
-    writeFileSync(join(claudeDir, "SKILL.md"), cli("skill", "render").stdout);
+    writeFileSync(join(claudeDir, "SKILL.md"), cli("skill", "render", "--host", "claude").stdout);
     const dry = cli("skill", "sync");
     expect(dry.exitCode).toBe(1);
     expect(dry.stdout).toContain(`Codex SKILL.md is not installed — it will be created at ${join(codexDir, "SKILL.md")}`);
@@ -481,7 +570,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     expect(existsSync(join(codexDir, "SKILL.md"))).toBe(false);
     const applied = cli("skill", "sync", "--yes");
     expect(applied.exitCode).toBe(0);
-    expect(readFileSync(join(codexDir, "SKILL.md"), "utf-8")).toBe(cli("skill", "render", "--codex").stdout);
+    expect(readFileSync(join(codexDir, "SKILL.md"), "utf-8")).toBe(cli("skill", "render", "--host", "codex").stdout);
     const again = cli("skill", "sync");
     expect(again.exitCode).toBe(0);
     expect(again.stdout).toContain("already up to date");
@@ -529,14 +618,20 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
   });
 
   it("config codex-rule on writes the rule, sync keeps it current, off removes it", () => {
+    const before = cli("config", "codex-rule");
+    expect(before.exitCode).toBe(0);
+    const printed = cli("config", "codex-rule", "--print");
+    expect(printed.exitCode).toBe(0);
+    expect(existsSync(rulesPath)).toBe(false);
+    expect(cli("config", "codex-rule").stdout).toBe(before.stdout);
     const on = cli("config", "codex-rule", "on");
     expect(on.exitCode).toBe(0);
     expect(on.stdout).toContain(`Wrote ${rulesPath}`);
-    expect(readFileSync(rulesPath, "utf-8")).toBe(cli("skill", "render", "--rules").stdout);
+    expect(readFileSync(rulesPath, "utf-8")).toBe(printed.stdout);
     writeFileSync(rulesPath, "stale\n");
     expect(cli("skill", "sync").stdout).toContain(`Codex rule at ${rulesPath}`);
     expect(cli("skill", "sync", "--yes").exitCode).toBe(0);
-    expect(readFileSync(rulesPath, "utf-8")).toBe(cli("skill", "render", "--rules").stdout);
+    expect(readFileSync(rulesPath, "utf-8")).toBe(cli("config", "codex-rule", "--print").stdout);
     const off = cli("config", "codex-rule", "off");
     expect(off.exitCode).toBe(0);
     expect(off.stdout).toContain(`Removed ${rulesPath}`);
@@ -563,7 +658,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     // The reverse: a rule in place that `off` removed is restored when the
     // setting cannot be saved, so Codex keeps the behaviour the config claims.
     mkdirSync(join(dirs, "codex-rules-unsaveable"), { recursive: true });
-    writeFileSync(rules, cli("skill", "render", "--rules").stdout);
+    writeFileSync(rules, cli("config", "codex-rule", "--print").stdout);
     const off = cliIn({ home: stuck, rules }, "config", "codex-rule", "off");
     expect(off.exitCode).toBe(1);
     expect(off.stderr).toContain("the rule was put back");
@@ -629,10 +724,18 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     expect(cli("config", "address-idle", "--unset").exitCode).toBe(0);
   });
 
-  it("--codex and --rules are refused on sync", () => {
-    const r = cli("skill", "sync", "--rules");
-    expect(r.exitCode).toBe(1);
-    expect(r.stderr).toContain("apply to `skill render`");
+  it("--host and the removed render flags are refused on sync", () => {
+    const host = cli("skill", "sync", "--host", "claude");
+    expect(host.exitCode).toBe(1);
+    expect(host.stderr).toContain("--host applies to `skill render`");
+    for (const flag of ["--claude", "--codex"]) {
+      const legacy = cli("skill", "sync", flag);
+      expect(legacy.exitCode).toBe(1);
+      expect(legacy.stderr).toContain(`Unknown option: ${flag}`);
+    }
+    const removed = cli("skill", "sync", "--rules");
+    expect(removed.exitCode).toBe(1);
+    expect(removed.stderr).toContain("Unknown option: --rules");
   });
 });
 

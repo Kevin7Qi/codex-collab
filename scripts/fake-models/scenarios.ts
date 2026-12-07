@@ -1070,10 +1070,10 @@ async function installState() {
   const installed = join(skillDir, "SKILL.md");
   mkdirSync(skillDir, { recursive: true });
   writeFileSync(installed, "fixture stale skill\n");
-  const render = await install("skill", "render");
-  const codex = await install("skill", "render", "--codex");
+  const render = await install("skill", "render", "--host", "claude");
+  const codex = await install("skill", "render", "--host", "codex");
   assert.notEqual(render, codex);
-  assert.match(await install("skill", "render", "--rules"), /prefix_rule/);
+  assert.match(await install("config", "codex-rule", "--print"), /prefix_rule/);
   const preview = await runInstall("skill", "sync");
   assert.equal(preview.code, 1, preview.output);
   assert.match(preview.output, /-fixture stale skill/);

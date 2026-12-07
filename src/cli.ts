@@ -306,6 +306,9 @@ Settings and what is available:
   config                  Show the saved defaults and list the keys
   config <key> [value]    Show one default and the values it accepts, or
                           set it (--unset: back to the built-in default)
+  config codex-rule --print
+                          Print the Codex exec-policy rule to stdout without
+                          enabling or installing it
   models [--claude]       List available Codex models (--claude: the Claude
                           models and efforts a session 'send' starts can
                           run on)
@@ -344,10 +347,10 @@ Housekeeping and installation:
                           Claude's SKILL.md and the Codex-side one — shows
                           the diffs and asks before writing (--yes: apply
                           without prompting)
-  skill render [--codex|--rules]
-                          Print the generated SKILL.md to stdout (--codex:
-                          the Codex-side skill; --rules: the opt-in Codex
-                          exec-policy rule); used by the installers
+  skill render --host claude|codex
+                          Print the generated SKILL.md to stdout:
+                          claude: Claude Code loads it to work with Codex
+                          codex: Codex loads it to work with Claude Code
   update                  Check GitHub for a newer release and show its
                           changelog; with consent (prompt or --yes) download,
                           build, and reinstall (--check: report only;
@@ -530,6 +533,7 @@ const VALUE_FLAGS = new Set([
   "--to",
   "--file",
   "--name",
+  "--host",
 ]);
 
 // Boolean flags recognized by commands/shared.ts parseOptions. Combined with
@@ -556,8 +560,6 @@ const BOOLEAN_FLAGS = new Set([
   "--no-spawn",
   "--new",
   "--fresh",
-  "--codex",
-  "--rules",
   "--claude",
   "--skip",
 ]);

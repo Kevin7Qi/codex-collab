@@ -141,10 +141,8 @@ export interface Options {
   name: string | null;
   /** peers: every workspace, not only this one (also lifts `threads`' limit). */
   all: boolean;
-  /** skill render: the Codex-side skill instead of Claude's. */
-  codex: boolean;
-  /** skill render: the opt-in Codex exec-policy rule. */
-  rules: boolean;
+  /** skill render: the host that loads the generated skill. */
+  skillHost: string | null;
   /** models: the Claude models a started session can run on, not Codex's. */
   claude: boolean;
   timeout: number;
@@ -350,8 +348,7 @@ export function defaultOptions(): Options {
     name: null,
     newSession: false,
     all: false,
-    codex: false,
-    rules: false,
+    skillHost: null,
     claude: false,
     timeout: config.defaultTimeout,
     limit: config.threadsListLimit,
@@ -385,11 +382,14 @@ function hasFlagValue(argv: string[], i: number): boolean {
   return !(next.length > 1 && next.startsWith("-") && !/^-\d/.test(next));
 }
 
-function unknownOption(arg: string): never {
-  die(`Unknown option: ${arg}\nRun codex-collab --help for usage`);
+function unknownOption(arg: string, usage = "Run codex-collab --help for usage"): never {
+  die(`Unknown option: ${arg}\n${usage}`);
 }
 
-export function parseOptions(args: string[], { allowResume = true } = {}): { positional: string[]; options: Options } {
+export function parseOptions(
+  args: string[],
+  { allowResume = true, allowSkillHost = false, usage = "Run codex-collab --help for usage" }: { allowResume?: boolean; allowSkillHost?: boolean; usage?: string } = {},
+): { positional: string[]; options: Options } {
   const options = defaultOptions();
   const positional: string[] = [];
 
@@ -630,10 +630,11 @@ export function parseOptions(args: string[], { allowResume = true } = {}): { pos
         process.exit(1);
       }
       options.name = argv[++i];
-    } else if (arg === "--codex") {
-      options.codex = true;
-    } else if (arg === "--rules") {
-      options.rules = true;
+    } else if (arg === "--host") {
+      if (!allowSkillHost) unknownOption(arg, usage);
+      if (options.skillHost !== null) die(`--host may only be specified once.\n${usage}`);
+      if (!hasFlagValue(argv, i)) die(`--host requires a value.\n${usage}`);
+      options.skillHost = argv[++i];
     } else if (arg === "--claude") {
       options.claude = true;
     } else if (arg === "--yes") {
@@ -644,7 +645,7 @@ export function parseOptions(args: string[], { allowResume = true } = {}): { pos
       options.skip = true;
     } else if (arg !== "-" && arg.startsWith("-")) {
       // Bare "-" is a positional by Unix convention (`run -` = prompt on stdin).
-      unknownOption(arg);
+      unknownOption(arg, usage);
     } else {
       positional.push(arg);
     }
