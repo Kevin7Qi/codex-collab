@@ -119,7 +119,7 @@ function commandLineOf(pid: number): string | null {
   try {
     return readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0").join(" ").trim() || null;
   } catch { /* no /proc: ask ps */ }
-  const ps = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf-8", timeout: 5000 });
+  const ps = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf-8", timeout: 5000, windowsHide: true });
   return ps.status === 0 && ps.stdout.trim() ? ps.stdout.trim() : null;
 }
 

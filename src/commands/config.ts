@@ -461,7 +461,7 @@ export function describeClaudeTrust(folder: string, claude: boolean | undefined,
 export async function handleHealth(args: string[]): Promise<void> {
   const { options } = parseOptions(args);
   const findCmd = process.platform === "win32" ? "where" : "which";
-  const which = Bun.spawnSync([findCmd, "codex"]);
+  const which = Bun.spawnSync([findCmd, "codex"], { windowsHide: true });
   if (which.exitCode !== 0) {
     die("codex CLI not found. Install: npm install -g @openai/codex");
   }

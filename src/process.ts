@@ -104,6 +104,7 @@ function processStartToken(pid: number): string | null {
     const r = spawnSync("ps", ["-o", "lstart=", "-p", String(pid)], {
       encoding: "utf-8",
       timeout: 2000,
+      windowsHide: true,
     });
     if (r.error || r.status !== 0) return null;
     const t = (r.stdout ?? "").trim();
@@ -128,6 +129,7 @@ export function processLooksLikeBun(pid: number): boolean {
     const r = spawnSync("ps", ["-o", "comm=", "-p", String(pid)], {
       encoding: "utf-8",
       timeout: 2000,
+      windowsHide: true,
     });
     if (r.error) return true; // ps itself failed — indeterminate
     if (r.status !== 0) return false; // no such process

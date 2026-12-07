@@ -58,7 +58,7 @@ function makeHome(): Home {
 }
 
 async function runCli(h: Home, ...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(["bun", "run", CLI, ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn(["bun", "run", CLI, ...args], { env: h.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", windowsHide: true });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { code, stdout, stderr };
 }
@@ -348,8 +348,8 @@ describe("uninstall", () => {
     install(h);
     // A runner is codex-collab's CLI; a pid some crashed runner's record still
     // names, and the system has since given to something else, is not.
-    const runner = Bun.spawn(["sh", "-c", "sleep 60; true", "codex-collab", "run"]);
-    const unrelated = Bun.spawn(["sleep", "60"]);
+    const runner = Bun.spawn(["sh", "-c", "sleep 60; true", "codex-collab", "run"], { windowsHide: true });
+    const unrelated = Bun.spawn(["sleep", "60"], { windowsHide: true });
     children.push(runner, unrelated);
     const run = (shortId: string, pid: number) => createRun(h.workspace, {
       runId: `run-${shortId}`, threadId: "0199a000-0000-7000-8000-000000000001", shortId, kind: "task", phase: null,
@@ -377,7 +377,7 @@ describe("uninstall", () => {
   linuxOnly("never signals a process it cannot check, and is held up by it", async () => {
     const h = makeHome();
     install(h);
-    const receiver = Bun.spawn(["sleep", "60"]);
+    const receiver = Bun.spawn(["sleep", "60"], { windowsHide: true });
     children.push(receiver);
     mkdirSync(join(h.workspace, "tasks"), { recursive: true });
     const now = new Date();
@@ -399,13 +399,13 @@ describe("uninstall", () => {
     const h = makeHome();
     install(h);
     // Each is known by its record and by the command it runs.
-    const receiver = Bun.spawn(["sh", "-c", "sleep 60; true", "recv-task"]);
-    const reaper = Bun.spawn(["sh", "-c", "sleep 60; true", "reap-claude", "cafe0001"]);
-    const host = Bun.spawn(["sh", "-c", "sleep 60; true", "channel-host"]);
+    const receiver = Bun.spawn(["sh", "-c", "sleep 60; true", "recv-task"], { windowsHide: true });
+    const reaper = Bun.spawn(["sh", "-c", "sleep 60; true", "reap-claude", "cafe0001"], { windowsHide: true });
+    const host = Bun.spawn(["sh", "-c", "sleep 60; true", "channel-host"], { windowsHide: true });
     // A process that only has a reaper's log name, or the pid a crashed
     // receiver's record still names, is left alone.
-    const stranger = Bun.spawn(["sleep", "60"]);
-    const reused = Bun.spawn(["sleep", "60"]);
+    const stranger = Bun.spawn(["sleep", "60"], { windowsHide: true });
+    const reused = Bun.spawn(["sleep", "60"], { windowsHide: true });
     children.push(receiver, reaper, host, stranger, reused);
     mkdirSync(join(h.workspace, "tasks"), { recursive: true });
     const now = new Date();

@@ -41,7 +41,7 @@ if (process.env.MOCK_SPAWN_GRANDCHILD) {
   const argv = process.env.MOCK_GRANDCHILD_STUBBORN === "1"
     ? ["bun", "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"]
     : ["sleep", "300"];
-  const child = Bun.spawn(argv);
+  const child = Bun.spawn(argv, { windowsHide: true });
   require("fs").writeFileSync(process.env.MOCK_SPAWN_GRANDCHILD, String(child.pid));
 }
 let buffer = "";
@@ -530,7 +530,7 @@ describe("AppServerClient", () => {
  *  as dead. */
 function grandchildAlive(pid: number): boolean {
   try { process.kill(pid, 0); } catch { return false; }
-  const stat = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)])
+  const stat = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { windowsHide: true })
     .stdout.toString().trim();
   return stat !== "" && !stat.startsWith("Z");
 }

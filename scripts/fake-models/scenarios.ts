@@ -40,7 +40,7 @@ let claudeUsed = false;
 async function command(argv: string[], env: Record<string, string> = {}, input?: string, timeout = 40_000) {
   const proc = Bun.spawn(argv, {
     cwd, env: { ...process.env, ...env }, stdin: input === undefined ? "ignore" : new Blob([input]),
-    stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL",
+    stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL", windowsHide: true,
   });
   const [code, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
   appendFileSync(commandLog, `$ ${argv.join(" ")}\nexit ${code}\n${stdout}${stderr}\n`);
@@ -205,7 +205,7 @@ async function review() {
 
 async function followWatch() {
   const markers = ["FIXTURE_GATE_WATCH_ONE", "FIXTURE_GATE_WATCH_TWO"];
-  const watch = Bun.spawn([...cli, "follow", "--watch"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 30000 });
+  const watch = Bun.spawn([...cli, "follow", "--watch"], { cwd, stdin: "ignore", stdout: "pipe", stderr: "inherit", timeout: 30000, windowsHide: true });
   let output = "";
   const read = (async () => {
     for await (const chunk of watch.stdout.pipeThrough(new TextDecoderStream())) output += chunk;
@@ -312,7 +312,7 @@ async function steer() {
   await stopBroker(stateDir);
   const socketPath = join(home, "steer-real.sock");
   const proc = Bun.spawn(toolCommand("codex", "app-server", "--listen", `unix://${socketPath}`),
-    { cwd, stdout: "ignore", stderr: "pipe" });
+    { cwd, stdout: "ignore", stderr: "pipe", windowsHide: true });
   const stderr = new Response(proc.stderr).text();
   let owner: AppServerClient | undefined;
   const first = "FIXTURE_GATE_REAL_STEER";

@@ -64,7 +64,7 @@ import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnR
 
 const onWindows = process.platform === "win32";
 const claudeProjectKey = (path: string) => onWindows ? path.replaceAll("\\", "/") : path;
-const deadChild = () => spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+const deadChild = () => spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", windowsHide: true });
 const fakeClaudeSource = join(import.meta.dir, "session-fixture.ts");
 const claudeAddress = (name: string) => onWindows ? `\\\\.\\pipe\\LOCAL\\claude-test-${name}-${randomUUID()}` : join(root, `${name}.sock`);
 let defaultAddress: string;
@@ -112,7 +112,7 @@ beforeAll(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "cc-sessions-")));
   defaultAddress = claudeAddress("default");
   if (onWindows) {
-    const build = Bun.spawn([process.execPath, "build", fakeClaudeSource, "--compile", "--outfile", join(root, "claude.exe")], { cwd: root, stderr: "pipe" });
+    const build = Bun.spawn([process.execPath, "build", fakeClaudeSource, "--compile", "--outfile", join(root, "claude.exe")], { cwd: root, stderr: "pipe", windowsHide: true });
     const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
     if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
   }
@@ -122,7 +122,7 @@ beforeAll(async () => {
   wsB = join(root, "ws-b");
   for (const d of [registry, jobs, wsA, join(wsA, "sub"), wsB]) mkdirSync(d, { recursive: true });
   // A workspace is a git checkout: its subdirectories resolve to its root.
-  spawnSync("git", ["init", "-q", wsA]);
+  spawnSync("git", ["init", "-q", wsA], { windowsHide: true });
   process.env.CODEX_COLLAB_SESSIONS_DIR = registry;
   // Claude Code's job states, faked as the registry is: the reaper and the
   // spawn read them, and must never read the user's.
@@ -1632,7 +1632,7 @@ describe("reaper", () => {
         writeFileSync(process.argv[1], process.argv[2]);
       });
       writeFileSync(1, "ready");
-    `, file, whole], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+    `, file, whole], { stdin: "pipe", stdout: "pipe", stderr: "inherit", windowsHide: true });
     const ready = writer.stdout.getReader();
     try {
       if ((await ready.read()).done) throw new Error("The registry writer exited before truncating the entry");

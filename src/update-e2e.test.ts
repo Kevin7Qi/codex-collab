@@ -20,7 +20,7 @@ const FAKE_VERSION = "9.9.9";
 const FAKE_TAG = `v${FAKE_VERSION}`;
 
 const codexPath = ((): string => {
-  const r = spawnSync(process.platform === "win32" ? "where" : "which", ["codex"], { encoding: "utf-8" });
+  const r = spawnSync(process.platform === "win32" ? "where" : "which", ["codex"], { encoding: "utf-8", windowsHide: true });
   return r.status === 0 ? (r.stdout ?? "").trim().split("\n")[0].trim() : "";
 })();
 
@@ -35,6 +35,7 @@ function sh(cmd: string[], opts: { cwd?: string; env?: Record<string, string | u
     env: { ...process.env, ...opts.env },
     timeout: 300_000,
     maxBuffer: 32 * 1024 * 1024,
+    windowsHide: true,
   });
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
