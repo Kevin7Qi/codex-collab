@@ -18,7 +18,7 @@ import { delimiter, join } from "node:path";
 const onWindows = process.platform === "win32";
 
 function which(name: string): string | null {
-  const r = spawnSync(onWindows ? "where" : "which", [name], { encoding: "utf-8" });
+  const r = spawnSync(onWindows ? "where" : "which", [name], { encoding: "utf-8", windowsHide: true });
   const hit = (r.stdout ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   return r.status === 0 && hit ? hit : null;
 }
@@ -39,7 +39,7 @@ const env = { ...process.env, PATH: path, CODEX_COLLAB_NO_UPDATE_CHECK: "1" };
 let failed = false;
 for (const [label, args] of [["Type check", ["run", "typecheck"]], ["Run tests", ["test"]]] as const) {
   console.log(`\n== ${label}: bun ${args.join(" ")}`);
-  const r = spawnSync("bun", [...args], { stdio: "inherit", env });
+  const r = spawnSync("bun", [...args], { stdio: "inherit", env, windowsHide: true });
   if (r.status !== 0) { failed = true; break; }
 }
 if (shimDir) rmSync(shimDir, { recursive: true, force: true });

@@ -45,7 +45,7 @@ let loose: string;
 const saved = { CODEX_HOME: process.env.CODEX_HOME, CODEX_COLLAB_CLAUDE_CONFIG: process.env.CODEX_COLLAB_CLAUDE_CONFIG };
 
 function git(...args: string[]): void {
-  const r = spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { encoding: "utf-8" });
+  const r = spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { encoding: "utf-8", windowsHide: true });
   if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
 }
 
@@ -173,7 +173,7 @@ describeUnix("trustInClaudeCode", () => {
 
   test("keeps the file's mode, and a link stays a link to the file it names", async () => {
     const file = claudeConfig("w-mode", []);
-    spawnSync("chmod", ["600", file]);
+    spawnSync("chmod", ["600", file], { windowsHide: true });
     await trustInClaudeCode(repo, file);
     expect(statSync(file).mode & 0o777).toBe(0o600);
 

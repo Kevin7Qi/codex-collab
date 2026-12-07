@@ -138,6 +138,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid model name");
@@ -151,6 +152,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--model requires a value");
@@ -179,6 +181,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid reasoning level");
@@ -192,6 +195,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--reasoning requires a value");
@@ -220,6 +224,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid sandbox mode");
@@ -233,6 +238,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--sandbox requires a value");
@@ -256,6 +262,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid approval policy");
@@ -269,6 +276,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--approval requires a value");
@@ -290,6 +298,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid timeout");
@@ -303,6 +312,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid timeout");
@@ -316,6 +326,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid timeout");
@@ -329,6 +340,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--timeout requires a value");
@@ -354,6 +366,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid limit");
@@ -367,6 +380,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid limit");
@@ -380,6 +394,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--limit requires a value");
@@ -408,6 +423,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--dir requires a value");
@@ -428,6 +444,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--resume requires a value");
@@ -450,6 +467,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid review mode");
@@ -463,6 +481,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--mode requires a value");
@@ -483,6 +502,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--ref requires a value");
@@ -502,6 +522,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--base requires a value");
@@ -524,6 +545,7 @@ describe("parseOptions", () => {
       cmd: ["bun", "run", "src/cli.ts", "run", "--template"],
       cwd: process.cwd(),
       env: { ...process.env, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE },
+      windowsHide: true,
     });
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("--template requires a name");
@@ -576,6 +598,7 @@ describe("parseOptions", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Unknown option");
@@ -657,6 +680,7 @@ describe("parseOptions: end-of-options, =-form, and value guards", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("--template requires a name");
@@ -672,6 +696,7 @@ describe("parseOptions: end-of-options, =-form, and value guards", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid timeout");
@@ -685,6 +710,7 @@ describe("parseOptions: end-of-options, =-form, and value guards", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -865,6 +891,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Invalid ref");
@@ -878,6 +905,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -891,6 +919,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -903,6 +932,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -915,6 +945,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -927,6 +958,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -939,6 +971,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -951,6 +984,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -963,6 +997,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -975,6 +1010,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -987,6 +1023,7 @@ describe("validateGitRef", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
   });
@@ -1051,6 +1088,7 @@ console.log(JSON.stringify(${checkExpression}));
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+      windowsHide: true,
     });
     return {
       stdout: result.stdout.toString().trim(),
@@ -1182,6 +1220,7 @@ console.log("ok");
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+      windowsHide: true,
     });
     expect(result.stdout.toString().trim()).toBe("ok");
     expect(result.exitCode).toBe(0);
@@ -1208,6 +1247,7 @@ console.log("should not reach here");
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, HOME: fakeHome, USERPROFILE: fakeHome },
+      windowsHide: true,
     });
     expect(result.exitCode).not.toBe(0);
     expect(result.stderr.toString()).toContain("Invalid JSON");
@@ -1639,7 +1679,7 @@ describe("isThreadProcessAlive", () => {
   test("PID of dead process returns false", async () => {
     const pidsDir = freshTmpDir("pids-dead");
     // Spawn a short-lived process and wait for it to exit, giving us a known-dead PID
-    const deadProc = Bun.spawn({ cmd: ["true"] });
+    const deadProc = Bun.spawn({ cmd: ["true"], windowsHide: true });
     await deadProc.exited; // wait for the process to fully terminate
     const deadPid = deadProc.pid;
     writeFileSync(join(pidsDir, "thread2"), String(deadPid));
@@ -1758,7 +1798,7 @@ const r2 = await startOrResumeThread(client, { ...defaultOptions(), dir: "/tmp" 
 console.log(JSON.stringify({ r1: r1.runId, r2: r2.runId, envAfterFirst }));
 `);
     try {
-      const result = Bun.spawnSync({ cmd: ["bun", "run", script], cwd: process.cwd(), stdout: "pipe", stderr: "pipe" });
+      const result = Bun.spawnSync({ cmd: ["bun", "run", script], cwd: process.cwd(), stdout: "pipe", stderr: "pipe", windowsHide: true });
       const out = JSON.parse(result.stdout.toString().trim().split("\n").pop()!);
       expect(out.r1).toBe("run-injected-e2e");
       expect(out.r2).toBe("run-injected-e2e"); // retry re-creates the SAME record the parent watches
@@ -1796,7 +1836,7 @@ describe("killDetachedRunner", () => {
   test("terminates a detached process group", async () => {
     if (process.platform === "win32") return; // group-kill semantics differ; taskkill path exercised in CI on Windows runs
     const { spawn } = await import("node:child_process");
-    const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+    const child = spawn("sleep", ["60"], { detached: true, stdio: "ignore", windowsHide: true });
     child.unref();
     const pid = child.pid!;
 
@@ -2010,6 +2050,7 @@ describe("resolveThreadIdAllowRaw", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain('Thread not found: "nonexistent1"');
@@ -2026,6 +2067,7 @@ describe("resolveThreadIdAllowRaw", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("per-workspace");
@@ -2040,6 +2082,7 @@ describe("resolveThreadIdAllowRaw", () => {
       `],
       cwd: process.cwd(),
       stderr: "pipe",
+      windowsHide: true,
     });
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("Thread not found");

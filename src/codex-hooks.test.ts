@@ -71,7 +71,7 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
       ["cmd.exe", ["/d", "/s", "/c", `"${command}"`], true],
       ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], false],
     ] as const) {
-      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000, windowsVerbatimArguments });
+      const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000, windowsVerbatimArguments, windowsHide: true });
       expect(child.stderr).toBe("");
       expect(child.status).toBe(0);
       expect(child.stdout.trim()).toBe("fixture hook JSON");

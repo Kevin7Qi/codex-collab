@@ -219,7 +219,7 @@ function registryProbeBlocker(): string | null {
   if (process.platform === "win32") return "windows (procStart reads POSIX ps)";
   if (!existsSync(registry)) return "no Claude session registry";
   try {
-    execFileSync("claude", ["agents", "--json"], { stdio: ["ignore", "pipe", "ignore"] });
+    execFileSync("claude", ["agents", "--json"], { stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
   } catch {
     return "`claude agents --json` unavailable (binary missing or too old)";
   }
@@ -231,7 +231,7 @@ if (registryBlocked) console.log(`skipping claude session-registry contracts: ${
 
 describe.skipIf(!ENABLED || registryBlocked !== null)("claude session-registry contracts", () => {
   function listedNames(): string[] {
-    const out = execFileSync("claude", ["agents", "--json"]).toString();
+    const out = execFileSync("claude", ["agents", "--json"], { windowsHide: true }).toString();
     const parsed = JSON.parse(out);
     const rows: Array<{ name?: string }> = Array.isArray(parsed) ? parsed : parsed.agents ?? [];
     return rows.map((r) => r.name ?? "");
@@ -247,9 +247,9 @@ describe.skipIf(!ENABLED || registryBlocked !== null)("claude session-registry c
   test("a live pid with an exact procStart lists; a dead pid or a wrong procStart does not; socket path is not validated", async () => {
     // Two holders: one backs the entry that must list, the other an entry
     // that is live and well-named but carries the wrong procStart.
-    const holder = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
-    const impostor = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
-    const impostor2 = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"] });
+    const holder = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    const impostor = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+    const impostor2 = spawn("sh", ["-c", "read _ || true"], { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
     if (!holder.pid || !impostor.pid || !impostor2.pid) throw new Error("holder spawn failed");
     const cleanup: string[] = [];
     try {
@@ -318,7 +318,7 @@ describe.skipIf(!ENABLED || registryBlocked !== null)("claude background-session
     const out = execFileSync(
       "claude",
       ["--bg", "-n", name, "--permission-mode", SPAWN_PERMISSION_MODE, "--settings", JSON.stringify(SPAWN_SETTINGS), "--model", model, ...(effort ? ["--effort", effort] : []), "Reply with the word OK and nothing else. Use no tools."],
-      { cwd: process.cwd(), env: spawnEnv(), encoding: "utf-8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
+      { cwd: process.cwd(), env: spawnEnv(), encoding: "utf-8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     );
     const id = parseBackgroundId(out);
     if (!id) throw new Error(`no job id in what \`claude --bg\` printed: ${out}`);
@@ -328,7 +328,7 @@ describe.skipIf(!ENABLED || registryBlocked !== null)("claude background-session
   /** Leave nothing of a probe behind: the job, and its transcript. */
   function removeJob(id: string, sessionId: string | null): void {
     for (const verb of ["stop", "rm"]) {
-      try { execFileSync("claude", [verb, id], { env: spawnEnv(), stdio: "ignore", timeout: 15_000 }); } catch { /* stopped, or gone */ }
+      try { execFileSync("claude", [verb, id], { env: spawnEnv(), stdio: "ignore", timeout: 15_000, windowsHide: true }); } catch { /* stopped, or gone */ }
     }
     const transcript = sessionId ? transcriptPath(sessionId) : null;
     if (transcript) {
