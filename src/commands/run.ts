@@ -204,7 +204,7 @@ export async function handleRun(args: string[]): Promise<void> {
   applyUserConfig(options);
 
   if (positional.length === 0) {
-    die("No prompt provided\nUsage: codex-collab run \"prompt\" [options]  (or: run - to read it from stdin)\nRun codex-collab --help for the options");
+    die("No prompt provided\nUsage: codex-collab run \"prompt\" [options]\nOptions: codex-collab run --help");
   }
   if (options.budget !== null && options.goal === null) {
     die("--budget requires --goal");

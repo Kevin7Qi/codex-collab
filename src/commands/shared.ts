@@ -553,7 +553,7 @@ export function parseOptions(
       }
       const val = Number(argv[++i]);
       if (!Number.isFinite(val) || val < 1) {
-        console.error(`Error: Invalid limit: ${argv[i]} (must be a number, 1 or more)`);
+        console.error(`Error: Invalid limit: ${argv[i]}`);
         process.exit(1);
       }
       options.limit = Math.floor(val);

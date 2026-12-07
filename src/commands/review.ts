@@ -48,7 +48,7 @@ function resolveReviewTarget(positional: string[], opts: Options, cwd: string): 
   }
 
   if (mode === "custom") {
-    die('Custom review mode requires instructions.\nUsage: codex-collab review "instructions"\nFor the standard review of this branch, run `codex-collab review` with no --mode.');
+    die('Custom review mode requires instructions.\nUsage: codex-collab review "instructions"');
   }
 
   switch (mode) {
