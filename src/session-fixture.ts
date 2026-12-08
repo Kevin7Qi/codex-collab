@@ -48,11 +48,13 @@ switch (args[0]) {
       mkdirSync(job, { recursive: true });
       writeFileSync(join(job, "state.json"), JSON.stringify({ sessionId: opts.jobSessionId }));
     }
+    if (opts.spawnDelayMs) await Bun.sleep(opts.spawnDelayMs);
     if (opts.register || opts.socketPath || named) {
       const child = spawn(process.execPath, ["hold"], { detached: true, stdio: "ignore", windowsHide: true });
       const pid = child.pid!;
       child.unref();
-      if (id === "deadbeef") writeFileSync(join(dir, "sleeper.pid"), `${pid}\n`);
+      if (opts.postHoldDelayMs) await Bun.sleep(opts.postHoldDelayMs);
+      if (id === "deadbeef") appendFileSync(join(dir, "sleeper.pid"), `${pid}\n`);
       else appendFileSync(join(dir, "sleepers"), `${pid}\n`);
       const sessionId = named ? named.sessionId + n : opts.sessionId ? opts.sessionId + (n > 1 ? `-${n}` : "") : "s";
       const entry = buildRegistryEntry({
@@ -69,7 +71,21 @@ switch (args[0]) {
     if (opts.removeOnStop) rmSync(opts.removeOnStop, { force: true });
     if (opts.stopDelaySec) await Bun.sleep(opts.stopDelaySec * 1000);
     break;
-  case "hold":
-    await Bun.sleep(300_000);
+  case "hold": {
+    // Self-register so teardown can reap this helper even if `--bg` was killed
+    // (e.g. by a test timeout) before writing `sleeper.pid` / `sleepers`.
+    try { appendFileSync(join(dir, "hold.pids"), `${process.pid}\n`); } catch { /* dir already removed */ }
+    const stopFile = typeof opts.stopFile === "string" ? opts.stopFile : undefined;
+    const holdExitDelayMs = Number(opts.holdExitDelayMs ?? 0);
+    const holdMs = Number(opts.holdMs ?? 300_000);
+    const deadline = Date.now() + holdMs;
+    while (Date.now() < deadline) {
+      if (stopFile && existsSync(stopFile)) {
+        if (holdExitDelayMs > 0) await Bun.sleep(holdExitDelayMs);
+        break;
+      }
+      await Bun.sleep(stopFile ? 25 : Math.min(1000, Math.max(1, deadline - Date.now())));
+    }
     break;
+  }
 }
