@@ -61,8 +61,7 @@ import {
   type SpawnedSession,
 } from "./claude-sessions";
 import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
-import { isProcessAlive } from "./process";
-import { readPidFiles, removeDirWithRetry, terminateChildAndWait, terminatePidsAndWait, waitForPidsExit } from "./test-helpers";
+import { isHelperAlive, isLinuxZombieStat, readPidFiles, removeDirWithRetry, terminateChildAndWait, terminatePidsAndWait, waitForPidsExit } from "./test-helpers";
 
 const onWindows = process.platform === "win32";
 // Process-heavy fixture tests (compiled fake `claude` + detached `hold` /
@@ -1752,9 +1751,9 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
       cwd: wsA, stateDir: join(root, "state-delayed-spawn"), lingerSec: 60,
       claudeBin: fake.bin, startReaper: () => {},
     });
-    expect(isProcessAlive(session.pid)).toBe(true);
+    expect(isHelperAlive(session.pid)).toBe(true);
     await fake.cleanup();
-    expect(isProcessAlive(session.pid)).toBe(false);
+    expect(isHelperAlive(session.pid)).toBe(false);
     await removeDirWithRetry(dir);
     expect(existsSync(dir)).toBe(false);
   }, FIXTURE_TEST_TIMEOUT_MS);
@@ -1768,13 +1767,13 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
       cwd: wsA, stateDir: join(root, "state-delayed-exit"), lingerSec: 60,
       claudeBin: fake.bin, startReaper: () => {},
     });
-    expect(isProcessAlive(session.pid)).toBe(true);
+    expect(isHelperAlive(session.pid)).toBe(true);
     // Signal graceful shutdown via stopFile so `hold` exercises its exit delay,
     // then wait for actual exit before removing the directory holding claude.exe.
     writeFileSync(fake.stopFile, "stop\n");
     const exited = await waitForPidsExit([session.pid], { timeoutMs: 5_000 });
     expect(exited).toBe(true);
-    expect(isProcessAlive(session.pid)).toBe(false);
+    expect(isHelperAlive(session.pid)).toBe(false);
     await removeDirWithRetry(dir);
     expect(existsSync(dir)).toBe(false);
   }, FIXTURE_TEST_TIMEOUT_MS);
@@ -1800,10 +1799,10 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
     // Simulate a test timeout terminating `--bg` before it writes `sleeper.pid`.
     await terminateChildAndWait(bg);
     expect(existsSync(fake.pidFile)).toBe(false);
-    expect(holdPids.some((pid) => isProcessAlive(pid))).toBe(true);
+    expect(holdPids.some((pid) => isHelperAlive(pid))).toBe(true);
 
     await fake.cleanup();
-    expect(holdPids.every((pid) => !isProcessAlive(pid))).toBe(true);
+    expect(holdPids.every((pid) => !isHelperAlive(pid))).toBe(true);
     await removeDirWithRetry(dir);
     expect(existsSync(dir)).toBe(false);
   }, FIXTURE_TEST_TIMEOUT_MS);
@@ -1844,5 +1843,15 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
       },
     })).rejects.toThrow("EINVAL: bad path");
     expect(nonRetryableAttempts).toBe(1);
+  });
+
+  test("isLinuxZombieStat detects zombie/dead states even when comm contains parentheses", () => {
+    expect(isLinuxZombieStat("1234 (sleep) Z 1 1234 1234 0 -1")).toBe(true);
+    expect(isLinuxZombieStat("1234 (my (weird) proc) Z 1 1234 1234")).toBe(true);
+    expect(isLinuxZombieStat("1234 (sleep) X 1 1234 1234")).toBe(true);
+    expect(isLinuxZombieStat("1234 (sleep) x 1 1234 1234")).toBe(true);
+    expect(isLinuxZombieStat("1234 (sleep) S 1 1234 1234")).toBe(false);
+    expect(isLinuxZombieStat("1234 (my (Z) proc) R 1 1234 1234")).toBe(false);
+    expect(isLinuxZombieStat("malformed")).toBe(false);
   });
 });

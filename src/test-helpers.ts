@@ -19,6 +19,32 @@ export function shellOperators(line: string): string[] {
   return [...command.matchAll(/<<|>>|[<>|;&`]|\$\(/g)].map((m) => m[0]);
 }
 
+/** True when a Linux `/proc/<pid>/stat` line reports a zombie (`Z`) or dead
+ *  (`X`/`x`) process: the process has already exited and released its files,
+ *  even though `process.kill(pid, 0)` still succeeds until PID 1 reaps it. */
+export function isLinuxZombieStat(stat: string): boolean {
+  const end = stat.lastIndexOf(")");
+  if (end < 0) return false;
+  const state = stat.slice(end + 1).trimStart()[0];
+  return state === "Z" || state === "X" || state === "x";
+}
+
+/** True while `pid` is still running; treats Linux zombie/dead processes as
+ *  exited so detached-helper waits do not stall in containers whose PID 1
+ *  does not reap orphans. */
+export function isHelperAlive(pid: number): boolean {
+  if (!isProcessAlive(pid)) return false;
+  if (process.platform === "linux") {
+    try {
+      if (isLinuxZombieStat(readFileSync(`/proc/${pid}/stat`, "utf-8"))) return false;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT" || code === "ESRCH") return false;
+    }
+  }
+  return true;
+}
+
 /** Read unique, valid helper PIDs (never our own) from one or more PID files. */
 export function readPidFiles(files: readonly string[]): number[] {
   const pids = new Set<number>();
@@ -43,7 +69,7 @@ export async function waitForPidsExit(
   if (targets.length === 0) return true;
   const timeoutMs = opts.timeoutMs ?? 5_000;
   const pollMs = opts.pollMs ?? 25;
-  const alive = opts.isAlive ?? isProcessAlive;
+  const alive = opts.isAlive ?? isHelperAlive;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (targets.every((pid) => !alive(pid))) return true;
@@ -70,7 +96,7 @@ export async function terminatePidsAndWait(
   const timeoutMs = opts.timeoutMs ?? 5_000;
   const graceMs = Math.min(opts.graceMs ?? 500, timeoutMs);
   const pollMs = opts.pollMs ?? 25;
-  const alive = opts.isAlive ?? isProcessAlive;
+  const alive = opts.isAlive ?? isHelperAlive;
   const send = opts.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const force = opts.forceKill ?? ((pid: number) => {
     if (onWindows) {
@@ -122,7 +148,7 @@ export async function terminateChildAndWait(
     }
     const remaining = Math.max(0, timeoutMs - graceMs);
     if (await Promise.race([exited, sleep(remaining)])) return true;
-    return child.exitCode !== null || child.signalCode !== null || (child.pid ? !isProcessAlive(child.pid) : true);
+    return child.exitCode !== null || child.signalCode !== null || (child.pid ? !isHelperAlive(child.pid) : true);
   } finally {
     if (onExit) child.off("exit", onExit);
   }
