@@ -5,7 +5,7 @@
 // checks run for real. Nothing here touches the user's registry or starts
 // a real `claude`.
 
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -473,6 +473,49 @@ describe("process identity", () => {
     // The same domain, or a domain that cannot be told here: the usual checks.
     expect(procIdentity({ pid, procStart: "1", pidDomain: "linux:m:pid:[2]" }, { ...foreign, signal: () => {}, ticksOf: () => "1" })).toBe("live");
     expect(procIdentity({ pid, procStart: "1", pidDomain: "linux:m:pid:[1]" }, { ownDomain: () => null, signal: () => {}, ticksOf: () => "1" })).toBe("live");
+  });
+
+  test("procIdentity maps Win32 live, dead, and inaccessible states without calling process.kill", () => {
+    const pid = sleeper.pid!;
+    const kill = spyOn(process, "kill");
+    try {
+      const live = { win32: () => ({ state: "live" as const, startTime: "134411180206553878" }), ticksOf: () => null };
+      expect(procIdentity({ pid, procStartFt: "134411180206553878" }, live)).toBe("live");
+      expect(procIdentity({ pid, procStartFt: "134411180206553879" }, live)).toBe("dead");
+      expect(procIdentity({ pid }, live)).toBe("live");
+
+      const dead = { win32: () => ({ state: "dead" as const }), ticksOf: () => null };
+      expect(procIdentity({ pid, procStartFt: "134411180206553878" }, dead)).toBe("dead");
+      expect(procIdentity({ pid }, dead)).toBe("dead");
+
+      // ERROR_ACCESS_DENIED: the PID exists, so without a recorded start time
+      // it is live; with one, it is unverifiable rather than dead.
+      const denied = { win32: () => ({ state: "inaccessible" as const }), ticksOf: () => null };
+      expect(procIdentity({ pid, procStartFt: "134411180206553878" }, denied)).toBe("unverifiable");
+      expect(procIdentity({ pid }, denied)).toBe("live");
+
+      // Handle opened, but GetProcessTimes failed: unverifiable when start time is required.
+      const noTimes = { win32: () => ({ state: "live" as const, startTime: null }), ticksOf: () => null };
+      expect(procIdentity({ pid, procStartFt: "134411180206553878" }, noTimes)).toBe("unverifiable");
+      expect(procIdentity({ pid }, noTimes)).toBe("live");
+
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  test.skipIf(!onWindows)("procIdentity on Windows probes liveness and FILETIME without process.kill", () => {
+    const pid = sleeper.pid!;
+    const kill = spyOn(process, "kill");
+    try {
+      expect(procIdentity({ pid, procStartFt: sleeperStart })).toBe("live");
+      expect(procIdentity({ pid, procStartFt: "1" })).toBe("dead");
+      expect(procIdentity({ pid: 99999999, procStartFt: sleeperStart })).toBe("dead");
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+    }
   });
 });
 

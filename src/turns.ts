@@ -20,6 +20,7 @@ import { config } from "./config";
 import { NO_RESPONSE } from "./rpc";
 import { isBrokerBusyError } from "./broker";
 import { pauseThreadGoal, readThreadGoal } from "./goals";
+import { isAlive } from "./process";
 
 const STALE_KILL_SIGNAL_MS = 1000;
 
@@ -1380,12 +1381,7 @@ async function executeTurn(
 
 /** True iff a process with the given PID exists (EPERM counts as alive). */
 function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== "ESRCH";
-  }
+  return isAlive(pid);
 }
 
 /**

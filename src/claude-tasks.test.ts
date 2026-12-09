@@ -121,24 +121,20 @@ describe("task records", () => {
     const task = createTask(stateDir, fields);
     const pid = 4242;
     updateTask(stateDir, task.id, { status: "running", receiver: { pid, procStart: null, pidDomain: null } });
-    const error = Object.assign(new Error("no such process"), { code: "ESRCH" });
-    const kill = process.kill;
-    const signal = spyOn(process, "kill").mockImplementation((target, sig) => {
-      if (target !== pid || sig !== 0) return kill(target, sig);
+    let checks = 0;
+    const identify = (entry: Record<string, unknown>) => {
+      expect(entry.pid).toBe(pid);
+      checks++;
       updateTask(stateDir, task.id, { status, ...(status === "replied" ? { reply: { text: "done", fromName: "fake-claude" } } : {}) });
-      throw error;
-    });
-    try {
-      const result = await waitForTask(stateDir, task.id, 1000);
-      expect(signal).toHaveBeenCalledWith(pid, 0);
-      if (status === "running") {
-        expect(result).toEqual(expect.objectContaining({ status: "failed", error: expect.stringContaining("the process collecting the reply is gone") }));
-      } else {
-        expect(result).toEqual(loadTask(stateDir, task.id));
-        expect(result?.status).toBe(status);
-      }
-    } finally {
-      signal.mockRestore();
+      return "dead" as const;
+    };
+    const result = await waitForTask(stateDir, task.id, 1000, identify);
+    expect(checks).toBe(1);
+    if (status === "running") {
+      expect(result).toEqual(expect.objectContaining({ status: "failed", error: expect.stringContaining("the process collecting the reply is gone") }));
+    } else {
+      expect(result).toEqual(loadTask(stateDir, task.id));
+      expect(result?.status).toBe(status);
     }
   });
 
@@ -147,19 +143,18 @@ describe("task records", () => {
     const task = createTask(stateDir, fields);
     const pid = 4242;
     updateTask(stateDir, task.id, { status: "running", receiver: { pid, procStart: null, pidDomain: null } });
-    const kill = process.kill;
-    const signal = spyOn(process, "kill").mockImplementation((target, sig) => {
-      if (target !== pid || sig !== 0) return kill(target, sig);
+    let checks = 0;
+    const identify = (entry: Record<string, unknown>) => {
+      expect(entry.pid).toBe(pid);
+      checks++;
       updateTask(stateDir, task.id, { status: "replied", reply: { text: "done", fromName: "fake-claude" } });
-      throw Object.assign(new Error("no such process"), { code: "ESRCH" });
-    });
-    try {
-      const result = reader === "single" ? loadSettled(stateDir, task.id) : listTasks(stateDir, loadSettled)[0];
-      expect(result).toMatchObject({ id: task.id, status: "replied", reply: { text: "done" } });
-      expect(signal).toHaveBeenCalledTimes(1);
-    } finally {
-      signal.mockRestore();
-    }
+      return "dead" as const;
+    };
+    const result = reader === "single"
+      ? loadSettled(stateDir, task.id, identify)
+      : listTasks(stateDir, (dir, id) => loadSettled(dir, id, identify))[0];
+    expect(result).toMatchObject({ id: task.id, status: "replied", reply: { text: "done" } });
+    expect(checks).toBe(1);
   });
 
   test("tasks list newest first, and an id resolves exactly or by a unique prefix", () => {

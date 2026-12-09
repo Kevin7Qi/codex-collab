@@ -14,31 +14,8 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
+import { inspectWindowsProcess, isAlive, type WindowsProcessInfo } from "./process";
 import { findWindowsLauncher } from "./windows-launcher";
-
-let readWindowsProcessStart: ((pid: number) => string) | undefined;
-
-function windowsProcessStartReader(): (pid: number) => string {
-  const { dlopen, ptr } = require("bun:ffi") as typeof import("bun:ffi");
-  const { symbols } = dlopen("kernel32.dll", {
-    OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
-    GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
-    CloseHandle: { args: ["ptr"], returns: "i32" },
-  });
-  return (pid) => {
-    const handle = symbols.OpenProcess(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
-    if (!handle) throw new Error(`Could not open PID ${pid}`);
-    try {
-      const times = new BigUint64Array(4);
-      if (!symbols.GetProcessTimes(handle, ptr(times, 0), ptr(times, 8), ptr(times, 16), ptr(times, 24))) {
-        throw new Error(`Could not read creation time for PID ${pid}`);
-      }
-      return times[0].toString();
-    } finally {
-      symbols.CloseHandle(handle);
-    }
-  };
-}
 
 export function sessionsDir(): string {
   // Override for tests and probes — writing a FAKE registry must never
@@ -62,7 +39,11 @@ export function claudeExecutable(path = process.env.PATH, cwd?: string, onSkippe
 export function procStartOf(pid: number): string {
   if (process.platform === "win32") {
     if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) throw new Error("Invalid PID");
-    return (readWindowsProcessStart ??= windowsProcessStartReader())(pid);
+    const info = inspectWindowsProcess(pid);
+    if (info.state !== "live" || info.startTime === null) {
+      throw new Error(`Could not read creation time for PID ${pid}`);
+    }
+    return info.startTime;
   }
   return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
@@ -130,12 +111,13 @@ export function ownPidDomain(): string | null {
  *  registered, it is not, or this process has no means to tell. */
 export type ProcIdentity = "live" | "dead" | "unverifiable";
 
-/** Test seams: the three probes `procIdentity` makes. */
+/** Test seams: the probes `procIdentity` makes. */
 export interface ProcProbes {
   ownDomain?: () => string | null;
   ticksOf?: (pid: number) => string | null;
   lstartOf?: (pid: number) => string;
   signal?: (pid: number) => void;
+  win32?: (pid: number) => WindowsProcessInfo;
 }
 
 /** Whether the process a registry entry names is alive AND the one that
@@ -161,18 +143,38 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
     const own = (probes.ownDomain ?? ownPidDomain)();
     if (own !== null && own !== entry.pidDomain) return "unverifiable";
   }
-  try {
-    (probes.signal ?? ((p: number) => { process.kill(p, 0); }))(pid);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ESRCH") return "dead";
-    // EPERM: it exists and is someone else's — the start time decides.
+  let winStart: string | null | undefined;
+  if (probes.signal) {
+    try {
+      probes.signal(pid);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") return "dead";
+      // EPERM: it exists and is someone else's — the start time decides.
+    }
+  } else if (probes.win32 || process.platform === "win32") {
+    const info = (probes.win32 ?? inspectWindowsProcess)(pid);
+    if (info.state === "dead") return "dead";
+    winStart = info.state === "live" ? info.startTime : null;
+  } else {
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ESRCH") return "dead";
+      // EPERM: it exists and is someone else's — the start time decides.
+    }
   }
   const start = entryProcStart(entry);
   if (start === null) return "live";
   const ticks = (probes.ticksOf ?? procStartTicksOf)(pid);
   if (ticks !== null && /^\d+$/.test(start)) return start === ticks ? "live" : "dead";
   let lstart: string | null = null;
-  try { lstart = (probes.lstartOf ?? procStartOf)(pid); } catch { lstart = null; }
+  if (probes.lstartOf) {
+    try { lstart = probes.lstartOf(pid); } catch { lstart = null; }
+  } else if (winStart !== undefined) {
+    lstart = winStart;
+  } else {
+    try { lstart = procStartOf(pid); } catch { lstart = null; }
+  }
   if (lstart === null) return "unverifiable";
   return start === lstart ? "live" : "dead";
 }
@@ -300,10 +302,7 @@ export function sniffRegistryVersion(): string {
       try {
         const parsed = JSON.parse(readFileSync(join(sessionsDir(), file), "utf-8"));
         if (typeof parsed?.version === "string" && typeof parsed?.pid === "number") {
-          try {
-            process.kill(parsed.pid, 0);
-            return parsed.version;
-          } catch { /* dead entry — keep looking */ }
+          if (isAlive(parsed.pid)) return parsed.version;
         }
       } catch { /* unreadable entry — keep looking */ }
     }

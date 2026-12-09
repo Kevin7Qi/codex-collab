@@ -27,7 +27,7 @@ import {
   type Conversation,
   type PeerHost,
 } from "./peer";
-import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, workspaceSuffix, compareVersions, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR } from "./claude-registry";
+import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, sniffRegistryVersion, workspaceSuffix, compareVersions, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR } from "./claude-registry";
 import { claudeExecutable, matchesPeerAuth, newPeerToken, peerAuthFrame, procIdentity, entryProcStart, removePeerEntry, spawnRegistryHolder, writePeerEntry } from "./claude-registry";
 import { isCollabPipe, localAddress } from "./local-ipc";
 import { peerSocketPresent } from "./commands/peer";
@@ -2480,6 +2480,20 @@ describe("peerCapability fallback gating", () => {
     withRegistry([{ pid: 4900777, name: "dead-session" }], () => {
       expect(peerCapability().ok).toBe(true);
     });
+  });
+
+  test("malformed non-integer, zero, and negative registry PIDs are ignored", () => {
+    withRegistry(
+      [
+        { pid: 1.5, name: "float-pid", version: "9.9.9-bad" },
+        { pid: 0, name: "zero-pid", version: "9.9.9-bad" },
+        { pid: -1, name: "neg-pid", version: "9.9.9-bad" },
+      ],
+      () => {
+        expect(peerCapability().ok).toBe(true);
+        expect(sniffRegistryVersion()).not.toBe("9.9.9-bad");
+      },
+    );
   });
 });
 
