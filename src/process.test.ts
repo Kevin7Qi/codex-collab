@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { terminateProcessTree, isProcessAlive, isAlive, inspectWindowsProcess, waitForProcessTreeExit } from "./process";
+import { terminateProcessTree, isProcessAlive, isAlive, inspectWindowsProcess, inspectWindowsProcessWith, waitForProcessTreeExit, type WindowsProcessApi } from "./process";
 import { spawn } from "child_process";
 import { existsSync, readFileSync, rmSync } from "fs";
 import { join } from "path";
@@ -172,6 +172,97 @@ describe("isProcessAlive", () => {
     }
   });
 
+  test("rejects non-integer, zero, negative, and non-finite PIDs without signaling", () => {
+    const kill = spyOn(process, "kill");
+    try {
+      for (const bad of [1.5, 0, -1, -process.pid, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        expect(isProcessAlive(bad)).toBe(false);
+        expect(isAlive(bad)).toBe(false);
+      }
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  test("inspectWindowsProcessWith uses SYNCHRONIZE + WaitForSingleObject and handles exit-259 / missing times", () => {
+    const SYNCHRONIZE = 0x00100000;
+    const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    const WAIT_OBJECT_0 = 0;
+    const WAIT_TIMEOUT = 0x102;
+    const WAIT_FAILED = 0xffffffff;
+
+    const makeApi = (overrides: Partial<WindowsProcessApi> = {}) => {
+      let openedAccess = 0;
+      let closed = 0;
+      let timesCalls = 0;
+      const api: WindowsProcessApi = {
+        openProcess: (access) => {
+          openedAccess = access;
+          return 1234;
+        },
+        waitForSingleObject: () => WAIT_TIMEOUT,
+        getProcessTimes: () => {
+          timesCalls++;
+          return "133800000000000000";
+        },
+        closeHandle: () => {
+          closed++;
+        },
+        getLastError: () => 0,
+        setLastError: () => {},
+        ...overrides,
+      };
+      return { api, getOpenedAccess: () => openedAccess, getClosed: () => closed, getTimesCalls: () => timesCalls };
+    };
+
+    // Live process: WAIT_TIMEOUT classifies as live using only creation time (exit time is never inspected).
+    {
+      const { api, getOpenedAccess, getClosed } = makeApi();
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "live", startTime: "133800000000000000" });
+      expect(getOpenedAccess()).toBe(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION);
+      expect(getClosed()).toBe(1);
+    }
+
+    // Live process whose creation time cannot be read still reports live with null startTime.
+    {
+      const { api, getClosed } = makeApi({ getProcessTimes: () => null });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "live", startTime: null });
+      expect(getClosed()).toBe(1);
+    }
+
+    // Terminated process (including exit code 259 / STILL_ACTIVE with a lingering handle and failed GetProcessTimes):
+    // WaitForSingleObject returns WAIT_OBJECT_0 -> dead without relying on exit code or GetProcessTimes.
+    {
+      const { api, getClosed, getTimesCalls } = makeApi({
+        waitForSingleObject: () => WAIT_OBJECT_0,
+        getProcessTimes: () => null,
+      });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "dead" });
+      expect(getTimesCalls()).toBe(0);
+      expect(getClosed()).toBe(1);
+    }
+
+    // OpenProcess failures map ERROR_INVALID_PARAMETER to dead and ERROR_ACCESS_DENIED to inaccessible.
+    {
+      const { api, getClosed } = makeApi({ openProcess: () => null, getLastError: () => 87 });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "dead" });
+      expect(getClosed()).toBe(0);
+    }
+    {
+      const { api, getClosed } = makeApi({ openProcess: () => null, getLastError: () => 5 });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "inaccessible" });
+      expect(getClosed()).toBe(0);
+    }
+
+    // Unexpected WaitForSingleObject failure is treated conservatively as inaccessible.
+    {
+      const { api, getClosed } = makeApi({ waitForSingleObject: () => WAIT_FAILED });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "inaccessible" });
+      expect(getClosed()).toBe(1);
+    }
+  });
+
   test.skipIf(process.platform !== "win32")("uses Win32 OpenProcess instead of process.kill(pid, 0) on Windows", async () => {
     const kill = spyOn(process, "kill");
     try {
@@ -186,13 +277,27 @@ describe("isProcessAlive", () => {
       expect(isProcessAlive(99999999)).toBe(false);
       expect(isAlive(99999999)).toBe(false);
 
-      // An exited process whose handle is still open elsewhere must read as dead.
-      const child = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore", windowsHide: true });
+      // An exited process — including one exiting with code 259 (STILL_ACTIVE) while
+      // another handle keeps the kernel process object alive — must read as dead.
+      const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+      const { symbols } = dlopen("kernel32.dll", {
+        OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+        CloseHandle: { args: ["ptr"], returns: "i32" },
+      });
+      const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(259), 100)"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
       const pid = child.pid!;
-      await new Promise<void>((r) => child.once("exit", () => r()));
-      expect(inspectWindowsProcess(pid)).toEqual({ state: "dead" });
-      expect(isProcessAlive(pid)).toBe(false);
-      expect(isAlive(pid)).toBe(false);
+      const lingering = symbols.OpenProcess(0x00101000, 0, pid);
+      try {
+        await new Promise<void>((r) => child.once("exit", () => r()));
+        expect(inspectWindowsProcess(pid)).toEqual({ state: "dead" });
+        expect(isProcessAlive(pid)).toBe(false);
+        expect(isAlive(pid)).toBe(false);
+      } finally {
+        if (lingering) symbols.CloseHandle(lingering);
+      }
       expect(kill).not.toHaveBeenCalled();
     } finally {
       kill.mockRestore();

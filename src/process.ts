@@ -8,56 +8,93 @@ import { spawnSync } from "child_process";
 
 const isWindows = process.platform === "win32";
 
-/** Result of a single Win32 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+/** Result of a single Win32 `OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)`
  *  probe: live (with its creation FILETIME when readable), dead (no such PID
- *  or already exited with a lingering handle), or inaccessible (PID exists,
- *  e.g. ERROR_ACCESS_DENIED). */
+ *  or already exited / signaled even with a lingering handle), or inaccessible
+ *  (PID exists, e.g. ERROR_ACCESS_DENIED). */
 export type WindowsProcessInfo =
   | { state: "live"; startTime: string | null }
   | { state: "dead" }
   | { state: "inaccessible" };
 
+export interface WindowsProcessApi {
+  openProcess(access: number, inheritHandle: number, pid: number): unknown;
+  waitForSingleObject(handle: unknown, timeoutMs: number): number;
+  getProcessTimes(handle: unknown): string | null;
+  closeHandle(handle: unknown): void;
+  getLastError(): number;
+  setLastError(code: number): void;
+}
+
+const SYNCHRONIZE = 0x00100000;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const ERROR_ACCESS_DENIED = 5;
 const ERROR_INVALID_PARAMETER = 87;
-const STILL_ACTIVE = 259;
+const WAIT_OBJECT_0 = 0;
+const WAIT_TIMEOUT = 0x00000102;
 
-let windowsInspector: ((pid: number) => WindowsProcessInfo) | undefined;
+let windowsProcessApi: WindowsProcessApi | undefined;
 
-function createWindowsInspector(): (pid: number) => WindowsProcessInfo {
+function createWindowsProcessApi(): WindowsProcessApi {
   const { dlopen, ptr } = require("bun:ffi") as typeof import("bun:ffi");
   const { symbols } = dlopen("kernel32.dll", {
     OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+    WaitForSingleObject: { args: ["ptr", "u32"], returns: "u32" },
     GetProcessTimes: { args: ["ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" },
-    GetExitCodeProcess: { args: ["ptr", "ptr"], returns: "i32" },
     CloseHandle: { args: ["ptr"], returns: "i32" },
     GetLastError: { args: [], returns: "u32" },
     SetLastError: { args: ["u32"], returns: "void" },
   });
-  return (pid) => {
-    symbols.SetLastError(0);
-    const handle = symbols.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-    if (!handle) {
-      const err = symbols.GetLastError();
-      if (err === ERROR_INVALID_PARAMETER) return { state: "dead" };
-      if (err === ERROR_ACCESS_DENIED) return { state: "inaccessible" };
-      return { state: "inaccessible" };
-    }
-    try {
+  return {
+    openProcess: (access, inheritHandle, pid) => symbols.OpenProcess(access, inheritHandle, pid),
+    waitForSingleObject: (handle, timeoutMs) =>
+      symbols.WaitForSingleObject(handle as import("bun:ffi").Pointer, timeoutMs),
+    getProcessTimes: (handle) => {
       const times = new BigUint64Array(4);
-      const gotTimes = Boolean(
-        symbols.GetProcessTimes(handle, ptr(times, 0), ptr(times, 8), ptr(times, 16), ptr(times, 24)),
+      const ok = Boolean(
+        symbols.GetProcessTimes(
+          handle as import("bun:ffi").Pointer,
+          ptr(times, 0),
+          ptr(times, 8),
+          ptr(times, 16),
+          ptr(times, 24),
+        ),
       );
-      // An exited process whose handle is still open elsewhere has a non-zero exit FILETIME.
-      if (gotTimes && times[1] !== 0n) return { state: "dead" };
-      const exitCode = new Uint32Array(1);
-      const gotExitCode = Boolean(symbols.GetExitCodeProcess(handle, ptr(exitCode)));
-      if (gotExitCode && exitCode[0] !== STILL_ACTIVE) return { state: "dead" };
-      return { state: "live", startTime: gotTimes ? times[0].toString() : null };
-    } finally {
-      symbols.CloseHandle(handle);
-    }
+      // Only creationTime (times[0]) is meaningful for a live process; exitTime (times[1]) is undefined until exit.
+      return ok ? times[0].toString() : null;
+    },
+    closeHandle: (handle) => {
+      symbols.CloseHandle(handle as import("bun:ffi").Pointer);
+    },
+    getLastError: () => symbols.GetLastError(),
+    setLastError: (code) => symbols.SetLastError(code),
   };
+}
+
+/** Injectable Win32 process-probe implementation (exported for cross-platform unit tests). */
+export function inspectWindowsProcessWith(pid: number, api: WindowsProcessApi): WindowsProcessInfo {
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) return { state: "dead" };
+  api.setLastError(0);
+  const handle = api.openProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+  if (!handle) {
+    const err = api.getLastError();
+    if (err === ERROR_INVALID_PARAMETER) return { state: "dead" };
+    if (err === ERROR_ACCESS_DENIED) return { state: "inaccessible" };
+    return { state: "inaccessible" };
+  }
+  try {
+    // WaitForSingleObject(handle, 0) tests the documented process-signaled state:
+    // WAIT_OBJECT_0 means exited (even with exit code 259 / STILL_ACTIVE or a lingering handle),
+    // WAIT_TIMEOUT means still running.
+    const waited = api.waitForSingleObject(handle, 0);
+    if (waited === WAIT_OBJECT_0) return { state: "dead" };
+    if (waited === WAIT_TIMEOUT) {
+      return { state: "live", startTime: api.getProcessTimes(handle) };
+    }
+    return { state: "inaccessible" };
+  } finally {
+    api.closeHandle(handle);
+  }
 }
 
 /** Probe a Windows PID's liveness and creation FILETIME in a single Win32
@@ -65,19 +102,19 @@ function createWindowsInspector(): (pid: number) => WindowsProcessInfo {
  *  against live non-child processes on Windows. */
 export function inspectWindowsProcess(pid: number): WindowsProcessInfo {
   if (!Number.isInteger(pid) || pid <= 0 || pid > 0xffffffff) return { state: "dead" };
-  return (windowsInspector ??= createWindowsInspector())(pid);
+  return inspectWindowsProcessWith(pid, (windowsProcessApi ??= createWindowsProcessApi()));
 }
 
 /** Check whether a process with the given PID is still running. */
 export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   if (isWindows) return inspectWindowsProcess(pid).state !== "dead";
   try {
     process.kill(pid, 0);
     return true;
   } catch (e) {
     // EPERM means the process exists but we lack permission to signal it
-    if ((e as NodeJS.ErrnoException).code === "EPERM") return true;
-    return false;
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -326,11 +363,5 @@ function isEsrch(err: unknown): boolean {
 }
 
 export function isAlive(pid: number): boolean {
-  if (isWindows) return inspectWindowsProcess(pid).state !== "dead";
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== "ESRCH";
-  }
+  return isProcessAlive(pid);
 }
