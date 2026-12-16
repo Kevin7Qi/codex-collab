@@ -489,8 +489,15 @@ describe("process identity", () => {
       expect(procIdentity({ pid }, dead)).toBe("dead");
 
       // ERROR_ACCESS_DENIED: the PID exists, so without a recorded start time
-      // it is live; with one, it is unverifiable rather than dead.
+      // it is live; with one, it is unverifiable unless the query-only fallback
+      // read the new process's creation time and proved PID reuse.
       const denied = { win32: () => ({ state: "inaccessible" as const }), ticksOf: () => null };
+      const deniedWithStart = {
+        win32: () => ({ state: "inaccessible" as const, startTime: "134411180206553879" }),
+        ticksOf: () => null,
+      };
+      expect(procIdentity({ pid, procStartFt: "134411180206553878" }, deniedWithStart)).toBe("dead");
+      expect(procIdentity({ pid, procStartFt: "134411180206553879" }, deniedWithStart)).toBe("live");
       expect(procIdentity({ pid, procStartFt: "134411180206553878" }, denied)).toBe("unverifiable");
       expect(procIdentity({ pid }, denied)).toBe("live");
 

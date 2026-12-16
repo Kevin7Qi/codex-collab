@@ -15,7 +15,7 @@ const isWindows = process.platform === "win32";
 export type WindowsProcessInfo =
   | { state: "live"; startTime: string | null }
   | { state: "dead" }
-  | { state: "inaccessible" };
+  | { state: "inaccessible"; startTime?: string | null };
 
 export interface WindowsProcessApi {
   openProcess(access: number, inheritHandle: number, pid: number): unknown;
@@ -79,7 +79,22 @@ export function inspectWindowsProcessWith(pid: number, api: WindowsProcessApi): 
   if (!handle) {
     const err = api.getLastError();
     if (err === ERROR_INVALID_PARAMETER) return { state: "dead" };
-    if (err === ERROR_ACCESS_DENIED) return { state: "inaccessible" };
+    if (err === ERROR_ACCESS_DENIED) {
+      // Retry with PROCESS_QUERY_LIMITED_INFORMATION alone: another user's or elevated
+      // process may deny SYNCHRONIZE while still allowing GetProcessTimes so procIdentity
+      // can detect PID reuse instead of degrading to "unverifiable".
+      api.setLastError(0);
+      const queryHandle = api.openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+      if (!queryHandle) {
+        if (api.getLastError() === ERROR_INVALID_PARAMETER) return { state: "dead" };
+        return { state: "inaccessible" };
+      }
+      try {
+        return { state: "inaccessible", startTime: api.getProcessTimes(queryHandle) };
+      } finally {
+        api.closeHandle(queryHandle);
+      }
+    }
     return { state: "inaccessible" };
   }
   try {

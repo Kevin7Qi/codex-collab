@@ -243,15 +243,41 @@ describe("isProcessAlive", () => {
       expect(getClosed()).toBe(1);
     }
 
-    // OpenProcess failures map ERROR_INVALID_PARAMETER to dead and ERROR_ACCESS_DENIED to inaccessible.
+    // OpenProcess failures map ERROR_INVALID_PARAMETER to dead and retry with
+    // PROCESS_QUERY_LIMITED_INFORMATION alone on ERROR_ACCESS_DENIED.
     {
       const { api, getClosed } = makeApi({ openProcess: () => null, getLastError: () => 87 });
       expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "dead" });
       expect(getClosed()).toBe(0);
     }
     {
+      const seen: number[] = [];
+      const { api, getClosed } = makeApi({
+        openProcess: (access) => {
+          seen.push(access);
+          return access === PROCESS_QUERY_LIMITED_INFORMATION ? 5678 : null;
+        },
+        getLastError: () => 5,
+      });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({
+        state: "inaccessible",
+        startTime: "133800000000000000",
+      });
+      expect(seen).toEqual([SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION]);
+      expect(getClosed()).toBe(1);
+    }
+    {
       const { api, getClosed } = makeApi({ openProcess: () => null, getLastError: () => 5 });
       expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "inaccessible" });
+      expect(getClosed()).toBe(0);
+    }
+    {
+      let calls = 0;
+      const { api, getClosed } = makeApi({
+        openProcess: () => null,
+        getLastError: () => (++calls === 1 ? 5 : 87),
+      });
+      expect(inspectWindowsProcessWith(4242, api)).toEqual({ state: "dead" });
       expect(getClosed()).toBe(0);
     }
 
@@ -279,19 +305,31 @@ describe("isProcessAlive", () => {
 
       // An exited process — including one exiting with code 259 (STILL_ACTIVE) while
       // another handle keeps the kernel process object alive — must read as dead.
-      const { dlopen } = require("bun:ffi") as typeof import("bun:ffi");
+      const { dlopen, ptr } = require("bun:ffi") as typeof import("bun:ffi");
       const { symbols } = dlopen("kernel32.dll", {
         OpenProcess: { args: ["u32", "i32", "u32"], returns: "ptr" },
+        GetExitCodeProcess: { args: ["ptr", "ptr"], returns: "i32" },
         CloseHandle: { args: ["ptr"], returns: "i32" },
       });
-      const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(259), 100)"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
+      const child = spawn(
+        process.execPath,
+        [
+          "-e",
+          'const { dlopen } = require("bun:ffi"); const { symbols } = dlopen("kernel32.dll", { ExitProcess: { args: ["u32"], returns: "void" } }); setTimeout(() => symbols.ExitProcess(259), 150);',
+        ],
+        {
+          stdio: "ignore",
+          windowsHide: true,
+        },
+      );
       const pid = child.pid!;
       const lingering = symbols.OpenProcess(0x00101000, 0, pid);
+      expect(lingering).toBeTruthy();
       try {
         await new Promise<void>((r) => child.once("exit", () => r()));
+        const codeBuf = new Uint32Array(1);
+        expect(Boolean(symbols.GetExitCodeProcess(lingering, ptr(codeBuf)))).toBe(true);
+        expect(codeBuf[0]).toBe(259);
         expect(inspectWindowsProcess(pid)).toEqual({ state: "dead" });
         expect(isProcessAlive(pid)).toBe(false);
         expect(isAlive(pid)).toBe(false);
