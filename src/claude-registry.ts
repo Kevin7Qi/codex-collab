@@ -144,6 +144,7 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
     if (own !== null && own !== entry.pidDomain) return "unverifiable";
   }
   let winStart: string | null | undefined;
+  let winLivenessConfirmed = true;
   if (probes.signal) {
     try {
       probes.signal(pid);
@@ -154,6 +155,7 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
   } else if (probes.win32 || process.platform === "win32") {
     const info = (probes.win32 ?? inspectWindowsProcess)(pid);
     if (info.state === "dead") return "dead";
+    winLivenessConfirmed = info.state === "live";
     winStart = info.startTime ?? null;
   } else {
     try {
@@ -164,9 +166,12 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
     }
   }
   const start = entryProcStart(entry);
-  if (start === null) return "live";
+  if (start === null) return winLivenessConfirmed ? "live" : "unverifiable";
   const ticks = (probes.ticksOf ?? procStartTicksOf)(pid);
-  if (ticks !== null && /^\d+$/.test(start)) return start === ticks ? "live" : "dead";
+  if (ticks !== null && /^\d+$/.test(start)) {
+    if (start !== ticks) return "dead";
+    return winLivenessConfirmed ? "live" : "unverifiable";
+  }
   let lstart: string | null = null;
   if (probes.lstartOf) {
     try { lstart = probes.lstartOf(pid); } catch { lstart = null; }
@@ -176,7 +181,8 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
     try { lstart = procStartOf(pid); } catch { lstart = null; }
   }
   if (lstart === null) return "unverifiable";
-  return start === lstart ? "live" : "dead";
+  if (start !== lstart) return "dead";
+  return winLivenessConfirmed ? "live" : "unverifiable";
 }
 
 export function entryProcStart(entry: Record<string, unknown>): string | null {
