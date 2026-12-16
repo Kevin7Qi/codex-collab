@@ -21,7 +21,6 @@ import {
   setShuttingDown,
   removePidFile,
   exitCodeForError,
-  VALID_REVIEW_MODES,
 } from "./commands/shared";
 
 // ---------------------------------------------------------------------------

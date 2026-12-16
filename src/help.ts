@@ -3,6 +3,9 @@
 // commands they are about to run.
 
 import { config } from "./config";
+import { VALID_REVIEW_MODES } from "./commands/shared";
+
+const list = (values: readonly string[]) => values.join(", ");
 
 const INDEX = `Usage: codex-collab <command> [options]
        codex-collab <command> --help   options, exit codes and examples
@@ -70,8 +73,10 @@ const EXIT_CODES = `Exit codes
 
 const RUN = `codex-collab run "prompt" [options]
 codex-collab run - [options]              Prompt from stdin
-codex-collab run --resume <id> "prompt"   Continue a thread, keeping its
-                                          conversation
+codex-collab run --resume <id> "prompt"   Continue a thread: it keeps its
+                                          conversation, and its model,
+                                          sandbox and approval policy unless
+                                          you pass them again
 
 Starts a turn, prints "[codex] Thread <id> started", waits for the turn to
 finish and prints the answer.
@@ -79,15 +84,15 @@ finish and prints the answer.
 Options
   -m, --model <model>     Model (default: auto — latest available;
                           'models' lists them)
-  -r, --reasoning <lvl>   none, minimal, low, medium, high, xhigh, max, ultra
-                          (default: auto — highest up to xhigh)
-  -s, --sandbox <mode>    read-only, workspace-write, danger-full-access
-                          (default: workspace-write)
-  --approval <policy>     never, on-request, on-failure, untrusted, auto
-                          (default: never). auto: Codex's Guardian reviewer
+  -r, --reasoning <lvl>   ${list(config.reasoningEfforts)}
+                          (default: auto — highest up to ${config.autoEffortCeiling})
+  -s, --sandbox <mode>    ${list(config.sandboxModes)}
+                          (default: ${config.defaultSandbox})
+  --approval <policy>     ${list(config.approvalModes)}
+                          (default: ${config.defaultApprovalPolicy}). auto: Codex's Guardian reviewer
                           approves or denies each request, never a human.
                           The others raise requests: 'next --help'
-  --timeout <sec>         Turn timeout (default: 3600). When a goal is
+  --timeout <sec>         Turn timeout (default: ${config.defaultTimeout}). When a goal is
                           active it scopes the WHOLE goal; on expiry the
                           goal is paused, never left running
   --template <name>       Prompt template ('templates' lists them;
@@ -124,7 +129,7 @@ codex-collab review "instructions"   Review as instructed (--mode custom)
 Read-only: waits for the review and prints it.
 
 Options
-  --mode <mode>           pr (default), uncommitted, commit, custom
+  --mode <mode>           ${list(VALID_REVIEW_MODES)} (default: ${VALID_REVIEW_MODES[0]})
   --ref <hash>            Commit for --mode commit (default: HEAD)
   --base <branch>         Base branch for --mode pr (default: the
                           repository's default branch)
@@ -166,7 +171,8 @@ const THREADS = `<id> is a thread's short ID: a run prints it, 'threads' lists t
   delete <id>             Archive the thread (recoverable) and delete its
                           local files
       --purge               Delete it server-side instead, permanently
-  clean                   Delete old logs and stale mappings
+  clean                   Delete old logs, expired approval, question,
+                          task and message records, and stale mappings
 
   -d, --dir <path>        Working directory (default: cwd)
 
@@ -208,8 +214,8 @@ Examples
   codex-collab answer q7f3a2c1 "Dual-write; drop the constraints later"
 `;
 
-const CONFIG = `  config                  Show the saved defaults and list the keys
-  config <key>            Show one value and what the key accepts
+const CONFIG = `  config                  Show the saved values and list the keys
+  config <key>            Show one value (and, on stderr, what it accepts)
   config <key> <value>    Set it
   config <key> --unset    Back to the built-in default (--unset alone: all)
   config codex-rule --print

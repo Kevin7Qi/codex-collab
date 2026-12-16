@@ -636,6 +636,9 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
   it("config codex-rule on writes the rule, sync keeps it current, off removes it", () => {
     const before = cli("config", "codex-rule");
     expect(before.exitCode).toBe(0);
+    // install.sh matches the end of this stdout: the value is its last word.
+    expect(before.stdout).toBe("codex-rule: (not set — auto-detected)\n");
+    expect(before.stderr).toContain("Accepts: on, off");
     const printed = cli("config", "codex-rule", "--print");
     expect(printed.exitCode).toBe(0);
     expect(existsSync(rulesPath)).toBe(false);
