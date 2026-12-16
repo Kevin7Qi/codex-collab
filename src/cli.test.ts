@@ -663,6 +663,54 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     expect(existsSync(rulesPath)).toBe(false);
   });
 
+  it("install.sh refreshes the rule on reinstall only when codex-rule is on", () => {
+    // Runs the installer's own function, cut from install.sh, against this CLI.
+    const env = { home: join(dirs, "reinstall-home"), rules: join(dirs, "reinstall-rules", "codex-collab.rules") };
+    const reinstall = () => {
+      const r = spawnSync("bash", ["-c", [
+        "set -euo pipefail",
+        `eval "$(sed -n '/^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
+        `offer_or_refresh_codex_rule ${CLI}`,
+      ].join("\n")], {
+        encoding: "utf-8",
+        cwd: import.meta.dir + "/..",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 20_000,
+        env: {
+          ...process.env,
+          HOME: env.home,
+          CODEX_COLLAB_NO_UPDATE_CHECK: "1",
+          CODEX_COLLAB_CODEX_RULES_PATH: env.rules,
+          CODEX_RULES_FILE: env.rules,
+        },
+      });
+      expect(r.status).toBe(0);
+      return r.stdout;
+    };
+    const rule = cliIn(env, "config", "codex-rule", "--print").stdout;
+    expect(rule).not.toBe("");
+
+    // Unset: a hint, no file.
+    expect(reinstall()).toContain("run `codex-collab config codex-rule on`");
+    expect(existsSync(env.rules)).toBe(false);
+
+    // On, stale file: rewritten.
+    expect(cliIn(env, "config", "codex-rule", "on").exitCode).toBe(0);
+    writeFileSync(env.rules, "stale\n");
+    expect(reinstall()).toContain(`Refreshed Codex rule at ${env.rules}`);
+    expect(readFileSync(env.rules, "utf-8")).toBe(rule);
+
+    // On, file missing: recreated.
+    rmSync(env.rules);
+    expect(reinstall()).toContain(`Refreshed Codex rule at ${env.rules}`);
+    expect(readFileSync(env.rules, "utf-8")).toBe(rule);
+
+    // Off: no file.
+    expect(cliIn(env, "config", "codex-rule", "off").exitCode).toBe(0);
+    expect(reinstall()).toContain("config codex-rule is off");
+    expect(existsSync(env.rules)).toBe(false);
+  }, 60_000);
+
   it("a rule the config cannot record is undone, and one it cannot forget is put back", () => {
     // ~/.codex-collab is a file here, so the config can never be saved.
     const stuck = join(dirs, "home-unsaveable");

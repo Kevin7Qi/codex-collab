@@ -42,9 +42,9 @@ Peer sessions (run by Codex)
                           Follow up on a sent task
   tasks                   Tasks sent from this workspace
   messages [<id>]         What peer sessions sent this thread
-  peer [status|up]        This workspace's endpoint for incoming messages
 
 Setup
+  peer [status|up]        This workspace's endpoint for peer messages
   config [key] [value]    Saved defaults
   models, templates       What -m and --template accept
   health                  Check the installation
@@ -73,10 +73,8 @@ const EXIT_CODES = `Exit codes
 
 const RUN = `codex-collab run "prompt" [options]
 codex-collab run - [options]              Prompt from stdin
-codex-collab run --resume <id> "prompt"   Continue a thread: it keeps its
-                                          conversation, and its model,
-                                          sandbox and approval policy unless
-                                          you pass them again
+codex-collab run --resume <id> "prompt"   Continue a thread; it keeps its
+                                          settings unless you pass options
 
 Starts a turn, prints "[codex] Thread <id> started", waits for the turn to
 finish and prints the answer.
