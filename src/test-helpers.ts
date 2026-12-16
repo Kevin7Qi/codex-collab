@@ -112,7 +112,13 @@ export function checkHelperRecord(
   if (!alive(record.pid)) return "dead";
   if (!record.procStart) return "live";
   const identify = opts.identify ?? ((pid: number, procStart: string) => procIdentity({ pid, procStart }));
-  return identify(record.pid, record.procStart);
+  const state = identify(record.pid, record.procStart);
+  // On macOS/Unix, a helper killed by SIGTERM can exit between `kill(pid, 0)`
+  // and `ps -o lstart=`, causing `procIdentity` to return `"unverifiable"` for
+  // a process that is already gone. Re-check liveness before treating it as
+  // unverifiable.
+  if (state === "unverifiable" && !alive(record.pid)) return "dead";
+  return state;
 }
 
 /** Poll until every PID has exited or `timeoutMs` elapses. */

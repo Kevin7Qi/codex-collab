@@ -2004,6 +2004,28 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
     })).rejects.toThrow(/unverifiable PIDs: 616161/);
     expect(unverifiableSignals).toEqual([]);
 
+    // Process exits between isAlive() and ps/procStart lookup (macOS SIGTERM race):
+    // procIdentity returns "unverifiable", but re-checking liveness sees it is dead.
+    let dyingAlive = true;
+    const dyingResult = await terminatePidRecordsAndWait(
+      [{ pid: 626262, procStart: "start-dying", key: "626262:start-dying" }],
+      {
+        graceMs: 15,
+        timeoutMs: 40,
+        pollMs: 5,
+        isAlive: () => dyingAlive,
+        identify: () => {
+          dyingAlive = false;
+          return "unverifiable";
+        },
+        signal: () => { throw new Error("should not signal a process that already exited"); },
+        forceKill: () => { throw new Error("should not force-kill a process that already exited"); },
+      },
+    );
+    expect(dyingResult.ok).toBe(true);
+    expect(dyingResult.unverifiable).toEqual([]);
+    expect(dyingResult.exited.map((r) => r.pid)).toEqual([626262]);
+
     // Stubborn live helper that ignores SIGTERM and forceKill: cleanup rejects
     // instead of silently treating timeout as success.
     writeFileSync(fake.holdPidFile, "717171\tstart-stubborn\n");
