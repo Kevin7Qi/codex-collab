@@ -965,10 +965,21 @@ function installFakeClaude(
     `\n    sleep ${(ms / 1000).toFixed(3)} & _sp=$!; trap 'kill "$_sp" 2>/dev/null; exit 143' TERM INT; wait "$_sp"; trap - TERM INT`;
   const spawnDelayLine = opts.spawnDelayMs ? interruptibleSleep(opts.spawnDelayMs) : "";
   const postHoldDelayLine = opts.postHoldDelayMs ? interruptibleSleep(opts.postHoldDelayMs) : "";
-  const recordHoldPid = `if [ -r "/proc/$$/stat" ]; then _s=$(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20); else _s=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$$" | sed 's/^ *//;s/ *$//'); fi; printf '%s\\t%s\\n' "$$" "$_s" >> "$1"`;
-  const holdCmd = opts.holdExitDelayMs
-    ? `sh -c '${recordHoldPid}; trap "sleep $2; exit 0" TERM; while [ ! -e "$3" ]; do sleep 0.05; done; sleep "$2"' _ "${holdPidFile}" "${(opts.holdExitDelayMs / 1000).toFixed(3)}" "${stopFile}"`
-    : `sh -c '${recordHoldPid}; exec sleep 300' _ "${holdPidFile}"`;
+  const holdScript = join(dir, "hold.sh");
+  const holdExitSec = opts.holdExitDelayMs ? (opts.holdExitDelayMs / 1000).toFixed(3) : "";
+  writeFileSync(holdScript, `#!/bin/sh
+if [ -r "/proc/$$/stat" ]; then
+  _s=$(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20)
+else
+  _s=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$$" | sed 's/^ *//;s/ *$//')
+fi
+printf '%s\\t%s\\n' "$$" "$_s" >> "${holdPidFile}"
+${holdExitSec ? `trap 'sleep ${holdExitSec}; exit 0' TERM
+while [ ! -e "${stopFile}" ]; do sleep 0.05; done
+sleep ${holdExitSec}` : `exec sleep 300`}
+`);
+  chmodSync(holdScript, 0o755);
+  const holdCmd = `"${holdScript}"`;
   const registerBlock = opts.register
     ? `
     ${holdCmd} </dev/null >/dev/null 2>&1 &
