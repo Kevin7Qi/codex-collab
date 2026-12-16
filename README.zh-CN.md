@@ -114,7 +114,7 @@ codex-collab health
 powershell -ExecutionPolicy Bypass -File install.ps1 -Dev
 ```
 
-运行 `bun run test:fake-models`，可在无需登录的情况下，用真实的 Codex 与 Claude Code CLI 对接脚本化的本地回环模型 API。它使用 PATH 上的 Git、Bun 和这两个 CLI；加上 `--install` 可下载并缓存固定版本的 CLI（需要 Node.js，首次运行还需能访问 npm registry）。各场景与局限见[测试工具说明](scripts/fake-models/README.md)。
+运行 `bun run test:fake-models`，可在无需登录的情况下，用真实的 Codex 与 Claude Code CLI 对接脚本化的本地回环模型 API。它使用 PATH 上的 Git、Bun 和这两个 CLI（若其中的 `codex` 由 npm 安装，还需要 Node.js）；加上 `--install` 可下载并缓存固定版本的 CLI（需要 Node.js，首次运行还需能访问 npm registry）。各场景与局限见[测试工具说明](scripts/fake-models/README.md)。
 
 </details>
 

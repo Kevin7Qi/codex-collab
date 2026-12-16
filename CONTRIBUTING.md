@@ -33,6 +33,8 @@ CODEX_COLLAB_CONTRACTS=1 bun test contracts/   # contract tests against the live
 bun run test:fake-models   # real CLIs against scripted loopback model APIs, no sign-in (see scripts/fake-models/README.md)
 ```
 
+The contract tests also write probe entries into the real `~/.claude/sessions` and start two background Claude Code sessions in the current folder, which Claude Code must trust; all are removed afterwards.
+
 All tests must pass and type checking must be clean before submitting a PR.
 
 ## Code of Conduct
