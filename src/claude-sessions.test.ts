@@ -61,7 +61,7 @@ import {
   type SpawnedSession,
 } from "./claude-sessions";
 import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
-import { isHelperAlive, isLinuxZombieStat, readPidFiles, removeDirWithRetry, terminateChildAndWait, terminatePidsAndWait, waitForPidsExit } from "./test-helpers";
+import { isHelperAlive, isLinuxZombieStat, readPidFiles, readPidRecords, removeDirWithRetry, terminateChildAndWait, terminatePidRecordsAndWait, waitForPidsExit, type TerminateResult } from "./test-helpers";
 
 const onWindows = process.platform === "win32";
 // Process-heavy fixture tests (compiled fake `claude` + detached `hold` /
@@ -122,7 +122,8 @@ interface FakeClaudeHandle {
   stopFile: string;
   argsLog: string;
   bgLog: string;
-  cleanup: () => Promise<void>;
+  handledPids: Set<string>;
+  cleanup: (opts?: Parameters<typeof terminatePidRecordsAndWait>[1]) => Promise<void>;
 }
 
 const testFixtures = new Set<FakeClaudeHandle>();
@@ -135,12 +136,23 @@ function trackChild(child: ChildProcess): ChildProcess {
   return child;
 }
 
-async function cleanupFakeClaude(fake: FakeClaudeHandle): Promise<void> {
+function formatCleanupFailure(dir: string, result: TerminateResult): string {
+  const parts: string[] = [];
+  if (result.surviving.length > 0) parts.push(`surviving PIDs: ${result.surviving.map((r) => r.pid).join(", ")}`);
+  if (result.unverifiable.length > 0) parts.push(`unverifiable PIDs: ${result.unverifiable.map((r) => r.pid).join(", ")}`);
+  return `Fixture cleanup failed for ${dir} (${parts.join("; ")})`;
+}
+
+async function cleanupFakeClaude(
+  fake: FakeClaudeHandle,
+  opts: Parameters<typeof terminatePidRecordsAndWait>[1] = {},
+): Promise<void> {
   if (existsSync(fake.dir)) {
     try { writeFileSync(fake.stopFile, "stop\n"); } catch { /* dir gone */ }
   }
-  const pids = readPidFiles([fake.pidFile, join(fake.dir, "sleepers"), fake.holdPidFile]);
-  await terminatePidsAndWait(pids);
+  const records = readPidRecords([fake.pidFile, join(fake.dir, "sleepers"), fake.holdPidFile]);
+  const result = await terminatePidRecordsAndWait(records, { ...opts, handled: fake.handledPids });
+  if (!result.ok) throw new Error(formatCleanupFailure(fake.dir, result));
 }
 
 beforeAll(async () => {
@@ -178,12 +190,21 @@ beforeAll(async () => {
 }, FIXTURE_TEST_TIMEOUT_MS);
 
 afterEach(async () => {
-  const fixtures = [...testFixtures];
-  testFixtures.clear();
-  for (const fake of fixtures) await cleanupFakeClaude(fake);
-  const children = [...testChildren];
-  testChildren.clear();
-  for (const child of children) await terminateChildAndWait(child);
+  const errors: string[] = [];
+  for (const fake of [...testFixtures]) {
+    try {
+      await cleanupFakeClaude(fake);
+      testFixtures.delete(fake);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  for (const child of [...testChildren]) {
+    const ok = await terminateChildAndWait(child);
+    if (ok) testChildren.delete(child);
+    else errors.push(`Tracked child process did not exit (pid ${child.pid ?? "unknown"})`);
+  }
+  if (errors.length > 0) throw new Error(`afterEach teardown failed:\n${errors.join("\n")}`);
 }, 15_000);
 
 afterAll(async () => {
@@ -198,21 +219,45 @@ afterAll(async () => {
   if (previousClaudeConfig === undefined) delete process.env.CODEX_COLLAB_CLAUDE_CONFIG;
   else process.env.CODEX_COLLAB_CLAUDE_CONFIG = previousClaudeConfig;
 
-  await terminateChildAndWait(sleeper);
-  const children = [...testChildren];
-  testChildren.clear();
-  for (const child of children) await terminateChildAndWait(child);
-  const fixtures = [...allFixtures];
-  for (const fake of fixtures) await cleanupFakeClaude(fake);
+  const errors: string[] = [];
+  if (!(await terminateChildAndWait(sleeper))) {
+    errors.push(`Registry holder sleeper did not exit (pid ${sleeper?.pid ?? "unknown"})`);
+  }
+  for (const child of [...testChildren]) {
+    const ok = await terminateChildAndWait(child);
+    if (ok) testChildren.delete(child);
+    else errors.push(`Tracked child process did not exit (pid ${child.pid ?? "unknown"})`);
+  }
+  const reapFixtures = async (): Promise<string[]> => {
+    const roundErrors: string[] = [];
+    for (const fake of [...allFixtures]) {
+      try {
+        await cleanupFakeClaude(fake);
+        // Only drop from testFixtures; keep in allFixtures until root is removed
+        // so late-starting helpers can still be reaped if rmSync retries.
+        testFixtures.delete(fake);
+      } catch (err) {
+        roundErrors.push(err instanceof Error ? err.message : String(err));
+      }
+    }
+    return roundErrors;
+  };
+  let lastFixtureErrors = await reapFixtures();
 
   if (root) {
-    await removeDirWithRetry(root, {
-      beforeRetry: async () => {
-        for (const fake of fixtures) await cleanupFakeClaude(fake);
-      },
-    });
+    try {
+      await removeDirWithRetry(root, {
+        beforeRetry: async () => {
+          lastFixtureErrors = await reapFixtures();
+        },
+      });
+    } catch (err) {
+      errors.push(`Failed to remove fixture root ${root}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
-  allFixtures.clear();
+  errors.push(...lastFixtureErrors);
+  if (errors.length === 0) allFixtures.clear();
+  if (errors.length > 0) throw new Error(`afterAll teardown failed (root: ${root ?? "none"}):\n${errors.join("\n")}`);
 }, FIXTURE_TEST_TIMEOUT_MS);
 
 function register(file: string, overrides: Record<string, unknown>): void {
@@ -901,7 +946,8 @@ function installFakeClaude(
   const bin = join(dir, onWindows ? "claude.exe" : "claude");
   const handle: FakeClaudeHandle = {
     dir, bin, stopLog, pidFile, holdPidFile, stopFile, argsLog, bgLog,
-    cleanup: () => cleanupFakeClaude(handle),
+    handledPids: new Set(),
+    cleanup: (cleanupOpts) => cleanupFakeClaude(handle, cleanupOpts),
   };
   testFixtures.add(handle);
   allFixtures.add(handle);
@@ -915,11 +961,14 @@ function installFakeClaude(
   const startLine = opts.ticks
     ? `start=$(sed 's/.*) //' "/proc/$pid/stat" | cut -d' ' -f20)`
     : `start=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$pid" | sed 's/^ *//;s/ *$//')`;
-  const spawnDelayLine = opts.spawnDelayMs ? `\n    sleep ${(opts.spawnDelayMs / 1000).toFixed(3)}` : "";
-  const postHoldDelayLine = opts.postHoldDelayMs ? `\n    sleep ${(opts.postHoldDelayMs / 1000).toFixed(3)}` : "";
+  const interruptibleSleep = (ms: number) =>
+    `\n    sleep ${(ms / 1000).toFixed(3)} & _sp=$!; trap 'kill "$_sp" 2>/dev/null; exit 143' TERM INT; wait "$_sp"; trap - TERM INT`;
+  const spawnDelayLine = opts.spawnDelayMs ? interruptibleSleep(opts.spawnDelayMs) : "";
+  const postHoldDelayLine = opts.postHoldDelayMs ? interruptibleSleep(opts.postHoldDelayMs) : "";
+  const recordHoldPid = `if [ -r "/proc/$$/stat" ]; then _s=$(sed 's/.*) //' "/proc/$$/stat" | cut -d' ' -f20); else _s=$(TZ=UTC LC_ALL=C ps -o lstart= -p "$$" | sed 's/^ *//;s/ *$//'); fi; printf '%s\\t%s\\n' "$$" "$_s" >> "$1"`;
   const holdCmd = opts.holdExitDelayMs
-    ? `sh -c 'echo "$$" >> "$1"; trap "sleep $2; exit 0" TERM; while [ ! -e "$3" ]; do sleep 0.05; done; sleep "$2"' _ "${holdPidFile}" "${(opts.holdExitDelayMs / 1000).toFixed(3)}" "${stopFile}"`
-    : `sh -c 'echo "$$" >> "$1"; exec sleep 300' _ "${holdPidFile}"`;
+    ? `sh -c '${recordHoldPid}; trap "sleep $2; exit 0" TERM; while [ ! -e "$3" ]; do sleep 0.05; done; sleep "$2"' _ "${holdPidFile}" "${(opts.holdExitDelayMs / 1000).toFixed(3)}" "${stopFile}"`
+    : `sh -c '${recordHoldPid}; exec sleep 300' _ "${holdPidFile}"`;
   const registerBlock = opts.register
     ? `
     ${holdCmd} </dev/null >/dev/null 2>&1 &
@@ -966,12 +1015,8 @@ function readClaudeConfig(): { projects: Record<string, unknown>; [key: string]:
   return JSON.parse(readFileSync(process.env.CODEX_COLLAB_CLAUDE_CONFIG!, "utf-8"));
 }
 
-async function killSleeper(target: string | FakeClaudeHandle): Promise<void> {
-  if (typeof target !== "string") {
-    await cleanupFakeClaude(target);
-    return;
-  }
-  await terminatePidsAndWait(readPidFiles([target]));
+async function killSleeper(target: FakeClaudeHandle): Promise<void> {
+  await cleanupFakeClaude(target);
 }
 
 describe("spawnClaudeSession", () => {
@@ -1853,5 +1898,117 @@ describe("fixture teardown and timeout-tolerant cleanup", () => {
     expect(isLinuxZombieStat("1234 (sleep) S 1 1234 1234")).toBe(false);
     expect(isLinuxZombieStat("1234 (my (Z) proc) R 1 1234 1234")).toBe(false);
     expect(isLinuxZombieStat("malformed")).toBe(false);
+  });
+
+  test("multi-round cleanup never re-signals an exited/reused PID and still reaps late-arriving helpers", async () => {
+    const dir = join(root, "fake-claude-pid-reuse");
+    mkdirSync(dir, { recursive: true });
+    const pidFile = join(dir, "sleeper.pid");
+    const holdPidFile = join(dir, "hold.pids");
+    writeFileSync(pidFile, "424242\n");
+    writeFileSync(holdPidFile, "424242\tstart-original\n");
+
+    const live = new Map<number, string>([[424242, "start-original"]]);
+    const signalled: Array<{ pid: number; sig: string }> = [];
+    const forceKilled: number[] = [];
+    const handled = new Set<string>();
+    const probes = {
+      handled,
+      graceMs: 25,
+      timeoutMs: 100,
+      pollMs: 5,
+      isAlive: (pid: number) => live.has(pid),
+      identify: (pid: number, start: string) => {
+        const current = live.get(pid);
+        if (!current) return "dead" as const;
+        return current === start ? "live" as const : "dead" as const;
+      },
+      signal: (pid: number, sig: NodeJS.Signals) => {
+        signalled.push({ pid, sig });
+        live.delete(pid);
+      },
+      forceKill: (pid: number) => {
+        forceKilled.push(pid);
+        live.delete(pid);
+      },
+    };
+
+    // Round 1: original helper is terminated and marked handled.
+    const r1 = await terminatePidRecordsAndWait(readPidRecords([pidFile, holdPidFile]), probes);
+    expect(r1.ok).toBe(true);
+    expect(signalled).toEqual([{ pid: 424242, sig: "SIGTERM" }]);
+
+    // Round 2: OS reuses PID 424242 for an unrelated process; neither round 2
+    // nor a mismatched start identity may signal or force-kill it.
+    live.set(424242, "start-unrelated-process");
+    const r2 = await terminatePidRecordsAndWait(readPidRecords([pidFile, holdPidFile]), probes);
+    expect(r2.ok).toBe(true);
+    expect(signalled).toEqual([{ pid: 424242, sig: "SIGTERM" }]);
+    expect(forceKilled).toEqual([]);
+    expect(live.get(424242)).toBe("start-unrelated-process");
+
+    // Even a fresh cleanup without prior `handled` state must refuse to signal
+    // when `procStart` no longer matches.
+    const rMismatch = await terminatePidRecordsAndWait(readPidRecords([pidFile, holdPidFile]), {
+      ...probes,
+      handled: new Set<string>(),
+    });
+    expect(rMismatch.ok).toBe(true);
+    expect(signalled).toEqual([{ pid: 424242, sig: "SIGTERM" }]);
+    expect(forceKilled).toEqual([]);
+
+    // Round 3: a late-arriving real helper registers in `hold.pids` and IS reaped.
+    live.set(535353, "start-late-helper");
+    writeFileSync(holdPidFile, "424242\tstart-original\n535353\tstart-late-helper\n");
+    const r3 = await terminatePidRecordsAndWait(readPidRecords([pidFile, holdPidFile]), probes);
+    expect(r3.ok).toBe(true);
+    expect(signalled).toEqual([
+      { pid: 424242, sig: "SIGTERM" },
+      { pid: 535353, sig: "SIGTERM" },
+    ]);
+    expect(live.has(535353)).toBe(false);
+    expect(live.get(424242)).toBe("start-unrelated-process");
+    await removeDirWithRetry(dir);
+  });
+
+  test("cleanup refuses to signal unverifiable PIDs and rejects when termination times out", async () => {
+    const dir = join(root, "fake-claude-timeout-fail");
+    mkdirSync(dir, { recursive: true });
+    const fake = installFakeClaude(dir, { register: false });
+    // Remove from suite-level hooks since this test injects synthetic PIDs.
+    testFixtures.delete(fake);
+    allFixtures.delete(fake);
+
+    // Unverifiable identity: never signalled, reported as failure.
+    writeFileSync(fake.holdPidFile, "616161\tstart-unverifiable\n");
+    const unverifiableSignals: number[] = [];
+    await expect(fake.cleanup({
+      graceMs: 15,
+      timeoutMs: 40,
+      pollMs: 5,
+      isAlive: () => true,
+      identify: () => "unverifiable",
+      signal: (pid) => { unverifiableSignals.push(pid); },
+      forceKill: (pid) => { unverifiableSignals.push(pid); },
+    })).rejects.toThrow(/unverifiable PIDs: 616161/);
+    expect(unverifiableSignals).toEqual([]);
+
+    // Stubborn live helper that ignores SIGTERM and forceKill: cleanup rejects
+    // instead of silently treating timeout as success.
+    writeFileSync(fake.holdPidFile, "717171\tstart-stubborn\n");
+    let sigCount = 0;
+    let forceCount = 0;
+    await expect(fake.cleanup({
+      graceMs: 15,
+      timeoutMs: 45,
+      pollMs: 5,
+      isAlive: (pid) => pid === 717171,
+      identify: (pid, start) => (pid === 717171 && start === "start-stubborn" ? "live" : "dead"),
+      signal: () => { sigCount++; },
+      forceKill: () => { forceCount++; },
+    })).rejects.toThrow(/surviving PIDs: 717171/);
+    expect(sigCount).toBe(1);
+    expect(forceCount).toBe(1);
+    await removeDirWithRetry(dir);
   });
 });

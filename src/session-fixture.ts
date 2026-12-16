@@ -54,11 +54,15 @@ switch (args[0]) {
       const pid = child.pid!;
       child.unref();
       if (opts.postHoldDelayMs) await Bun.sleep(opts.postHoldDelayMs);
+      const start = procStartOf(pid);
       if (id === "deadbeef") appendFileSync(join(dir, "sleeper.pid"), `${pid}\n`);
       else appendFileSync(join(dir, "sleepers"), `${pid}\n`);
+      if (start) {
+        try { appendFileSync(join(dir, "hold.pids"), `${pid}\t${start}\n`); } catch { /* dir already removed */ }
+      }
       const sessionId = named ? named.sessionId + n : opts.sessionId ? opts.sessionId + (n > 1 ? `-${n}` : "") : "s";
       const entry = buildRegistryEntry({
-        pid, cwd, name, version: "2.1.261", sessionId, procStart: procStartOf(pid),
+        pid, cwd, name, version: "2.1.261", sessionId, procStart: start,
         socketPath: named?.socketPath ?? opts.socketPath ?? `\\\\.\\pipe\\LOCAL\\claude-test-${randomUUID()}`,
       });
       writePeerEntry(join(process.env.CODEX_COLLAB_SESSIONS_DIR!, `${pid}.json`),
@@ -72,9 +76,11 @@ switch (args[0]) {
     if (opts.stopDelaySec) await Bun.sleep(opts.stopDelaySec * 1000);
     break;
   case "hold": {
-    // Self-register so teardown can reap this helper even if `--bg` was killed
-    // (e.g. by a test timeout) before writing `sleeper.pid` / `sleepers`.
-    try { appendFileSync(join(dir, "hold.pids"), `${process.pid}\n`); } catch { /* dir already removed */ }
+    // Self-register with start identity so teardown can safely reap this helper
+    // even if `--bg` was killed before writing `sleeper.pid` / `sleepers`, and
+    // never signals a later process that reuses the same PID.
+    const start = procStartOf(process.pid);
+    try { appendFileSync(join(dir, "hold.pids"), start ? `${process.pid}\t${start}\n` : `${process.pid}\n`); } catch { /* dir already removed */ }
     const stopFile = typeof opts.stopFile === "string" ? opts.stopFile : undefined;
     const holdExitDelayMs = Number(opts.holdExitDelayMs ?? 0);
     const holdMs = Number(opts.holdMs ?? 300_000);

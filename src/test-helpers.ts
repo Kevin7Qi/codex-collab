@@ -2,6 +2,7 @@
 
 import type { ChildProcess } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
+import { procIdentity, type ProcIdentity } from "./claude-registry";
 import { isProcessAlive, terminateProcessTree } from "./process";
 
 const onWindows = process.platform === "win32";
@@ -45,19 +46,73 @@ export function isHelperAlive(pid: number): boolean {
   return true;
 }
 
-/** Read unique, valid helper PIDs (never our own) from one or more PID files. */
-export function readPidFiles(files: readonly string[]): number[] {
-  const pids = new Set<number>();
+export interface PidRecord {
+  pid: number;
+  procStart?: string;
+  key: string;
+}
+
+export interface TerminateResult {
+  exited: PidRecord[];
+  surviving: PidRecord[];
+  unverifiable: PidRecord[];
+  ok: boolean;
+}
+
+/** Read unique, valid helper PID records (never our own) from one or more PID
+ *  files. Lines may be `<pid>` or `<pid>\t<procStart>`; when both forms exist
+ *  for the same PID, the identity-stamped record supersedes the bare one. */
+export function readPidRecords(files: readonly string[]): PidRecord[] {
+  const stamped = new Map<string, PidRecord>();
+  const stampedPids = new Set<number>();
+  const bare = new Map<number, PidRecord>();
   for (const file of files) {
     let text: string;
     try { text = readFileSync(file, "utf-8"); } catch { continue; }
-    for (const token of text.split(/\s+/)) {
-      if (!token) continue;
-      const pid = Number(token);
-      if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) pids.add(pid);
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const tab = line.indexOf("\t");
+      const pidText = tab >= 0 ? line.slice(0, tab).trim() : line;
+      const procStart = tab >= 0 ? line.slice(tab + 1).trim() : "";
+      const pid = Number(pidText);
+      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+      if (procStart) {
+        const key = `${pid}:${procStart}`;
+        if (!stamped.has(key)) stamped.set(key, { pid, procStart, key });
+        stampedPids.add(pid);
+      } else if (!bare.has(pid)) {
+        bare.set(pid, { pid, key: String(pid) });
+      }
     }
   }
-  return [...pids];
+  const result = [...stamped.values()];
+  for (const [pid, rec] of bare) {
+    if (!stampedPids.has(pid)) result.push(rec);
+  }
+  return result;
+}
+
+/** Read unique, valid helper PIDs (never our own) from one or more PID files. */
+export function readPidFiles(files: readonly string[]): number[] {
+  return [...new Set(readPidRecords(files).map((r) => r.pid))];
+}
+
+/** Check whether a recorded helper process is still the same live process.
+ *  Checks zombie-aware liveness first (so Linux zombies count as dead), then
+ *  verifies `procStart` when present so a reused PID is never signalled. */
+export function checkHelperRecord(
+  record: PidRecord,
+  opts: {
+    isAlive?: (pid: number) => boolean;
+    identify?: (pid: number, procStart: string) => ProcIdentity;
+  } = {},
+): ProcIdentity {
+  const alive = opts.isAlive ?? isHelperAlive;
+  if (!alive(record.pid)) return "dead";
+  if (!record.procStart) return "live";
+  const identify = opts.identify ?? ((pid: number, procStart: string) => procIdentity({ pid, procStart }));
+  return identify(record.pid, record.procStart);
 }
 
 /** Poll until every PID has exited or `timeoutMs` elapses. */
@@ -78,25 +133,46 @@ export async function waitForPidsExit(
   return targets.every((pid) => !alive(pid));
 }
 
-/** Terminate helper PIDs and wait for them to actually exit, escalating to
- *  SIGKILL / `taskkill /T /F` if any survive the grace window. */
-export async function terminatePidsAndWait(
-  pids: readonly number[],
+function markHandled(handled: Set<string> | undefined, record: PidRecord): void {
+  if (!handled) return;
+  handled.add(record.key);
+  handled.add(String(record.pid));
+}
+
+/** Terminate recorded helper processes and wait for them to actually exit,
+ *  verifying `procStart` identity before every signal and recording confirmed
+ *  exits in `opts.handled` so later cleanup rounds never re-signal reused PIDs. */
+export async function terminatePidRecordsAndWait(
+  records: readonly PidRecord[],
   opts: {
+    handled?: Set<string>;
     graceMs?: number;
     timeoutMs?: number;
     pollMs?: number;
     signal?: (pid: number, sig: NodeJS.Signals) => void;
     forceKill?: (pid: number) => void;
     isAlive?: (pid: number) => boolean;
+    identify?: (pid: number, procStart: string) => ProcIdentity;
   } = {},
-): Promise<boolean> {
-  const targets = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid))];
-  if (targets.length === 0) return true;
+): Promise<TerminateResult> {
+  const handled = opts.handled;
+  const pending: PidRecord[] = [];
+  const seen = new Set<string>();
+  for (const record of records) {
+    if (!Number.isInteger(record.pid) || record.pid <= 0 || record.pid === process.pid) continue;
+    if (seen.has(record.key)) continue;
+    seen.add(record.key);
+    if (handled) {
+      if (record.procStart ? handled.has(record.key) : handled.has(String(record.pid))) continue;
+    }
+    pending.push(record);
+  }
+  if (pending.length === 0) return { exited: [], surviving: [], unverifiable: [], ok: true };
+
   const timeoutMs = opts.timeoutMs ?? 5_000;
   const graceMs = Math.min(opts.graceMs ?? 500, timeoutMs);
   const pollMs = opts.pollMs ?? 25;
-  const alive = opts.isAlive ?? isHelperAlive;
+  const check = (rec: PidRecord) => checkHelperRecord(rec, { isAlive: opts.isAlive, identify: opts.identify });
   const send = opts.signal ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
   const force = opts.forceKill ?? ((pid: number) => {
     if (onWindows) {
@@ -106,20 +182,79 @@ export async function terminatePidsAndWait(
     }
   });
 
-  const startedAt = Date.now();
-  for (const pid of targets) {
-    if (!alive(pid)) continue;
-    try { send(pid, "SIGTERM"); } catch { /* gone */ }
-  }
-  if (await waitForPidsExit(targets, { timeoutMs: graceMs, pollMs, isAlive: alive })) return true;
+  const exited: PidRecord[] = [];
+  const unverifiable: PidRecord[] = [];
+  let active: PidRecord[] = [];
 
-  for (const pid of targets) {
-    if (alive(pid)) {
-      try { force(pid); } catch { /* gone */ }
+  const classifyAndFilter = (list: PidRecord[]): PidRecord[] => {
+    const stillLive: PidRecord[] = [];
+    for (const rec of list) {
+      const state = check(rec);
+      if (state === "dead") {
+        exited.push(rec);
+        markHandled(handled, rec);
+      } else if (state === "unverifiable") {
+        unverifiable.push(rec);
+      } else {
+        stillLive.push(rec);
+      }
     }
+    return stillLive;
+  };
+
+  const waitPhase = async (list: PidRecord[], waitMs: number): Promise<PidRecord[]> => {
+    let remaining = classifyAndFilter(list);
+    if (remaining.length === 0 || waitMs <= 0) return remaining;
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline && remaining.length > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(1, deadline - Date.now()))));
+      remaining = classifyAndFilter(remaining);
+    }
+    return remaining;
+  };
+
+  const startedAt = Date.now();
+  active = classifyAndFilter(pending);
+  for (const rec of active) {
+    try { send(rec.pid, "SIGTERM"); } catch { /* gone */ }
   }
-  const remaining = Math.max(0, timeoutMs - (Date.now() - startedAt));
-  return waitForPidsExit(targets, { timeoutMs: remaining, pollMs, isAlive: alive });
+  active = await waitPhase(active, graceMs);
+
+  if (active.length > 0) {
+    // Re-verify identity right before escalating to SIGKILL / taskkill.
+    active = classifyAndFilter(active);
+    for (const rec of active) {
+      try { force(rec.pid); } catch { /* gone */ }
+    }
+    const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+    active = await waitPhase(active, remainingMs);
+  }
+
+  return {
+    exited,
+    surviving: active,
+    unverifiable,
+    ok: active.length === 0 && unverifiable.length === 0,
+  };
+}
+
+/** Terminate helper PIDs and wait for them to actually exit, escalating to
+ *  SIGKILL / `taskkill /T /F` if any survive the grace window. */
+export async function terminatePidsAndWait(
+  pids: readonly number[],
+  opts: {
+    handled?: Set<string>;
+    graceMs?: number;
+    timeoutMs?: number;
+    pollMs?: number;
+    signal?: (pid: number, sig: NodeJS.Signals) => void;
+    forceKill?: (pid: number) => void;
+    isAlive?: (pid: number) => boolean;
+  } = {},
+): Promise<boolean> {
+  const records: PidRecord[] = [...new Set(pids)].map((pid) => ({ pid, key: String(pid) }));
+  const result = await terminatePidRecordsAndWait(records, opts);
+  return result.ok;
 }
 
 /** Terminate a spawned `ChildProcess` and wait until it actually exits. */
