@@ -21,6 +21,7 @@ import {
 import { dirname, join } from "path";
 import { randomBytes } from "crypto";
 import { isPathInside, mailboxRoot } from "./config";
+import { isAlive } from "./process";
 import type { QuestionRecord } from "./types";
 
 /** Default answer deadline for `ask` (seconds). Kept an order of magnitude
@@ -312,12 +313,7 @@ export function listQuestions(mailboxDir: string): QuestionRecord[] {
  *  question's own expiry deadline bounds how long that can matter. */
 export function isAskerAlive(record: QuestionRecord): boolean {
   if (typeof record.pid !== "number" || !Number.isInteger(record.pid) || record.pid <= 0) return true;
-  try {
-    process.kill(record.pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code !== "ESRCH";
-  }
+  return isAlive(record.pid);
 }
 
 /** True iff the question is still awaiting an answer: not stamped expired,
