@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { basename, delimiter, join } from "node:path";
 import { tmpdir } from "node:os";
 import type { FileSink, Subprocess } from "bun";
+import { removeDirWithRetry } from "./test-helpers";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -26,30 +27,6 @@ beforeEach(() => {
   tempTools = process.platform === "win32" ? mkdtempSync(join(tmpdir(), "broker-server-tools-")) : undefined;
 });
 
-/**
- * rm -rf, tolerating Windows' asynchronous handle release.
- *
- * Windows refuses to remove a directory while any process still holds a
- * handle inside it, and releases those handles some time after exit. Unix
- * does not care, which is why this only surfaced once the suite ran on
- * Windows: every test in the file failed in teardown, whatever the test
- * itself did.
- */
-async function removeDirWithRetry(dir: string, attempts = 40): Promise<void> {
-  for (let i = 0; i < attempts; i++) {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EBUSY" && code !== "ENOTEMPTY" && code !== "EPERM") throw e;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-  }
-  // Give up quietly. A leftover temp directory the OS will reap is not worth
-  // failing an otherwise-passing suite over.
-}
-
 afterEach(async () => {
   // Kill any broker processes we spawned
   for (const proc of spawnedProcesses) {
@@ -60,8 +37,10 @@ afterEach(async () => {
   // app-server shutdown grace periods, which exceed Bun's default 5s hook timeout.
   await Promise.all(spawnedProcesses.map((p) => p.exited.catch(() => undefined)));
   spawnedProcesses.length = 0;
-  await removeDirWithRetry(tempDir);
-  if (tempTools) await removeDirWithRetry(tempTools);
+  // Give up quietly. A leftover temp directory the OS will reap is not worth
+  // failing an otherwise-passing suite over.
+  await removeDirWithRetry(tempDir, { maxRetries: 40, retryDelayMs: 50 }).catch(() => {});
+  if (tempTools) await removeDirWithRetry(tempTools, { maxRetries: 40, retryDelayMs: 50 }).catch(() => {});
 }, 15_000);
 
 const spawnedProcesses: Subprocess[] = [];
