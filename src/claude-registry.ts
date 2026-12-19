@@ -66,6 +66,7 @@ export function procStartOf(pid: number): string {
   }
   return execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
     env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+    windowsHide: true,
   }).toString().replace(/^\s+|\s+$/g, "");
 }
 
@@ -277,6 +278,7 @@ export function claudeCodeVersion(): string | null {
       encoding: "utf-8",
       timeout: 5000,
       stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
     });
     value = out ? /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null : null;
   } catch { /* absent, not executable, or too slow — treat as unknown */ }

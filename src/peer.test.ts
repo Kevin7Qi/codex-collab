@@ -2696,7 +2696,7 @@ describe("cross-workspace addressing", () => {
     // the same workspace state gets two addresses depending on where the
     // broker happened to start. Outside a repo both halves resolve to cwd.
     const repo = mkdtempSync(join(tmpdir(), "ws-repo-"));
-    Bun.spawnSync(["git", "init", "-q", repo]);
+    Bun.spawnSync(["git", "init", "-q", repo], { windowsHide: true });
     const sub = join(repo, "packages", "inner");
     mkdirSync(sub, { recursive: true });
     try {

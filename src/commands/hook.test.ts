@@ -287,7 +287,7 @@ describe("what the hook hands over", () => {
     const ws = join(home, ".codex-collab", "workspaces", "ws");
     mkdirSync(ws, { recursive: true, mode: 0o700 });
     const m = writeMessage(ws, THREAD, { fromName: "claude(a)", replyPath: "/a", text: "क".repeat(40_000) });
-    const r = spawnSync(process.execPath, ["run", CLI, "hook"], { input: JSON.stringify({ hook_event_name: "PostToolUse", session_id: THREAD, tool_response: "" }), encoding: "utf-8", env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_COLLAB_NO_UPDATE_CHECK: "1" } });
+    const r = spawnSync(process.execPath, ["run", CLI, "hook"], { input: JSON.stringify({ hook_event_name: "PostToolUse", session_id: THREAD, tool_response: "" }), encoding: "utf-8", env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_COLLAB_NO_UPDATE_CHECK: "1" }, windowsHide: true });
     expect(r.status).toBe(0);
     const context = JSON.parse(r.stdout).hookSpecificOutput.additionalContext as string;
     expect(context).toContain(`[cut here: the whole message is \`codex-collab messages ${m.id}\`]`);
@@ -297,7 +297,7 @@ describe("what the hook hands over", () => {
 
   test("run by Codex with input it cannot read, it says nothing and succeeds: never in a turn's way", () => {
     for (const input of ["not json", "", "[1,2]"]) {
-      const r = spawnSync("bun", ["run", CLI, "hook"], { input, encoding: "utf-8", env: { ...process.env, HOME: ROOT, CODEX_COLLAB_NO_UPDATE_CHECK: "1" } });
+      const r = spawnSync("bun", ["run", CLI, "hook"], { input, encoding: "utf-8", env: { ...process.env, HOME: ROOT, CODEX_COLLAB_NO_UPDATE_CHECK: "1" }, windowsHide: true });
       expect(r.status).toBe(0);
       expect(r.stdout).toBe("");
     }

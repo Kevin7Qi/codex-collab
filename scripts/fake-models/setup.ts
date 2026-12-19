@@ -41,7 +41,7 @@ export function createFixture(port: number) {
     ALL_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1,localhost",
     GIT_CONFIG_NOSYSTEM: "1",
   });
-  const git = Bun.spawnSync(["git", "init", "--quiet", workspace], { env });
+  const git = Bun.spawnSync(["git", "init", "--quiet", workspace], { env, windowsHide: true });
   if (git.exitCode !== 0) throw new Error(`git init failed: ${git.stderr.toString()}`);
   writeFileSync(join(home, ".claude.json"), JSON.stringify({
     hasCompletedOnboarding: true,
@@ -121,7 +121,7 @@ async function installPinnedTools(env: Record<string, string>) {
       const tools = [`@anthropic-ai/claude-code@${versions.claude}`, `@openai/codex@${versions.codex}`];
       const installEnv: Record<string, string> = { ...env, BUN_INSTALL_CACHE_DIR: join(staging, "cache") };
       for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]) delete installEnv[name];
-      const proc = Bun.spawn([process.execPath, "add", "--trust", ...tools], { cwd: staging, env: installEnv, stdout: "inherit", stderr: "inherit" });
+      const proc = Bun.spawn([process.execPath, "add", "--trust", ...tools], { cwd: staging, env: installEnv, stdout: "inherit", stderr: "inherit", windowsHide: true });
       if (await proc.exited !== 0) throw new Error("Failed to install pinned fixture CLIs");
       const missing = missingPinnedTool(staging);
       if (missing) throw new Error(`Pinned fixture install did not produce a runnable ${missing}`);
@@ -143,7 +143,7 @@ export async function configureTools(env: Record<string, string>, install: boole
   for (const name of ["claude", "codex"] as const) {
     const exe = pinnedBin ? pinnedExecutable(pinnedBin, name) : Bun.which(name, { PATH: env.PATH });
     if (!exe) throw new Error(`Missing ${name} on PATH; rerun with --install`);
-    const version = Bun.spawnSync(toolCommand(exe, "--version"), { env });
+    const version = Bun.spawnSync(toolCommand(exe, "--version"), { env, windowsHide: true });
     if (version.exitCode !== 0) throw new Error(`Cannot run ${name}: ${version.stderr.toString()}`);
     const actual = version.stdout.toString().trim();
     console.log(actual);

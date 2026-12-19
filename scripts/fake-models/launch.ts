@@ -49,6 +49,7 @@ try {
     stdin: "ignore",
     stdout: "inherit",
     stderr: "inherit",
+    windowsHide: true,
   });
   succeeded = await worker.exited === 0;
 } catch (error) {

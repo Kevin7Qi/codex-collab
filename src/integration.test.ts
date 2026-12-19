@@ -34,6 +34,7 @@ function runCli(args: string[], env?: Record<string, string>): RunResult {
     // overridden.
     env: { ...process.env, CODEX_COLLAB_BROKER_IDLE_TIMEOUT_MS: "5000", CODEX_COLLAB_NO_UPDATE_CHECK: "1", ...env },
     timeout: 10_000,
+    windowsHide: true,
   });
   return {
     exitCode: result.exitCode,
@@ -147,6 +148,7 @@ describe("health command", () => {
       // and a short idle timeout so that broker self-exits in seconds.
       env: { ...process.env, HOME: TEST_DATA_DIR, CODEX_COLLAB_BROKER_IDLE_TIMEOUT_MS: "5000", CODEX_COLLAB_NO_UPDATE_CHECK: "1" },
       timeout: 3_000,
+      windowsHide: true,
     });
     const combined = result.stdout.toString() + result.stderr.toString();
     // Should NOT be "Unknown command" — that would mean the router rejected it
@@ -160,7 +162,7 @@ describe("health command", () => {
 
 const runIntegration =
   process.env.RUN_INTEGRATION === "1" &&
-  Bun.spawnSync([process.platform === "win32" ? "where" : "which", "codex"]).exitCode === 0;
+  Bun.spawnSync([process.platform === "win32" ? "where" : "which", "codex"], { windowsHide: true }).exitCode === 0;
 
 if (!runIntegration) {
   console.warn("\n⚠️  live integration suite SKIPPED — set RUN_INTEGRATION=1 (and have codex on PATH) to run it.\n");

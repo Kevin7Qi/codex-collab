@@ -877,7 +877,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
     announced = execFileSync(
       bin,
       ["--bg", "-n", name, ...resume, "--permission-mode", SPAWN_PERMISSION_MODE, "--settings", JSON.stringify(SPAWN_SETTINGS), ...compaction, ...choice, brief],
-      { cwd: wsRoot, env: spawnEnv(), encoding: "utf-8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] },
+      { cwd: wsRoot, env: spawnEnv(), encoding: "utf-8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     );
   } catch (e) {
     const err = e as NodeJS.ErrnoException & { stderr?: string };
@@ -931,7 +931,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
     // Not ours to leave running: nothing would ever reap it. Stop it (the
     // conversation stays resumable) and say what happened.
     try {
-      execFileSync(bin, ["stop", id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
+      execFileSync(bin, ["stop", id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     } catch { /* it may never have come up */ }
     throw new Error(`Started Claude Code session ${id} (${name}), but it did not register a messaging socket within ${Math.round((opts.registerTimeoutMs ?? SPAWN_REGISTER_TIMEOUT_MS) / 1000)}s; it was stopped again — \`claude logs ${id}\` shows what it did.`);
   }
@@ -977,7 +977,7 @@ function entryIdentity(entry: Record<string, unknown>, pid: number): EntryIdenti
 export function stopClaudeSession(session: SpawnedSession, claudeBin = claudeExecutable()): "asked" | "signalled" | "untouched" {
   try {
     if (claudeBin) {
-      execFileSync(claudeBin, ["stop", session.id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"] });
+      execFileSync(claudeBin, ["stop", session.id], { encoding: "utf-8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       return "asked";
     }
   } catch { /* fall through to the signal */ }
@@ -1041,7 +1041,7 @@ export function startReaper(session: SpawnedSession, cwd: string): void {
   const child = spawn(
     process.execPath,
     ["run", process.argv[1], "reap-claude", session.id, String(session.pid), String(session.lingerSec), "--dir", cwd],
-    { detached: true, stdio: "ignore", env: spawnEnv() },
+    { detached: true, stdio: "ignore", env: spawnEnv(), windowsHide: true },
   );
   // Without a listener a failed spawn is an unhandled error event, which
   // would crash `send` after the session is already started and recorded.

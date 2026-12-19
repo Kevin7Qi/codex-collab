@@ -707,6 +707,7 @@ function computeWsStateDir(globalDataDir: string, cwd: string): string {
     cwd,
     encoding: "utf-8",
     timeout: 5000,
+    windowsHide: true,
   });
   const wsRoot = (result.status === 0 && result.stdout) ? result.stdout.trim() : resolve(cwd);
   let canonical: string;
@@ -1290,7 +1291,7 @@ describe("migrateGlobalState", () => {
     `;
     const { spawn } = await import("child_process");
     const runOne = () => new Promise<{ code: number | null; stderr: string }>((resolve) => {
-      const child = spawn("bun", ["-e", script], { stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn("bun", ["-e", script], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       let stderr = "";
       child.stderr.on("data", (b) => { stderr += b.toString(); });
       child.on("close", (code) => resolve({ code, stderr }));

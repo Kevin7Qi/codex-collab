@@ -1,15 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { terminateProcessTree, isProcessAlive, waitForProcessTreeExit } from "./process";
 import { spawn } from "child_process";
-import { existsSync, readFileSync, rmSync } from "fs";
-import { join } from "path";
+import { existsSync, readdirSync, readFileSync, rmSync } from "fs";
+import { join, relative } from "path";
 import { tmpdir } from "os";
+import ts from "typescript";
 
 // ─── terminateProcessTree ──────────────────────────────────────────────────
 
 describe("terminateProcessTree", () => {
   test("kills a spawned process", async () => {
-    const child = spawn("sleep", ["60"], { stdio: "ignore" });
+    const child = spawn("sleep", ["60"], { stdio: "ignore", windowsHide: true });
     const pid = child.pid!;
     expect(pid).toBeGreaterThan(0);
 
@@ -38,7 +39,7 @@ describe("terminateProcessTree", () => {
     const child = spawn(
       "bash",
       ["-c", `trap 'sleep 1; echo done > "${marker}"; exit 0' TERM; sleep 30 & wait`],
-      { stdio: "ignore", detached: true },
+      { stdio: "ignore", detached: true, windowsHide: true },
     );
     const pid = child.pid!;
     try {
@@ -64,7 +65,7 @@ describe("waitForProcessTreeExit", () => {
   });
 
   test("returns false when the tree outlives the deadline", async () => {
-    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true });
+    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true, windowsHide: true });
     const pid = child.pid!;
     try {
       expect(await waitForProcessTreeExit(pid, 200)).toBe(false);
@@ -77,7 +78,7 @@ describe("waitForProcessTreeExit", () => {
     // The point of the helper: terminateProcessTree only SENDS signals, so a
     // caller that respawns on the next line races the dying process. Awaiting
     // this makes "terminated" mean "exited".
-    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true });
+    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true, windowsHide: true });
     const pid = child.pid!;
     child.unref();
 
@@ -94,8 +95,8 @@ describe("waitForProcessTreeExit", () => {
     const pidFile = join(tmpdir(), `child-pid-${process.pid}-${Date.now()}`);
     const parent = spawn(
       "bun",
-      ["-e", `const c = Bun.spawn(["sleep", "60"]); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);`],
-      { stdio: "ignore", detached: process.platform !== "win32" },
+      ["-e", `const c = Bun.spawn(["sleep", "60"], { windowsHide: true }); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);`],
+      { stdio: "ignore", detached: process.platform !== "win32", windowsHide: true },
     );
     const parentPid = parent.pid!;
     try {
@@ -125,7 +126,7 @@ describe("waitForProcessTreeExit", () => {
     // Windows has no process groups, so waitForProcessTreeExit degrades to a
     // one-PID check there. Pin that it still answers correctly — the Unix
     // group probe must not be the only path that works.
-    const child = spawn("sleep", ["60"], { stdio: "ignore" });
+    const child = spawn("sleep", ["60"], { stdio: "ignore", windowsHide: true });
     const pid = child.pid!;
     terminateProcessTree(pid);
     expect(await waitForProcessTreeExit(pid, 5000)).toBe(true);
@@ -140,7 +141,7 @@ describe("waitForProcessTreeExit", () => {
     const leader = spawn(
       "bash",
       ["-c", "sleep 30 & sleep 0.2"],
-      { stdio: "ignore", detached: true },
+      { stdio: "ignore", detached: true, windowsHide: true },
     );
     const pgid = leader.pid!;
     try {
@@ -186,7 +187,7 @@ describe("escalation reaches a group that outlived its leader", () => {
     const leader = spawn(
       "bash",
       ["-c", `bun -e 'process.on("SIGTERM",()=>{});setInterval(()=>{},1000)' & echo $! > "${pidFile}"; exit 0`],
-      { stdio: "ignore", detached: true },
+      { stdio: "ignore", detached: true, windowsHide: true },
     );
     const pgid = leader.pid!;
     let childPid = 0;
@@ -223,7 +224,7 @@ describe("delayed SIGKILL identity check", () => {
     // would SIGKILL whatever inherited the PID — a real hazard once the grace
     // is seconds rather than milliseconds.
     if (process.platform === "win32") return; // taskkill is immediate, no timer
-    const child = spawn("bash", ["-c", "exit 0"], { stdio: "ignore", detached: true });
+    const child = spawn("bash", ["-c", "exit 0"], { stdio: "ignore", detached: true, windowsHide: true });
     const pid = child.pid!;
     await new Promise<void>((r) => child.on("exit", () => r()));
     // Schedule an escalation against an already-dead PID; it must not throw
@@ -232,4 +233,128 @@ describe("delayed SIGKILL identity check", () => {
     await new Promise((r) => setTimeout(r, 400));
     expect(isProcessAlive(process.pid)).toBe(true); // we are still here
   }, 20000);
+});
+
+describe("Windows subprocess window-hiding audit", () => {
+  const CHILD_PROCESS_FNS = new Set(["spawn", "spawnSync", "execFile", "execFileSync", "exec", "execSync", "fork"]);
+  const REPO_ROOT = join(import.meta.dir, "..");
+
+  function listTsFiles(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) out.push(...listTsFiles(full));
+      else if (entry.isFile() && entry.name.endsWith(".ts")) out.push(full);
+    }
+    return out;
+  }
+
+  function isChildProcessModule(expr: ts.Expression): boolean {
+    return ts.isStringLiteral(expr) && (expr.text === "child_process" || expr.text === "node:child_process");
+  }
+
+  function hasWindowsHideTrue(arg: ts.Expression | undefined): boolean {
+    if (!arg || !ts.isObjectLiteralExpression(arg)) return false;
+    return arg.properties.some(
+      (p) =>
+        ts.isPropertyAssignment(p) &&
+        ((ts.isIdentifier(p.name) && p.name.text === "windowsHide") ||
+          (ts.isStringLiteral(p.name) && p.name.text === "windowsHide")) &&
+        p.initializer.kind === ts.SyntaxKind.TrueKeyword,
+    );
+  }
+
+  test("every subprocess launch across src/, scripts/, and contracts/ passes windowsHide: true", () => {
+    const missing: string[] = [];
+    const files = ["src", "scripts", "contracts"].flatMap((d) => listTsFiles(join(REPO_ROOT, d)));
+
+    for (const file of files) {
+      const source = readFileSync(file, "utf-8");
+      const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+      const localFns = new Map<string, string>(); // localName -> canonical child_process fn name
+      const namespaceAliases = new Set<string>();
+
+      const recordBindings = (node: ts.Node) => {
+        if (ts.isImportDeclaration(node) && isChildProcessModule(node.moduleSpecifier)) {
+          const nb = node.importClause?.namedBindings;
+          if (nb && ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+              const orig = (el.propertyName ?? el.name).text;
+              if (CHILD_PROCESS_FNS.has(orig)) localFns.set(el.name.text, orig);
+            }
+          } else if (nb && ts.isNamespaceImport(nb)) {
+            namespaceAliases.add(nb.name.text);
+          }
+        }
+        if (ts.isVariableDeclaration(node) && node.initializer) {
+          let init: ts.Expression = node.initializer;
+          if (ts.isAsExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+          if (ts.isAwaitExpression(init)) init = init.expression;
+          const isCpCall =
+            ts.isCallExpression(init) &&
+            init.arguments.length === 1 &&
+            isChildProcessModule(init.arguments[0]) &&
+            ((ts.isIdentifier(init.expression) && init.expression.text === "require") ||
+              init.expression.kind === ts.SyntaxKind.ImportKeyword);
+          if (isCpCall) {
+            if (ts.isObjectBindingPattern(node.name)) {
+              for (const el of node.name.elements) {
+                const orig = el.propertyName && ts.isIdentifier(el.propertyName)
+                  ? el.propertyName.text
+                  : ts.isIdentifier(el.name) ? el.name.text : "";
+                if (CHILD_PROCESS_FNS.has(orig) && ts.isIdentifier(el.name)) {
+                  localFns.set(el.name.text, orig);
+                }
+              }
+            } else if (ts.isIdentifier(node.name)) {
+              namespaceAliases.add(node.name.text);
+            }
+          }
+        }
+        ts.forEachChild(node, recordBindings);
+      };
+      recordBindings(sf);
+
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node)) {
+          let kind: "bun" | "exec" | "spawn" | null = null;
+          if (ts.isPropertyAccessExpression(node.expression)) {
+            const obj = node.expression.expression;
+            const prop = node.expression.name.text;
+            if (ts.isIdentifier(obj) && obj.text === "Bun" && (prop === "spawn" || prop === "spawnSync")) {
+              kind = "bun";
+            } else if (ts.isIdentifier(obj) && namespaceAliases.has(obj.text) && CHILD_PROCESS_FNS.has(prop)) {
+              kind = prop === "exec" || prop === "execSync" ? "exec" : "spawn";
+            }
+          } else if (ts.isIdentifier(node.expression)) {
+            const canonical = localFns.get(node.expression.text);
+            if (canonical) {
+              kind = canonical === "exec" || canonical === "execSync" ? "exec" : "spawn";
+            }
+          }
+
+          if (kind) {
+            let optsArg: ts.Expression | undefined;
+            if (kind === "bun") {
+              optsArg = node.arguments.length === 1 && ts.isObjectLiteralExpression(node.arguments[0])
+                ? node.arguments[0]
+                : node.arguments[1];
+            } else if (kind === "exec") {
+              optsArg = node.arguments[1];
+            } else {
+              optsArg = node.arguments[2] ?? (node.arguments[1] && ts.isObjectLiteralExpression(node.arguments[1]) ? node.arguments[1] : undefined);
+            }
+            if (!hasWindowsHideTrue(optsArg)) {
+              const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+              missing.push(`${relative(REPO_ROOT, file).replaceAll("\\", "/")}:${line + 1}`);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+
+    expect(missing).toEqual([]);
+  });
 });

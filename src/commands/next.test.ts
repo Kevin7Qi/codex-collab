@@ -29,7 +29,7 @@ function makeRun(overrides?: Partial<RunRecord>): RunRecord {
 }
 
 function deadPid(): number {
-  const result = spawnSync(process.execPath, ["--version"], { stdio: "ignore" });
+  const result = spawnSync(process.execPath, ["--version"], { stdio: "ignore", windowsHide: true });
   if (typeof result.pid !== "number" || result.pid <= 0) throw new Error("could not obtain dead pid");
   return result.pid;
 }

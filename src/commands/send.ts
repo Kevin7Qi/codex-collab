@@ -879,6 +879,7 @@ async function startReceiver(task: TaskRecord, stateDir: string, cwd: string): P
         detached: true,
         stdio: ["ignore", logFd, logFd],
         env: spawnEnv(),
+        windowsHide: true,
       });
     } finally {
       closeSync(logFd);

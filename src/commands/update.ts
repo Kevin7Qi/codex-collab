@@ -302,7 +302,7 @@ function installedBinaryVersion(): string | null {
   try {
     const bin = join(skillInstallDir(), "scripts", "codex-collab");
     if (!existsSync(bin)) return null;
-    const r = spawnSync("bun", [bin, "version"], { encoding: "utf-8", timeout: 15_000 });
+    const r = spawnSync("bun", [bin, "version"], { encoding: "utf-8", timeout: 15_000, windowsHide: true });
     const match = (r.stdout ?? "").match(/codex-collab\s+(\d+\.\d+\.\d+)/);
     return match ? match[1] : null;
   } catch {
@@ -397,6 +397,7 @@ async function downloadAndInstall(release: ReleaseInfo): Promise<void> {
   const tar = Bun.spawnSync(["tar", "-xzf", tarball, "-C", workDir], {
     stdout: "inherit",
     stderr: "inherit",
+    windowsHide: true,
   });
   if (tar.exitCode !== 0) throw new Error("Could not extract the release tarball (is 'tar' on PATH?).");
   const extracted = readdirSync(workDir, { withFileTypes: true }).filter((d) => d.isDirectory());
@@ -415,7 +416,7 @@ async function downloadAndInstall(release: ReleaseInfo): Promise<void> {
   // check spawns a detached broker that INHERITS this cwd — and Windows
   // refuses to rm a directory that is a live process's cwd (EBUSY), which
   // failed the whole update after a successful install.
-  const run = Bun.spawnSync(installer, { cwd: homedir(), stdout: "inherit", stderr: "inherit" });
+  const run = Bun.spawnSync(installer, { cwd: homedir(), stdout: "inherit", stderr: "inherit", windowsHide: true });
   if (run.exitCode !== 0) {
     throw new Error(`Installer exited with code ${run.exitCode} — the previous install may still be in place.`);
   }

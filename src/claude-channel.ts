@@ -737,6 +737,7 @@ export function startHost(cwd: string, stateDir: string, cli: string = process.a
       detached: true,
       stdio: ["ignore", fd, fd],
       env: spawnEnv(),
+      windowsHide: true,
     });
     child.unref();
   } finally {
