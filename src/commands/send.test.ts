@@ -509,7 +509,7 @@ function writeWindowsClaude(binDir: string, options: Record<string, unknown>): v
  *  stopped at `when` — as if its reaper had stopped it then. */
 async function stopSpawnedAt(binDir: string, when: Date): Promise<void> {
   killFakeSleepers(binDir);
-  for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+  clearRegistry();
   await new Promise((r) => setTimeout(r, 900)); // its reaper sees it gone
   markSpawnedRecordsStopped(when);
 }
@@ -681,16 +681,30 @@ function alive(pid: number): boolean {
   }
 }
 
-/** The registry entries of the test thread's address. */
-function addressEntries(): Array<Record<string, unknown>> {
+/** Snapshot of live registry entries; skips files concurrently removed or
+ *  rewritten by a background channel host sweep. */
+function registryEntries(): Array<{ file: string; entry: Record<string, unknown> }> {
   return readdirSync(REGISTRY).flatMap((f) => {
+    if (!f.endsWith(".json")) return [];
+    const file = join(REGISTRY, f);
     try {
-      const e = JSON.parse(readFileSync(join(REGISTRY, f), "utf-8"));
-      return e.name === channelName(WS, THREAD) ? [e] : [];
+      const entry = JSON.parse(readFileSync(file, "utf-8"));
+      return entry && typeof entry === "object" ? [{ file, entry: entry as Record<string, unknown> }] : [];
     } catch {
       return [];
     }
   });
+}
+
+function clearRegistry(): void {
+  for (const f of readdirSync(REGISTRY)) rmSync(join(REGISTRY, f), { force: true });
+}
+
+/** The registry entries of the test thread's address. */
+function addressEntries(): Array<Record<string, unknown>> {
+  return registryEntries()
+    .filter(({ entry }) => entry.name === channelName(WS, THREAD))
+    .map(({ entry }) => entry);
 }
 
 /** What the test thread's mailbox holds, oldest first. */
@@ -855,7 +869,7 @@ afterEach(() => {
   fakes = [];
   for (const s of sleepers) { try { s.kill(); } catch { /* gone */ } }
   sleepers.length = 0;
-  for (const f of readdirSync(REGISTRY)) rmSync(join(REGISTRY, f), { force: true });
+  clearRegistry();
   // A test that ran the hook leaves its note that Codex runs it in THREAD,
   // which would change what `send` tells the next test's Codex.
   rmSync(HOOK_RUNS, { recursive: true, force: true });
@@ -1146,9 +1160,7 @@ describe("peers", () => {
       expect((await runCli(["send", "hello"], env)).code).toBe(0);
       // A new session id, as /clear gives one: the pid and its start time
       // still say it is the process started here.
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
+      for (const { file, entry } of registryEntries()) {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, sessionId: "5e55e55e-0000-4000-8000-000000000000" }));
       }
       const stopped = await runCli(["peers", "stop", spawnedSessionName(WS)], env);
@@ -1171,9 +1183,7 @@ describe("peers", () => {
       expect((await runCli(["send", "hello"], env)).code).toBe(0);
       // Seen from another pid domain its process cannot be checked, so no
       // signal follows a `claude stop` that did nothing.
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
+      for (const { file, entry } of registryEntries()) {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, pidDomain: "linux:elsewhere:pid:[1]" }));
       }
       const r = await runCli(["peers", "stop", spawnedSessionName(WS)], env);
@@ -1535,7 +1545,7 @@ describe("send", () => {
       const sleeperPid = Number(readFileSync(join(binDir, "sleepers"), "utf-8").trim());
       await waitFor(() => { try { process.kill(sleeperPid, 0); return false; } catch { return true; } }, 15_000);
       // Nobody is live now, and `peers` says what the next `send` will do.
-      for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+      clearRegistry();
       const listed = await runCli(["peers"]);
       expect(listed.stdout).toContain(`resumes ${fake.name}, stopped`);
       expect(listed.stdout).toContain("with its conversation so far (`--new` starts a new session instead)");
@@ -1573,10 +1583,9 @@ describe("send", () => {
       const env = { PATH: fixturePath(binDir) };
       const lastArgs = () => readFileSync(join(binDir, "args.log"), "utf-8").trimEnd().split("\n");
       const bgs = () => readFileSync(join(binDir, "bg.log"), "utf-8");
-      const entryOf = () => readdirSync(REGISTRY).map((f) => join(REGISTRY, f)).find((f) => {
-        const e = JSON.parse(readFileSync(f, "utf-8"));
-        try { process.kill(e.pid, 0); return e.name === fake.name; } catch { return false; }
-      })!;
+      const entryOf = () => registryEntries().find(({ entry: e }) => {
+        try { process.kill(Number(e.pid), 0); return e.name === fake.name; } catch { return false; }
+      })!.file;
       const listed = await runCli(["peers"]);
       expect(listed.stdout).toContain("started by codex-collab · asked for opus, high effort");
       // The same choice again changes nothing, and says nothing.
@@ -1811,9 +1820,8 @@ describe("send", () => {
       // Its own stops, the user's stays: peers says how to resume it, and
       // --new starts a new conversation instead of resuming that one.
       killFakeSleepers(binDir);
-      for (const f of readdirSync(REGISTRY)) {
-        const entry = JSON.parse(readFileSync(join(REGISTRY, f), "utf-8"));
-        if (entry.name === own.name) unlinkSync(join(REGISTRY, f));
+      for (const { file, entry } of registryEntries()) {
+        if (entry.name === own.name) rmSync(file, { force: true });
       }
       await new Promise((resolve) => setTimeout(resolve, 900)); // its reaper sees it gone
       markSpawnedRecordsStopped(new Date());
@@ -1914,8 +1922,8 @@ describe("send", () => {
       const resumed = await runCli(["send", "docs", "pick it up"], env);
       expect(users.received).toHaveLength(0);
       users.stop();
-      for (const f of readdirSync(REGISTRY)) {
-        if (JSON.parse(readFileSync(join(REGISTRY, f), "utf-8")).name === users.name) unlinkSync(join(REGISTRY, f));
+      for (const { file, entry } of registryEntries()) {
+        if (entry.name === users.name) rmSync(file, { force: true });
       }
       expect(resumed.code).toBe(0);
       expect(resumed.stdout).toContain(`${docs.name} is not live — resuming ${docs.name}`);
@@ -2024,7 +2032,7 @@ describe("send", () => {
     const id = taskIdOf(sent.stdout);
     expect((await runCli(["send", id, "and another"])).stdout).toContain("theirs says: and another");
     users.stop();
-    for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+    clearRegistry();
     const gone = await runCli(["send", id, "still there?"]);
     expect(gone.code).toBe(1);
     expect(gone.stderr).toContain(`Task ${id} went to the-users-own, which is not live. It is a session of the user's own, which only they can open again.`);
@@ -2127,9 +2135,7 @@ describe("send", () => {
       await waitFor(() => fake.received.length === 1, 15_000);
       // What Claude Code reports for a session asking a question nobody is
       // attached to answer — as it does where auto mode is unavailable.
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
+      for (const { file, entry } of registryEntries()) {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "waiting" }));
       }
       const r = await live.done;
@@ -2155,9 +2161,7 @@ describe("send", () => {
    *  prompt; and its job's state, as Claude Code keeps it while a Remote
    *  Control bridge is up. */
   function atPrompt(name: string, since: number): void {
-    for (const f of readdirSync(REGISTRY)) {
-      const file = join(REGISTRY, f);
-      const entry = JSON.parse(readFileSync(file, "utf-8"));
+    for (const { file, entry } of registryEntries()) {
       if (entry.name === name) writeFileSync(file, JSON.stringify({ ...entry, status: "waiting", waitingFor: "input needed", statusUpdatedAt: since }));
     }
   }
@@ -2589,9 +2593,7 @@ describe("send", () => {
     expect(fake.received[0].fromName).toBe(`codex(shell-${workspaceSuffix(WS)}-${id})`);
     expect(fake.received[0].text).toContain("(From a Codex session. Reply to this peer when you are done; your reply is kept for it.)");
     // Its registration and socket are gone by the time the reply is reported.
-    const own = readdirSync(REGISTRY).filter((f) => {
-      try { return String(JSON.parse(readFileSync(join(REGISTRY, f), "utf-8")).name).includes(id); } catch { return false; }
-    });
+    const own = registryEntries().filter(({ entry }) => String(entry.name).includes(id));
     expect(own).toEqual([]);
     expect(await endpointExists(fake.received[0].replyPath)).toBe(false);
   });
@@ -2676,7 +2678,7 @@ describe("send", () => {
       const id = taskIdOf(sent.stdout);
       // The session ends before it replies.
       killFakeSleepers(binDir);
-      for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+      clearRegistry();
       const lost = await runCli(["task", "wait", id, "--timeout", "20"]);
       expect(lost.code).toBe(1);
       expect(lost.stdout).toContain(`task: ${id}  status: lost`);
@@ -3033,7 +3035,7 @@ describe("send", () => {
       // The session goes (its reaper records it stopped), and the user has a
       // session of their own open in the workspace.
       killFakeSleepers(binDir);
-      for (const f of readdirSync(REGISTRY)) unlinkSync(join(REGISTRY, f));
+      clearRegistry();
       await waitFor(() => (spawnedRecords() as Array<{ stoppedAt?: string }>).some((r) => r.stoppedAt), 15_000);
       const users = startFake("the-users-own", { reply: () => "not me" });
       registerFake(users);
@@ -3218,9 +3220,7 @@ describe("send", () => {
     // thread's address is there while the session runs.
     const receiver = (taskRecord(id)!.receiver as { pid: number }).pid;
     await waitFor(() => !alive(receiver));
-    const ours = readdirSync(REGISTRY).filter((f) => {
-      try { return String(JSON.parse(readFileSync(join(REGISTRY, f), "utf-8")).name).includes(id); } catch { return false; }
-    });
+    const ours = registryEntries().filter(({ entry }) => String(entry.name).includes(id));
     expect(ours).toEqual([]);
     expect(addressEntries()).toHaveLength(1);
   });
@@ -3270,9 +3270,7 @@ describe("send", () => {
     try {
       const live = runCliLive(["send", "edit the file", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
+      for (const { file, entry } of registryEntries()) {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "waiting" }));
       }
       // While it is being stopped it gets past the prompt, and answers.
@@ -3299,9 +3297,7 @@ describe("send", () => {
       await waitFor(() => fake.received.length === 1, 15_000);
       // At a prompt, and seen from another pid domain: `claude stop` does
       // nothing, and no signal can follow it.
-      for (const f of readdirSync(REGISTRY)) {
-        const file = join(REGISTRY, f);
-        const entry = JSON.parse(readFileSync(file, "utf-8"));
+      for (const { file, entry } of registryEntries()) {
         if (entry.name === fake.name) writeFileSync(file, JSON.stringify({ ...entry, status: "waiting", pidDomain: "linux:elsewhere:pid:[1]" }));
       }
       const r = await live.done;
