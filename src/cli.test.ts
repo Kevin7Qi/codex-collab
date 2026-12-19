@@ -27,6 +27,7 @@ function run(...args: string[]): { stdout: string; stderr: string; exitCode: num
     cwd: import.meta.dir + "/..",
     stdio: ["pipe", "pipe", "pipe"],
     timeout: 5000,
+    windowsHide: true,
     // No-update-check: run/review/health would otherwise do a live GitHub
     // fetch (and stamp update-check state) on their first spawn per test HOME.
     // Codex's and Claude Code's configs (`health` reads the folders each
@@ -388,6 +389,7 @@ describe("CLI questions <id>", () => {
         cwd: import.meta.dir + "/..",
         stdio: ["pipe", "pipe", "pipe"],
         timeout: 5000,
+        windowsHide: true,
         // TMPDIR steers os.tmpdir() on POSIX; TEMP/TMP do the same on Windows.
         env: { ...process.env, HOME: TEST_HOME, TMPDIR: tmp, TEMP: tmp, TMP: tmp },
       });
@@ -412,6 +414,7 @@ describe("CLI questions <id>", () => {
         cwd: import.meta.dir + "/..",
         stdio: ["pipe", "pipe", "pipe"],
         timeout: 5000,
+        windowsHide: true,
         // TMPDIR steers os.tmpdir() on POSIX; TEMP/TMP do the same on Windows.
         env: { ...process.env, HOME: TEST_HOME, TMPDIR: tmp, TEMP: tmp, TMP: tmp },
       });
@@ -545,6 +548,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
       cwd: import.meta.dir + "/..",
       stdio: ["pipe", "pipe", "pipe"],
       timeout: 10_000,
+      windowsHide: true,
       env: {
         ...process.env,
         HOME: env.home,

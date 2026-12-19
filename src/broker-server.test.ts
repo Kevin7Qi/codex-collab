@@ -642,7 +642,7 @@ function serveMockOverSocket(mockCodexDir: string, socketPath: string): { stop: 
     websocket: {
       open(ws) {
         const child = Bun.spawn([join(mockCodexDir, "codex"), "app-server"], {
-          stdin: "pipe", stdout: "pipe", stderr: "inherit", env: envWithPathPrefix(mockCodexDir),
+          stdin: "pipe", stdout: "pipe", stderr: "inherit", env: envWithPathPrefix(mockCodexDir), windowsHide: true,
         });
         childOf.set(ws, child);
         spawnedProcesses.push(child);
@@ -715,6 +715,7 @@ function spawnBroker(
     stdout: "pipe",
     stderr: "pipe",
     cwd: opts?.cwd ?? tempDir,
+    windowsHide: true,
   });
 
   spawnedProcesses.push(proc);

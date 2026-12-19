@@ -2409,6 +2409,72 @@ describe("conversation resilience", () => {
       cleanup();
     }
   }, 15_000);
+
+  test("stop destroys open inbound sockets so a restarted peer can rebind immediately", async () => {
+    const { dir, send, cleanup } = harness();
+    const injected: string[] = [];
+    const host: PeerHost = {
+      cwd: dir,
+      stateDir: dir,
+      request: async (method: string, params?: Record<string, unknown>) => {
+        if (method === "thread/start") return { thread: { id: "thread-X" } };
+        if (method === "thread/inject_items") injected.push(params!.threadId as string);
+        return {};
+      },
+      claimThread: () => true,
+      releaseThread: () => {},
+      interruptThread: async () => true,
+      ensureSubscribed: async () => null,
+      releaseThreadSubscription: () => {},
+      activeExternalTurn: async () => null,
+      joinTurn: async () => { throw new Error("no external turn"); },
+      turnStarted: () => ({ ownSeen: true, absorbedBy: null }),
+      threadHasTurn: () => true,
+      turnIsForeign: () => false,
+      log: () => {},
+    };
+    const openClients: net.Socket[] = [];
+    const connectAndHold = (path: string) => new Promise<net.Socket>((resolve, reject) => {
+      const sock = net.connect({ path }, () => {
+        sock.off("error", reject);
+        resolve(sock);
+      });
+      sock.on("error", () => { /* expected when peer.stop() destroys server side */ });
+      sock.once("error", reject);
+      openClients.push(sock);
+    });
+    let peer: ReturnType<typeof createPeer> | undefined;
+    try {
+      peer = createPeer(host);
+      await send("topic: linger\nfirst", () => existsSync(join(dir, "peer-conversations.json")));
+      const [threadAddress] = await threadPeerAddresses(dir);
+      expect(threadAddress).toBeDefined();
+
+      // Hold open connections to both the front-door and thread-peer listeners
+      // while stopping. On Windows named pipes, `server.close()` alone leaves
+      // the pipe occupied (`EADDRINUSE`) until every accepted handle closes.
+      const frontClient = await connectAndHold(localAddress(dir, "peer"));
+      const threadClient = await connectAndHold(threadAddress!);
+      const frontClosed = new Promise<void>((r) => frontClient.once("close", () => r()));
+      const threadClosed = new Promise<void>((r) => threadClient.once("close", () => r()));
+
+      peer.stop();
+      peer = createPeer(host);
+
+      await Promise.all([frontClosed, threadClosed]);
+      expect(await peerSocketPresent(localAddress(dir, "peer"))).toBe(true);
+      expect(await peerSocketPresent(threadAddress!)).toBe(true);
+      expect(peer.active).toBe(true);
+      expect(peer.keepsThreadLoaded("thread-X")).toBe(true);
+
+      await send("topic: linger\nsecond", () => injected.length === 2);
+      expect(injected).toEqual(["thread-X", "thread-X"]);
+    } finally {
+      for (const c of openClients) c.destroy();
+      peer?.stop();
+      cleanup();
+    }
+  }, 15_000);
 });
 
 describe("peerCapability fallback gating", () => {
@@ -2696,7 +2762,7 @@ describe("cross-workspace addressing", () => {
     // the same workspace state gets two addresses depending on where the
     // broker happened to start. Outside a repo both halves resolve to cwd.
     const repo = mkdtempSync(join(tmpdir(), "ws-repo-"));
-    Bun.spawnSync(["git", "init", "-q", repo]);
+    Bun.spawnSync(["git", "init", "-q", repo], { windowsHide: true });
     const sub = join(repo, "packages", "inner");
     mkdirSync(sub, { recursive: true });
     try {

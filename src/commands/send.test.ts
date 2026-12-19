@@ -263,6 +263,7 @@ function spawnCli(args: string[], cwd: string, env: Record<string, string>, inpu
     cwd,
     env,
     stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    windowsHide: true,
   });
   let stdout = "";
   let stderr = "";
@@ -291,7 +292,7 @@ function runCli(args: string[], env: Record<string, string> = {}, input?: string
 }
 
 function runCliSync(args: string[], options: SpawnSyncOptionsWithStringEncoding) {
-  const result = spawnSync(process.execPath, ["run", CLI, ...args], options);
+  const result = spawnSync(process.execPath, ["run", CLI, ...args], { ...options, windowsHide: true });
   fixtureTrace?.commands.push({
     command: `${args[0]} (pid ${result.pid || "not started"})`,
     result: () => ({
@@ -542,7 +543,7 @@ function liveReapers(id?: string): number[] {
         if (alive(Number(m[1]))) pids.push(Number(m[1]));
         continue;
       }
-      const ps = spawnSync("ps", ["-p", m[1], "-o", "args="], { encoding: "utf-8" });
+      const ps = spawnSync("ps", ["-p", m[1], "-o", "args="], { encoding: "utf-8", windowsHide: true });
       if (ps.status === 0 && ps.stdout.includes("reap-claude")) pids.push(Number(m[1]));
     }
   }
@@ -721,7 +722,7 @@ function hostState(): { pid: number; control: string } | null {
 /** The pids of the reapers running for the session `id`. */
 function reapersOf(id: string): number[] {
   if (onWindows) return liveReapers(id);
-  const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
+  const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8", windowsHide: true }).stdout ?? "";
   // This run's own: every test's fake sessions have the same job ids, and
   // another run of these tests on the machine has reapers of its own. A reaper's
   // command line names its folder, which is under this run's HOME.
@@ -763,7 +764,7 @@ beforeEach(() => {
 beforeAll(async () => {
   mkdirSync(REGISTRY, { recursive: true });
   mkdirSync(WS, { recursive: true });
-  spawnSync("git", ["init", "-q", WS]);
+  spawnSync("git", ["init", "-q", WS], { windowsHide: true });
   if (onWindows) {
     writeFileSync(CLI, `
       import { appendFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -821,7 +822,7 @@ beforeAll(async () => {
       watcher.unref();
       await import(${JSON.stringify(installedCli)});
     `);
-    const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe" });
+    const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe", windowsHide: true });
     const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
     if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
   }
@@ -888,7 +889,7 @@ function hostsRunning(): number[] {
       });
     });
   }
-  const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8" }).stdout ?? "";
+  const table = spawnSync("ps", ["-x", "-o", "pid=,args="], { encoding: "utf-8", windowsHide: true }).stdout ?? "";
   const home = [TEST_HOME, realpathSync(TEST_HOME)];
   return table.split("\n")
     .filter((line) => line.includes(" channel-host ") && home.some((h) => line.includes(h)))
@@ -926,7 +927,7 @@ describe("send helpers", () => {
       const root = join(tmp, `codex-collab-${process.getuid?.() ?? "u"}`);
       mkdirSync(join(tmp, "sessions"), { recursive: true });
       mkdirSync(root, { recursive: true });
-      const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]).pid!;
+      const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true }).pid!;
       const leftBy = (name: string) => {
         const socket = localAddress(root, `thread-${name}`);
         if (!onWindows) writeFileSync(socket, "");
@@ -2922,7 +2923,7 @@ describe("send", () => {
     const fifo = join(WS, "task-pipe");
     rmSync(fifo, { force: true });
     if (onWindows) mkdirSync(fifo);
-    else spawnSync("mkfifo", [fifo]);
+    else spawnSync("mkfifo", [fifo], { windowsHide: true });
     const piped = await runCli(["send", "--file", fifo]);
     expect(piped.code).toBe(1);
     expect(piped.stderr).toContain(`Could not read the message from ${fifo}: not a regular file`);
@@ -3247,7 +3248,7 @@ describe("send", () => {
     // delivering. (Bun's own servers read whatever arrives, paused or not.)
     const socketPath = join(tmpdir(), `cc-stuck-${process.pid}.sock`);
     try { unlinkSync(socketPath); } catch { /* none */ }
-    const listener = spawn("python3", ["-c", `import socket, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(${JSON.stringify(socketPath)})\ns.listen(4)\ntime.sleep(60)`], { stdio: "ignore" });
+    const listener = spawn("python3", ["-c", `import socket, time\ns = socket.socket(socket.AF_UNIX)\ns.bind(${JSON.stringify(socketPath)})\ns.listen(4)\ntime.sleep(60)`], { stdio: "ignore", windowsHide: true });
     try {
       await waitFor(() => existsSync(socketPath));
       const stuck = { name: "stuck-claude", socketPath, entryPath: "" } as FakeSession;
