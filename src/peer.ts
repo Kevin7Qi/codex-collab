@@ -969,11 +969,33 @@ export function createPeer(host: PeerHost): Peer {
 
   // ── Per-thread peers ──
 
+  const serverSockets = new WeakMap<net.Server, Set<net.Socket>>();
+
+  /** Close a peer listener and destroy any accepted inbound sockets. On Windows
+   *  named pipes, `server.close()` alone leaves the pipe occupied (`EADDRINUSE`
+   *  on rebind) until every accepted handle finishes closing. */
+  function closePeerServer(srv: net.Server | null): void {
+    if (!srv) return;
+    try { srv.close(); } catch { /* already down */ }
+    const socks = serverSockets.get(srv);
+    serverSockets.delete(srv);
+    if (!socks) return;
+    for (const sock of [...socks]) {
+      try { sock.destroy(); } catch { /* already gone */ }
+    }
+    socks.clear();
+  }
+
   /** Attach a line-parsing inbound handler to a peer socket. `boundThreadId`
    *  pins messages to a specific conversation (thread-peer sockets); null
    *  means front-door routing by sender. */
   function attachSocketHandler(server: net.Server, boundThreadId: string | null, token?: string): void {
+    const socks = new Set<net.Socket>();
+    serverSockets.set(server, socks);
     server.on("connection", (sock) => {
+      if (!serverSockets.has(server)) { sock.destroy(); return; }
+      socks.add(sock);
+      sock.once("close", () => socks.delete(sock));
       sock.setEncoding("utf8");
       let buffer = "";
       let authorized = token === undefined;
@@ -1063,7 +1085,7 @@ export function createPeer(host: PeerHost): Peer {
       host.log(`peer: could not create thread peer for ${threadId}: ${e instanceof Error ? e.message : String(e)}`);
       // Failure after partial setup (e.g. procStartOf or the registry write
       // threw): reap what exists, or it leaks past every sweep and stop().
-      try { server?.close(); } catch { /* not listening */ }
+      closePeerServer(server);
       try { holder?.kill(); } catch { /* not spawned */ }
       if (holder?.pid) {
         removePeerEntry(join(sessionsDir(), `${holder.pid}.json`), tpSocketPath);
@@ -1076,7 +1098,7 @@ export function createPeer(host: PeerHost): Peer {
     const tp = threadPeers.get(threadId);
     if (!tp) return;
     threadPeers.delete(threadId);
-    try { tp.server.close(); } catch { /* already down */ }
+    closePeerServer(tp.server);
     try { unlinkSync(tp.socketPath); } catch { /* none */ }
     removePeerEntry(tp.entryPath, tp.socketPath);
     try { tp.holder.kill(); } catch { /* already dead */ }
@@ -2584,7 +2606,7 @@ export function createPeer(host: PeerHost): Peer {
       pendingConsults.delete(threadId);
     }
     for (const [threadId] of threadPeers) retireThreadPeer(threadId);
-    try { server?.close(); } catch { /* already down */ }
+    closePeerServer(server);
     try { unlinkSync(socketPath); } catch { /* none */ }
     removePeerEntry(entryPath, socketPath);
     try { unlinkSync(stateFile); } catch { /* none */ }
