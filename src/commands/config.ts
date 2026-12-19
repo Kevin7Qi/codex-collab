@@ -176,15 +176,15 @@ export async function handleConfig(args: string[]): Promise<void> {
     if (Object.keys(cfg).length === 0) {
       console.log("No user config set. Using auto-detected defaults.");
       console.log(`\nConfig file: ${config.configFile}`);
-      console.log(`\nAvailable keys: ${Object.keys(VALID_KEYS).join(", ")}`);
-      console.log("Set a value:   codex-collab config <key> <value>");
-      console.log("Unset a value: codex-collab config <key> --unset");
     } else {
       for (const [k, v] of Object.entries(cfg)) {
         console.log(`  ${k}: ${v}`);
       }
       console.log(`\nConfig file: ${config.configFile}`);
     }
+    console.log(`\nAvailable keys: ${Object.keys(VALID_KEYS).join(", ")}`);
+    console.log("Set a value:   codex-collab config <key> <value>");
+    console.log("Unset a value: codex-collab config <key> --unset");
     return;
   }
 
@@ -211,6 +211,8 @@ export async function handleConfig(args: string[]): Promise<void> {
     } else {
       console.log(`${key}: (not set — auto-detected)`);
     }
+    // stderr: stdout stays the one `key: value` line scripts read (install.sh).
+    console.error(`Accepts: ${VALID_KEYS[key].hint}`);
     return;
   }
 

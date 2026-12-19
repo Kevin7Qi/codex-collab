@@ -7,6 +7,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import pkg from "../package.json";
 import { shellOperators } from "./test-helpers";
+import { HELP_COMMANDS } from "./help";
 
 setDefaultTimeout(10_000);
 
@@ -76,22 +77,40 @@ describe("CLI version", () => {
 });
 
 describe("CLI valid commands", () => {
-  it("--help prints usage and exits 0", () => {
+  it("--help prints a short index of the commands and exits 0", () => {
     const { stdout, exitCode } = run("--help");
     expect(exitCode).toBe(0);
-    expect(stdout).toContain("codex-collab");
-    expect(stdout).toContain("Usage:");
-    expect(stdout).toContain("messages [<id>]");
-    expect(stdout).toMatch(/resume the run or rerun the review with a longer\s+--timeout/);
-    expect(stdout).toContain("8  thread held by another Codex process");
-    expect(stdout).toMatch(/--json\s+JSON output \(threads, peek, peers, tasks, task\)/);
-    expect(stdout).toContain("skill render --host claude|codex");
-    expect(stdout).toContain("claude: Claude Code loads it to work with Codex");
-    expect(stdout).toContain("codex: Codex loads it to work with Claude Code");
-    expect(stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
+    expect(stdout).toContain("Usage: codex-collab <command>");
+    expect(stdout).toContain("codex-collab <command> --help");
+    const lines = stdout.trimEnd().split("\n");
+    expect(lines.length).toBeLessThanOrEqual(60);
+    for (const line of lines) expect(line.length).toBeLessThanOrEqual(80);
+    for (const command of HELP_COMMANDS) expect(stdout).toMatch(new RegExp(`\\b${command}\\b`));
+    // The index names no harness: which ones a session can reach changes.
+    expect(stdout).not.toContain("Claude");
   });
 
-  it("send, peers, task, tasks and messages --help print the page for working with Claude Code; other commands print the general help", () => {
+  it("<command> --help prints that command's page, not the index", () => {
+    for (const command of HELP_COMMANDS) {
+      const { stdout, exitCode } = run(command, "--help");
+      expect(exitCode).toBe(0);
+      expect(stdout, command).not.toContain("Usage: codex-collab <command>");
+      expect(stdout, command).toMatch(new RegExp(`\\b${command}\\b`));
+      for (const line of stdout.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    }
+    const runPage = run("run", "--help").stdout;
+    expect(runPage).toMatch(/resume the run or\s+rerun the review with a longer --timeout/);
+    expect(runPage).toContain("8  thread held by another Codex process");
+    expect(run("review", "--help").stdout).toContain("8  thread held by another Codex process");
+    expect(run("threads", "--help").stdout).toMatch(/--json\s+JSON output/);
+    const skill = run("skill", "--help").stdout;
+    expect(skill).toContain("skill render --host claude|codex");
+    expect(skill).toContain("claude: Claude Code loads it to work with Codex");
+    expect(skill).toContain("codex: Codex loads it to work with Claude Code");
+    expect(run("config", "--help").stdout).toMatch(/config codex-rule --print\s+Print the Codex exec-policy rule to stdout without\s+enabling or installing it/);
+  });
+
+  it("send, peers, task, tasks and messages --help print the page for working with Claude Code", () => {
     for (const command of ["send", "peers", "task", "tasks", "messages"]) {
       const { stdout, exitCode } = run(command, "--help");
       expect(exitCode).toBe(0);
@@ -112,9 +131,6 @@ describe("CLI valid commands", () => {
       for (const line of examples) expect(shellOperators(line), line).toEqual([]);
       expect(stdout).toContain("--file <path>         Read the message from a file. Run by Codex, it reads\n                        only inside the folder the Codex session works in.");
     }
-    const general = run("run", "--help");
-    expect(general.stdout).toContain("Usage: codex-collab <command>");
-    expect(general.stdout).toContain("'codex-collab send --help' covers");
   });
 
   it("no args prints help and exits 0", () => {
@@ -624,6 +640,9 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
   it("config codex-rule on writes the rule, sync keeps it current, off removes it", () => {
     const before = cli("config", "codex-rule");
     expect(before.exitCode).toBe(0);
+    // install.sh matches the end of this stdout: the value is its last word.
+    expect(before.stdout).toBe("codex-rule: (not set — auto-detected)\n");
+    expect(before.stderr).toContain("Accepts: on, off");
     const printed = cli("config", "codex-rule", "--print");
     expect(printed.exitCode).toBe(0);
     expect(existsSync(rulesPath)).toBe(false);
@@ -647,6 +666,54 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     expect(cli("config", "codex-rule", "--unset").exitCode).toBe(0);
     expect(existsSync(rulesPath)).toBe(false);
   });
+
+  it("install.sh refreshes the rule on reinstall only when codex-rule is on", () => {
+    // Runs the installer's own function, cut from install.sh, against this CLI.
+    const env = { home: join(dirs, "reinstall-home"), rules: join(dirs, "reinstall-rules", "codex-collab.rules") };
+    const reinstall = () => {
+      const r = spawnSync("bash", ["-c", [
+        "set -euo pipefail",
+        `eval "$(sed -n '/^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
+        `offer_or_refresh_codex_rule ${CLI}`,
+      ].join("\n")], {
+        encoding: "utf-8",
+        cwd: import.meta.dir + "/..",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 20_000,
+        env: {
+          ...process.env,
+          HOME: env.home,
+          CODEX_COLLAB_NO_UPDATE_CHECK: "1",
+          CODEX_COLLAB_CODEX_RULES_PATH: env.rules,
+          CODEX_RULES_FILE: env.rules,
+        },
+      });
+      expect(r.status).toBe(0);
+      return r.stdout;
+    };
+    const rule = cliIn(env, "config", "codex-rule", "--print").stdout;
+    expect(rule).not.toBe("");
+
+    // Unset: a hint, no file.
+    expect(reinstall()).toContain("run `codex-collab config codex-rule on`");
+    expect(existsSync(env.rules)).toBe(false);
+
+    // On, stale file: rewritten.
+    expect(cliIn(env, "config", "codex-rule", "on").exitCode).toBe(0);
+    writeFileSync(env.rules, "stale\n");
+    expect(reinstall()).toContain(`Refreshed Codex rule at ${env.rules}`);
+    expect(readFileSync(env.rules, "utf-8")).toBe(rule);
+
+    // On, file missing: recreated.
+    rmSync(env.rules);
+    expect(reinstall()).toContain(`Refreshed Codex rule at ${env.rules}`);
+    expect(readFileSync(env.rules, "utf-8")).toBe(rule);
+
+    // Off: no file.
+    expect(cliIn(env, "config", "codex-rule", "off").exitCode).toBe(0);
+    expect(reinstall()).toContain("config codex-rule is off");
+    expect(existsSync(env.rules)).toBe(false);
+  }, 60_000);
 
   it("a rule the config cannot record is undone, and one it cannot forget is put back", () => {
     // ~/.codex-collab is a file here, so the config can never be saved.
