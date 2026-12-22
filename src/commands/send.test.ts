@@ -65,7 +65,7 @@ function withFixtureEvidence(register: typeof bunTest) {
       await fn();
     } catch (error) {
       try { console.error(fixtureEvidence(name, trace)); } catch (diagnosticError) {
-        console.error(`Could not read Windows fixture evidence for ${name}:`, diagnosticError);
+        console.error(`Could not read the fixture evidence for ${name}:`, diagnosticError);
       }
       throw error;
     } finally {
@@ -74,9 +74,9 @@ function withFixtureEvidence(register: typeof bunTest) {
   }, options);
 }
 
-const test = onWindows ? Object.assign(withFixtureEvidence(bunTest), {
+const test = Object.assign(withFixtureEvidence(bunTest), {
   skipIf: (condition: boolean) => withFixtureEvidence(bunTest.skipIf(condition)),
-}) : bunTest;
+});
 
 const fixturePath = (bin: string) => [bin, process.env.PATH ?? ""].join(delimiter);
 // Each case spawns the CLI; the reaper cases also wait out a linger.
@@ -590,7 +590,7 @@ function taskIdOf(stdout: string): string {
 }
 
 function fixtureEvidence(name: string, trace: FixtureTrace): string {
-  const out = [`Windows fixture evidence: ${name}`];
+  const out = [`Fixture evidence: ${name}`];
   const taskIds = new Set<string>();
   for (const { command, result } of trace.commands.slice(-6)) {
     const { stdout, stderr, code } = result();
