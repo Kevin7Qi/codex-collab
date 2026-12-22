@@ -2403,7 +2403,8 @@ setInterval(() => {}, 1000);
         const client = await TestClient.connectAndInit(sockPath);
         const notifications = collectNotifications(client);
         // Asked for whole, only that read fails.
-        await expect(client.request("thread/read", { threadId: "large-001", includeTurns: true })).rejects.toThrow("The reply to thread/read is larger than 10 MiB");
+        const read = await client.request("thread/read", { threadId: "large-001", includeTurns: true }).catch((e: unknown) => e) as Error;
+        expect(read.message).toContain("The reply to thread/read is larger than 10 MiB");
         // The broker's own resume, before a turn on a thread it does not hold, leaves the turns out.
         await client.request("turn/start", { threadId: "large-001", input: [{ type: "text", text: "go on" }] });
         await waitFor(() => notifications.some((n) => n.method === "turn/completed"), 5000);
