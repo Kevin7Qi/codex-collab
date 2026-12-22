@@ -48,15 +48,21 @@ switch (args[0]) {
       mkdirSync(job, { recursive: true });
       writeFileSync(join(job, "state.json"), JSON.stringify({ sessionId: opts.jobSessionId }));
     }
+    if (opts.spawnDelayMs) await Bun.sleep(opts.spawnDelayMs);
     if (opts.register || opts.socketPath || named) {
       const child = spawn(process.execPath, ["hold"], { detached: true, stdio: "ignore", windowsHide: true });
       const pid = child.pid!;
       child.unref();
-      if (id === "deadbeef") writeFileSync(join(dir, "sleeper.pid"), `${pid}\n`);
+      if (opts.postHoldDelayMs) await Bun.sleep(opts.postHoldDelayMs);
+      const start = procStartOf(pid);
+      if (id === "deadbeef") appendFileSync(join(dir, "sleeper.pid"), `${pid}\n`);
       else appendFileSync(join(dir, "sleepers"), `${pid}\n`);
+      if (start) {
+        try { appendFileSync(join(dir, "hold.pids"), `${pid}\t${start}\n`); } catch { /* dir already removed */ }
+      }
       const sessionId = named ? named.sessionId + n : opts.sessionId ? opts.sessionId + (n > 1 ? `-${n}` : "") : "s";
       const entry = buildRegistryEntry({
-        pid, cwd, name, version: "2.1.261", sessionId, procStart: procStartOf(pid),
+        pid, cwd, name, version: "2.1.261", sessionId, procStart: start,
         socketPath: named?.socketPath ?? opts.socketPath ?? `\\\\.\\pipe\\LOCAL\\claude-test-${randomUUID()}`,
       });
       writePeerEntry(join(process.env.CODEX_COLLAB_SESSIONS_DIR!, `${pid}.json`),
@@ -69,7 +75,23 @@ switch (args[0]) {
     if (opts.removeOnStop) rmSync(opts.removeOnStop, { force: true });
     if (opts.stopDelaySec) await Bun.sleep(opts.stopDelaySec * 1000);
     break;
-  case "hold":
-    await Bun.sleep(300_000);
+  case "hold": {
+    // Self-register with start identity so teardown can safely reap this helper
+    // even if `--bg` was killed before writing `sleeper.pid` / `sleepers`, and
+    // never signals a later process that reuses the same PID.
+    const start = procStartOf(process.pid);
+    try { appendFileSync(join(dir, "hold.pids"), start ? `${process.pid}\t${start}\n` : `${process.pid}\n`); } catch { /* dir already removed */ }
+    const stopFile = typeof opts.stopFile === "string" ? opts.stopFile : undefined;
+    const holdExitDelayMs = Number(opts.holdExitDelayMs ?? 0);
+    const holdMs = Number(opts.holdMs ?? 300_000);
+    const deadline = Date.now() + holdMs;
+    while (Date.now() < deadline) {
+      if (stopFile && existsSync(stopFile)) {
+        if (holdExitDelayMs > 0) await Bun.sleep(holdExitDelayMs);
+        break;
+      }
+      await Bun.sleep(stopFile ? 25 : Math.min(1000, Math.max(1, deadline - Date.now())));
+    }
     break;
+  }
 }
