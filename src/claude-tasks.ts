@@ -226,10 +226,14 @@ export function settled(record: TaskRecord, identify: typeof procIdentity = proc
   };
 }
 
-export function loadSettled(stateDir: string, id: string): TaskRecord | null {
+export function loadSettled(
+  stateDir: string,
+  id: string,
+  identify: typeof procIdentity = procIdentity,
+): TaskRecord | null {
   const record = loadTask(stateDir, id);
   if (!record) return null;
-  const result = settled(record);
+  const result = settled(record, identify);
   if (result !== record && record.receiver && result.status === "failed") {
     const latest = loadTask(stateDir, id);
     if (latest && FINAL_STATUSES.has(latest.status)) return latest;

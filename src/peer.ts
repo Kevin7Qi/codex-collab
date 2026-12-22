@@ -45,7 +45,7 @@ import {
 import { EventDispatcher } from "./events";
 import { config, resolveModel, resolveWorkspaceDir, sandboxModeOf, sandboxPolicyFor, workspaceHash, type SandboxMode } from "./config";
 import { resolveModelDefaults } from "./models";
-import { sessionsDir, registryProcStart, procIdentity, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR, compareVersions, claudeCodeVersion, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
+import { sessionsDir, registryProcStart, procIdentity, isVerifiedRegistryEntry, type ProcProbes, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR, compareVersions, claudeCodeVersion, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
 import { localAddress, privateSocketUmask } from "./local-ipc";
 import { matchesPeerAuth, newPeerToken, peerAuthFrame, removePeerEntry, writePeerEntry } from "./claude-registry";
 import { type InboundMessage, parseEnvelope, peerModeFor, buildEnvelope } from "./claude-envelope";
@@ -663,7 +663,7 @@ export function resolveCollabMode(configured: CollabMode | undefined): {
     : { mode: "cli", reason: support.reason };
 }
 
-export function peerCapability(): { ok: boolean; reason: string } {
+export function peerCapability(probes: ProcProbes = {}): { ok: boolean; reason: string } {
   // `mode cli` means the peer mechanisms are off, not merely undocumented:
   // no registry entry, no per-conversation addresses, no consult tool. This
   // is the one gate every one of them passes through, so refusing here is
@@ -692,7 +692,7 @@ export function peerCapability(): { ok: boolean; reason: string } {
         // reflection, and reports messaging as supported on a Claude Code
         // that binds no sockets. hasLiveSessions already excludes them.
         if (isCodexCollabSocket(entry.messagingSocketPath)) continue;
-        process.kill(entry.pid, 0);
+        if (!isVerifiedRegistryEntry(entry, probes)) continue;
         live++;
         if (typeof entry.messagingSocketPath === "string") reachable++;
       } catch { /* dead or unreadable — not a live session */ }
