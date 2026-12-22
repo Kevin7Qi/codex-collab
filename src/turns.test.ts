@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "bun:test";
-import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn } from "./turns";
+import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn, readThreadFacts, runningTurnId } from "./turns";
 import { NO_RESPONSE, SERVER_REQUEST_RESOLVED, type ServerRequestHandler } from "./rpc";
 import { EventDispatcher } from "./events";
 import { autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
@@ -2078,6 +2078,37 @@ describe("guardianWarning routing", () => {
   });
 });
 
+describe("the turn running on a thread", () => {
+  const turns = [{ id: "now-2", status: "inProgress" }, { id: "old-1", status: "completed" }];
+  const asking = (answers: Record<string, () => unknown>) => {
+    const asked: Array<[string, unknown]> = [];
+    return { asked, request: async (method: string, params: Record<string, unknown>) => {
+      asked.push([method, params]);
+      if (!answers[method]) throw new Error(`Invalid request: unknown variant \`${method}\``);
+      return answers[method]();
+    } };
+  };
+
+  test("is found without asking for the thread's items", async () => {
+    const { request, asked } = asking({ "thread/turns/list": () => ({ data: turns }) });
+    expect(await runningTurnId(request, "thr-1")).toBe("now-2");
+    expect(asked).toEqual([["thread/turns/list", { threadId: "thr-1", limit: 5, itemsView: "notLoaded" }]]);
+    expect(await runningTurnId(asking({ "thread/turns/list": () => ({ data: turns.slice(1) }) }).request, "thr-1")).toBeNull();
+  });
+
+  test("is read from the whole thread on a Codex that cannot list turns; a thread that cannot be read throws", async () => {
+    expect(await runningTurnId(asking({ "thread/read": () => ({ thread: { turns } }) }).request, "thr-1")).toBe("now-2");
+    await expect(runningTurnId(asking({}).request, "thr-1")).rejects.toThrow("thread/read");
+  });
+
+  test("settles whose turn it is when the whole thread is too large to read, and an idle one stays unknown", async () => {
+    expect(await readThreadFacts(asking({ "thread/turns/list": () => ({ data: turns }) }).request, "thr-1", ["go"]))
+      .toEqual({ readable: true, active: "now-2", carriers: [] });
+    expect(await readThreadFacts(asking({ "thread/turns/list": () => ({ data: turns.slice(1) }) }).request, "thr-1", ["go"]))
+      .toEqual({ readable: false, active: null, carriers: [] });
+  });
+});
+
 describe("shared app-server: joining a running turn", () => {
   test("turn/start becomes turn/steer when the thread already has a turn in progress, and the joined turn's completion ends the run", async () => {
     const calls: string[] = [];
@@ -2098,7 +2129,7 @@ describe("shared app-server: joining a running turn", () => {
     });
     expect(result.status).toBe("completed");
     expect(result.output).toBe("folded answer");
-    expect(calls).toEqual(["thread/read", "turn/steer"]);
+    expect(calls).toEqual(["thread/turns/list", "thread/read", "turn/steer"]);
   });
 
   test("an idle thread on a shared server starts a turn as usual", async () => {
@@ -2116,7 +2147,7 @@ describe("shared app-server: joining a running turn", () => {
     });
     expect(result.status).toBe("completed");
     // Read before (idle?) and after (did someone start meanwhile?).
-    expect(calls).toEqual(["thread/read", "turn/start", "thread/read"]);
+    expect(calls).toEqual(["thread/turns/list", "thread/read", "turn/start", "thread/read"]);
   });
 
   test("a turn that another client started between the read and our start is recognized as joined", async () => {
@@ -2339,7 +2370,7 @@ describe("shared app-server: joining is refused with overrides, and revalidated 
       dispatcher, approvalHandler: autoApproveHandler, timeoutMs: 5000, killSignalsDir: TEST_KILL_DIR,
     });
     expect(result.status).toBe("completed");
-    expect(calls).toEqual(["thread/read", "turn/steer", "thread/read", "turn/steer"]);
+    expect(calls).toEqual(["thread/turns/list", "thread/read", "turn/steer", "thread/turns/list", "thread/read", "turn/steer"]);
   });
 
   test("a turn that keeps refusing the steer is reported, never started beside", async () => {

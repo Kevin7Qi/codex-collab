@@ -4,6 +4,7 @@ import { getLatestRun, listRunsForThread, loadThreadIndex, updateRun, updateThre
 import { writeFileSync } from "fs";
 import { join } from "path";
 import { pauseThreadGoal, clearThreadGoal, isGoalFeatureUnavailable } from "../goals";
+import { runningTurnId } from "../turns";
 import type { AppServerClient } from "../client";
 import type { ThreadGoal } from "../types";
 import {
@@ -249,25 +250,15 @@ export async function handleKill(args: string[]): Promise<void> {
       }
 
       try {
-        const { thread } = await client.request<{
-          thread: {
-            id: string;
-            status: { type: string };
-            turns: Array<{ id: string; status: string }>;
-          };
-        }>("thread/read", { threadId, includeTurns: true });
+        const { thread } = await client.request<{ thread: { status: { type: string } } }>(
+          "thread/read", { threadId, includeTurns: false });
 
         if (thread.status.type === "active") {
-          const activeTurn = thread.turns?.find(
-            (t) => t.status === "inProgress",
-          );
-          if (activeTurn) {
-            await client.request("turn/interrupt", {
-              threadId,
-              turnId: activeTurn.id,
-            });
+          const turnId = await runningTurnId((m, p) => client.request(m, p), threadId);
+          if (turnId) {
+            await client.request("turn/interrupt", { threadId, turnId });
             serverInterrupted = true;
-            progress(`Interrupted turn ${activeTurn.id}`);
+            progress(`Interrupted turn ${turnId}`);
           }
         }
       } catch (e) {

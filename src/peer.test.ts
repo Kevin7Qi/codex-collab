@@ -1206,6 +1206,7 @@ describe("conversation resilience", () => {
   test("an unrecoverable thread is recreated with the conversation's own settings, not this message's", async () => {
     const { dir, send, cleanup } = harness();
     const threadStarts: Array<Record<string, unknown>> = [];
+    const resumes: Array<Record<string, unknown>> = [];
     const injectFailFor = new Set<string>();
     let n = 0;
     const host: PeerHost = {
@@ -1216,7 +1217,7 @@ describe("conversation resilience", () => {
         if (method === "thread/inject_items" && injectFailFor.has(params!.threadId as string)) {
           throw new Error("thread not found");
         }
-        if (method === "thread/resume") throw new Error("thread not found");
+        if (method === "thread/resume") { resumes.push(params!); throw new Error("thread not found"); }
         return {};
       },
       claimThread: () => true,
@@ -1238,6 +1239,8 @@ describe("conversation resilience", () => {
 
       injectFailFor.add("thread-1"); // thread dies; resume fails too → recovery
       await send("continue", () => threadStarts.length === 2); // a plain continuation: NO headers
+      // Resumed without its turns, which with images in them outgrow a reply.
+      expect(resumes[0]).toMatchObject({ threadId: "thread-1", excludeTurns: true });
       // The recreated thread keeps what the conversation was created with —
       // sandbox must not escalate to the workspace default, and the Guardian
       // approval and model must survive.

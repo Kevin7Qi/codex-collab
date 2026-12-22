@@ -245,6 +245,10 @@ if (args[0] !== "app-server") {
 
 function respond(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
 
+// "large-001" has a generated image in its history, over the 10 MiB a reply may be.
+const history = (threadId) => threadId !== "large-001" ? [] :
+  [{ id: "turn-image", status: "completed", items: [{ type: "imageGeneration", id: "ig-1", result: "A".repeat(11 * 1024 * 1024) }], error: null }];
+
 let buffer = "";
 let approvalIdCounter = 1;
 let turnCounter = 0;
@@ -281,7 +285,8 @@ process.stdin.on("data", (chunk) => {
         respond({ id: msg.id, result: {
           thread: { id: msg.params?.threadId || "thread-001", preview: "", modelProvider: "openai",
             createdAt: Date.now(), updatedAt: Date.now(), status: { type: "idle" }, path: null, cwd: "/tmp",
-            cliVersion: "0.1.0", source: "mock", name: null, agentNickname: null, agentRole: null, gitInfo: null, turns: [] },
+            cliVersion: "0.1.0", source: "mock", name: null, agentNickname: null, agentRole: null, gitInfo: null,
+            turns: msg.params?.excludeTurns ? [] : history(msg.params?.threadId) },
           model: "gpt-5.3-codex", modelProvider: "openai", cwd: "/tmp", approvalPolicy: "never", sandbox: null,
         }});
         break;
@@ -615,7 +620,7 @@ process.stdin.on("data", (chunk) => {
             status: { type: "idle" }, path: null, cwd: "/tmp",
             cliVersion: "0.1.0", source: "mock", name: null,
             agentNickname: null, agentRole: null, gitInfo: null,
-            turns: ${absorbedStart ? '[{ id: "theirs-1", status: "inProgress", items: [], error: null }]' : '[]'},
+            turns: ${absorbedStart ? '[{ id: "theirs-1", status: "inProgress", items: [], error: null }]' : 'msg.params?.includeTurns ? history(msg.params?.threadId) : []'},
           },
         }});
         break;
@@ -2383,6 +2388,27 @@ setInterval(() => {}, 1000);
         const lastStart = calls.lastIndexOf("turn/start");
         expect(lastResume).toBeGreaterThan(-1);
         expect(lastResume).toBeLessThan(lastStart);
+        await client.close();
+      } finally {
+        proc.kill();
+        await proc.exited;
+      }
+    });
+
+    test("a thread whose history is larger than a reply may be costs the broker nothing", async () => {
+      const sockPath = join(tempDir, "broker.sock");
+      const proc = spawnBroker(endpointFor(sockPath), createMockCodex(tempDir, { sendTurnCompleted: true }));
+      await waitForSocket(sockPath);
+      try {
+        const client = await TestClient.connectAndInit(sockPath);
+        const notifications = collectNotifications(client);
+        // Asked for whole, only that read fails.
+        await expect(client.request("thread/read", { threadId: "large-001", includeTurns: true })).rejects.toThrow("The reply to thread/read is larger than 10 MiB");
+        // The broker's own resume, before a turn on a thread it does not hold, leaves the turns out.
+        await client.request("turn/start", { threadId: "large-001", input: [{ type: "text", text: "go on" }] });
+        await waitFor(() => notifications.some((n) => n.method === "turn/completed"), 5000);
+        expect(((await client.request("mock/state")) as { calls: string[] }).calls).toContain("thread/resume");
+        expect(proc.exitCode).toBeNull();
         await client.close();
       } finally {
         proc.kill();
