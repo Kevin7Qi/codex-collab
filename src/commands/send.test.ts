@@ -836,11 +836,16 @@ beforeAll(async () => {
       watcher.unref();
       await import(${JSON.stringify(installedCli)});
     `);
-    const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe", windowsHide: true });
-    const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
-    if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
+    // A build takes about 3 s and has been seen to hang on CI: one that takes
+    // far longer is stopped and tried once more.
+    for (let attempt = 1; ; attempt++) {
+      const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe", windowsHide: true, timeout: 20_000, killSignal: "SIGKILL" });
+      const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
+      if (status === 0) break;
+      if (attempt === 2) throw new Error(stderr || "Could not build the Claude fixture");
+    }
   }
-});
+}, 60_000);
 
 // Windows kill terminates without dispatching the CLI's signal handler.
 function signalCli(pid: number, signal: "SIGTERM" | "SIGINT" = "SIGTERM"): void {
