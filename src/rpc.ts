@@ -19,6 +19,7 @@ import type {
 } from "./types";
 import { RpcError } from "./types";
 
+/** The longest line an endpoint reads. */
 export const MAX_BUFFER_SIZE = 10 * 1024 * 1024;
 
 /** Format a JSON-RPC-style notification (no id, no response). Returns newline-terminated JSON.
@@ -109,6 +110,7 @@ export function isNotification(msg: JsonRpcMessage): msg is JsonRpcNotification 
 
 /** Pending request tracker. */
 export interface PendingRequest {
+  method: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -144,9 +146,9 @@ export interface RpcEndpointOptions {
    *  socket destroyed), or null while healthy. Consulted before each request
    *  and when deciding whether a write failure is worth logging. */
   downReason: () => string | null;
-  /** Rejection reason when the receive buffer exceeds MAX_BUFFER_SIZE. */
+  /** Rejection reason when a line over MAX_BUFFER_SIZE ends the connection. */
   overflowReason: string;
-  /** Transport teardown after a buffer overflow (pending already rejected). */
+  /** Transport teardown after such a line (pending already rejected). */
   onOverflow: () => void;
   /** Prefix for the rejection reason when a transport write throws. */
   writeFailedPrefix: string;
@@ -345,25 +347,66 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
   }
 
   let overflowed = false;
+  /** Inside a line already given up on: the rest of it is dropped unread. */
+  let skipping = false;
+
+  /** Give up on a line over MAX_BUFFER_SIZE. A thread's history carries the
+   *  images generated in it, so a reply can be any size, and the connection
+   *  may be serving other threads: a reply fails the request it answers, a
+   *  notification is dropped, and the connection goes on. Anything else ends
+   *  the connection — a server request left unanswered would hang its turn.
+   *  Returns whether the connection goes on. */
+  function dropOversized(text: string): boolean {
+    const head = text.slice(0, 1024);
+    const limit = `${MAX_BUFFER_SIZE / (1024 * 1024)} MiB`;
+    const reply = /^\s*\{"id":(\d+|"[^"\\]*"),"(?:result|error)":/.exec(head);
+    if (reply) {
+      const id = JSON.parse(reply[1]) as RequestId;
+      const entry = pending.get(id);
+      console.error(`[${label}] Warning: dropped a reply over ${limit} (${entry?.method ?? `request ${id}`})`);
+      if (entry) {
+        clearTimeout(entry.timer);
+        pending.delete(id);
+        entry.reject(new Error(`The reply to ${entry.method} is larger than ${limit}`));
+      }
+      return true;
+    }
+    const notification = /^\s*\{"method":"([^"\\]*)","params":/.exec(head);
+    if (notification) {
+      console.error(`[${label}] Warning: dropped a ${notification[1]} notification over ${limit}`);
+      return true;
+    }
+    overflowed = true;
+    buffer = "";
+    console.error(`[${label}] ${opts.overflowReason}`);
+    fail(opts.overflowReason);
+    opts.onOverflow();
+    return false;
+  }
 
   function feed(chunk: string): void {
     if (overflowed) return;
-    buffer += chunk;
-    if (buffer.length > MAX_BUFFER_SIZE) {
-      overflowed = true;
-      buffer = "";
-      console.error(`[${label}] ${opts.overflowReason}`);
-      fail(opts.overflowReason);
-      opts.onOverflow();
-      return;
+    if (skipping) {
+      const end = chunk.indexOf("\n");
+      if (end === -1) return;
+      skipping = false;
+      chunk = chunk.slice(end + 1);
     }
+    buffer += chunk;
     let newlineIdx: number;
     while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
+      const line = buffer.slice(0, newlineIdx);
       buffer = buffer.slice(newlineIdx + 1);
-      if (!line) continue;
-      const msg = parseMessage(line);
+      if (line.length > MAX_BUFFER_SIZE) {
+        if (!dropOversized(line)) return;
+        continue;
+      }
+      const msg = line.trim() ? parseMessage(line.trim()) : null;
       if (msg) dispatch(msg);
+    }
+    if (buffer.length > MAX_BUFFER_SIZE && dropOversized(buffer)) {
+      buffer = "";
+      skipping = true;
     }
   }
 
@@ -383,7 +426,7 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
         reject(new Error(`Request ${method} (id=${id}) timed out after ${requestTimeout}ms`));
       }, requestTimeout);
 
-      pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject, timer });
       write(line);
     });
   }

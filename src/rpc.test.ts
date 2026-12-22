@@ -1,20 +1,22 @@
 // Tests for rpc.ts — the JSON-RPC endpoint shared by every transport.
 import { describe, expect, test } from "bun:test";
-import { createRpcEndpoint, NO_RESPONSE } from "./rpc";
+import { createRpcEndpoint, MAX_BUFFER_SIZE, NO_RESPONSE } from "./rpc";
 import type { RequestId } from "./types";
 
 function endpoint() {
   const writes: Array<Record<string, unknown>> = [];
+  const closed: string[] = [];
   const ep = createRpcEndpoint({
     label: "test",
     requestTimeout: 1000,
     send: (data) => { for (const line of data.split("\n")) if (line.trim()) writes.push(JSON.parse(line)); },
     downReason: () => null,
     overflowReason: "overflow",
-    onOverflow: () => {},
+    onOverflow: () => { closed.push("overflow"); },
     writeFailedPrefix: "write failed: ",
   });
-  return { ep, writes };
+  ep.onClose(() => { closed.push("close"); });
+  return { ep, writes, closed };
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 10));
@@ -132,4 +134,57 @@ describe("server-sent requests", () => {
     await tick();
     expect(writes).toEqual([{ id: 4, error: { code: -32601, message: "Method not found: x/y" } }]);
   });
+});
+
+describe("a line over the limit", () => {
+  const big = "A".repeat(MAX_BUFFER_SIZE);
+  const inChunks = (text: string, size = 64 * 1024) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+
+  for (const [how, split] of [["in chunks", inChunks], ["in one piece", (text: string) => [text]]] as const) {
+    test(`a reply, ${how}, fails its own request and the connection goes on`, async () => {
+      const { ep, closed } = endpoint();
+      const large = ep.request("thread/read").catch((e: Error) => e.message);
+      const other = ep.request("thread/list");
+      const line = JSON.stringify({ id: 1, result: { thread: { image: big } } }) + "\n" + JSON.stringify({ id: 2, result: "listed" }) + "\n";
+      for (const chunk of split(line)) ep.feed(chunk);
+      expect(await large).toBe("The reply to thread/read is larger than 10 MiB");
+      expect(await other).toBe("listed");
+      const later = ep.request("model/list");
+      ep.feed(JSON.stringify({ id: 3, result: "models" }) + "\n");
+      expect(await later).toBe("models");
+      expect(closed).toEqual([]);
+    });
+  }
+
+  test("a notification is dropped, and the next one arrives", () => {
+    const { ep, closed } = endpoint();
+    const seen: string[] = [];
+    ep.onAny((method) => { seen.push(method); });
+    for (const chunk of inChunks(JSON.stringify({ method: "item/completed", params: { item: big } }) + "\n")) ep.feed(chunk);
+    ep.feed(JSON.stringify({ method: "turn/completed", params: {} }) + "\n");
+    expect(seen).toEqual(["turn/completed"]);
+    expect(closed).toEqual([]);
+  });
+
+  test("many short messages in one oversized chunk are all read", () => {
+    const { ep, closed } = endpoint();
+    let seen = 0;
+    ep.onAny(() => { seen++; });
+    ep.feed((JSON.stringify({ method: "item/completed", params: { text: "A".repeat(1024 * 1024) } }) + "\n").repeat(12));
+    expect(seen).toBe(12);
+    expect(closed).toEqual([]);
+  });
+
+  for (const [what, line] of [
+    ["a server request", JSON.stringify({ method: "item/tool/call", id: 1, params: { big } })],
+    ["anything else", big + "A"],
+  ] as const) {
+    test(`${what} ends the connection`, async () => {
+      const { ep, closed } = endpoint();
+      const waiting = ep.request("thread/list").catch((e: Error) => e.message);
+      ep.feed(line);
+      expect(await waiting).toBe("overflow");
+      expect(closed).toEqual(["close", "overflow"]);
+    });
+  }
 });
