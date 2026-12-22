@@ -2,6 +2,7 @@
 
 import { DEFAULT_SPAWN_RESUME_SEC } from "../claude-sessions";
 import { formatDuration, pluralize } from "../format";
+import { isAlive } from "../process";
 import {
   config,
   resolveStateDir,
@@ -1478,6 +1479,7 @@ export function isThreadProcessAlive(pidsDir: string, shortId: string): boolean 
     // existsSync rather than re-reading.
     return !existsSync(join(pidsDir, shortId));
   }
+  if (process.platform === "win32") return isAlive(pid);
   try {
     process.kill(pid, 0); // signal 0 = existence check
     return true;

@@ -27,7 +27,7 @@ import {
   type Conversation,
   type PeerHost,
 } from "./peer";
-import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, workspaceSuffix, compareVersions, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR } from "./claude-registry";
+import { buildRegistryEntry, isCodexCollabSocket, procStartOf, sessionsDir, sniffRegistryVersion, workspaceSuffix, compareVersions, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR } from "./claude-registry";
 import { claudeExecutable, matchesPeerAuth, newPeerToken, peerAuthFrame, procIdentity, entryProcStart, removePeerEntry, spawnRegistryHolder, writePeerEntry } from "./claude-registry";
 import { isCollabPipe, localAddress } from "./local-ipc";
 import { peerSocketPresent } from "./commands/peer";
@@ -2546,6 +2546,60 @@ describe("peerCapability fallback gating", () => {
     withRegistry([{ pid: 4900777, name: "dead-session" }], () => {
       expect(peerCapability().ok).toBe(true);
     });
+  });
+
+  test("malformed non-integer, zero, and negative registry PIDs are ignored", () => {
+    withRegistry(
+      [
+        { pid: 1.5, name: "float-pid", version: "9.9.9-bad" },
+        { pid: 0, name: "zero-pid", version: "9.9.9-bad" },
+        { pid: -1, name: "neg-pid", version: "9.9.9-bad" },
+      ],
+      () => {
+        expect(peerCapability().ok).toBe(true);
+        expect(sniffRegistryVersion()).not.toBe("9.9.9-bad");
+      },
+    );
+  });
+
+  test("inaccessible (EPERM / Win32 inaccessible), foreign-domain, and recycled-PID entries are skipped", () => {
+    const eperm = () => { throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" }); };
+    const entry = { pid: 4242, name: "other-user-session", version: "9.9.9-other" };
+    withRegistry([entry], () => {
+      // POSIX EPERM must not disable peer capability or lend its version.
+      expect(peerCapability({ signal: eperm }).ok).toBe(true);
+      expect(sniffRegistryVersion({ signal: eperm })).not.toBe("9.9.9-other");
+
+      // Windows inaccessible (even when query-only fallback read a startTime) is skipped.
+      const winDenied = { win32: () => ({ state: "inaccessible" as const, startTime: "134411180206553878" }) };
+      expect(peerCapability(winDenied).ok).toBe(true);
+      expect(sniffRegistryVersion(winDenied)).not.toBe("9.9.9-other");
+
+      // Confirmed live session with no socket still disables capability and lends its version.
+      const winLive = { win32: () => ({ state: "live" as const, startTime: "134411180206553878" }) };
+      expect(peerCapability(winLive).ok).toBe(false);
+      expect(sniffRegistryVersion(winLive)).toBe("9.9.9-other");
+    });
+
+    // Foreign pidDomain is skipped even if the numeric PID is live locally.
+    withRegistry(
+      [{ pid: 4242, pidDomain: "linux:other:pid:[1]", name: "foreign-session", version: "9.9.9-foreign" }],
+      () => {
+        const probes = { ownDomain: () => "linux:host:pid:[2]", signal: () => {} };
+        expect(peerCapability(probes).ok).toBe(true);
+        expect(sniffRegistryVersion(probes)).not.toBe("9.9.9-foreign");
+      },
+    );
+
+    // A live PID whose recorded start time no longer matches (PID reuse) is skipped.
+    withRegistry(
+      [{ pid: 4242, procStartFt: "134411180206553878", name: "recycled-session", version: "9.9.9-recycled" }],
+      () => {
+        const probes = { win32: () => ({ state: "live" as const, startTime: "134411180206553879" }), ticksOf: () => null };
+        expect(peerCapability(probes).ok).toBe(true);
+        expect(sniffRegistryVersion(probes)).not.toBe("9.9.9-recycled");
+      },
+    );
   });
 });
 
