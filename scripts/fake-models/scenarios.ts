@@ -905,6 +905,60 @@ async function held() {
   } finally { await owner.close(); }
 }
 
+/** Add to a thread's stored history, in its last turn, what Codex records
+ *  for generated images: each with the image itself, 4 MB of base64. */
+function storeImages(threadId: string, count: number) {
+  const sessions = join(home, ".codex", "sessions");
+  const name = (readdirSync(sessions, { recursive: true }) as string[]).find(file => file.includes(threadId));
+  assert(name, `No stored history for ${threadId}`);
+  const file = join(sessions, name);
+  const entries = readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+  const end = entries.findLastIndex(entry => entry.payload?.type === "task_complete");
+  const { timestamp, payload } = entries[end];
+  entries.splice(end, 0, ...Array.from({ length: count }, (_, i) => ({ timestamp, type: "event_msg", payload: {
+    type: "item_completed", thread_id: threadId, turn_id: payload.turn_id, started_at_ms: 1, completed_at_ms: 2,
+    item: { type: "Extension", kind: "image_gen.generation", id: `ig_fixture_${i}`, status: "completed", revisedPrompt: "fixture", result: "A".repeat(4_000_000), transparentBackground: false, failure: null },
+  } })));
+  const numbered = entries[0].ordinal !== undefined;
+  writeFileSync(file, entries.map((entry, i) => JSON.stringify(numbered ? { ...entry, ordinal: i } : entry) + "\n").join(""));
+}
+
+async function largeHistory() {
+  const marker = "FIXTURE_HISTORY";
+  await ok(run("--content-only", marker));
+  const entry = (await listedThreads("--all")).find(item => item.preview === marker);
+  assert(entry);
+  await stopBroker(stateDir);
+  storeImages(entry.threadId, 5);
+
+  const gate = "FIXTURE_GATE_HISTORY";
+  const client = await ensureConnection(cwd, true);
+  try {
+    const broker = loadBrokerState(stateDir)?.pid;
+    assert(broker);
+    // No client resumed the thread, so the broker does, before the turn.
+    const done = waitForTurn(client, entry.threadId);
+    await turn(client, entry.threadId, "FIXTURE_HISTORY_NEXT");
+    assert.equal((await done.wait()).status, "completed");
+    const running = command(run("--resume", entry.shortId, "--content-only", gate));
+    try {
+      await reachesModel(gate);
+      assert.doesNotMatch(await ok([...cli, "kill", entry.shortId]), /could not read\/interrupt/);
+      assert.equal((await running).code, EXIT_CODES.interrupted);
+    } finally {
+      await releaseModel(gate);
+      await running;
+    }
+    // The whole history, images included, is more than the CLI reads.
+    const peek = await command([...cli, "peek", entry.shortId]);
+    assert.equal(peek.code, 1, peek.output);
+    assert.match(peek.output, /The reply to thread\/read is larger than 10 MiB/);
+    assert.match(await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_HISTORY_RESUMED")), /FIXTURE_HISTORY_RESUMED_OK/);
+    assert.equal(loadBrokerState(stateDir)?.pid, broker, "The broker was replaced");
+    assert(isProcessAlive(broker));
+  } finally { await client.close(); }
+}
+
 async function cleanup() {
   try {
     if (claudeUsed) {
@@ -1162,7 +1216,7 @@ async function realApproval() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
+  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, "large-history": largeHistory, contract,
   "live-progress": liveProgress, steer, "hook-wake": hookWake, "consult-isolation": consultIsolation, admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "real-approval": realApproval, "install-state": installState, shared,
 };
 const selected = process.argv[2];
