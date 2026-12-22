@@ -676,6 +676,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
         cwd: import.meta.dir + "/..",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 20_000,
+        windowsHide: true,
         env: {
           ...process.env,
           HOME: env.home,
