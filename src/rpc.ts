@@ -217,7 +217,9 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
   let closed = false;
   let failReason: string | null = null;
   let nextId = 1;
-  let buffer = "";
+  /** The line still arriving, in the pieces it came in. */
+  let partial: string[] = [];
+  let partialLength = 0;
 
   function write(data: string): void {
     if (closed) return;
@@ -377,7 +379,6 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
       return true;
     }
     overflowed = true;
-    buffer = "";
     console.error(`[${label}] ${opts.overflowReason}`);
     fail(opts.overflowReason);
     opts.onOverflow();
@@ -386,17 +387,13 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
 
   function feed(chunk: string): void {
     if (overflowed) return;
-    if (skipping) {
-      const end = chunk.indexOf("\n");
-      if (end === -1) return;
-      skipping = false;
-      chunk = chunk.slice(end + 1);
-    }
-    buffer += chunk;
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx);
-      buffer = buffer.slice(newlineIdx + 1);
+    // Only the new chunk is searched, and a line is joined once, when it is
+    // whole: a large reply comes in thousands of pieces, and going over all
+    // of it again for each would hold up everything else here for seconds.
+    let start = 0;
+    for (let end: number; (end = chunk.indexOf("\n", start)) !== -1; start = end + 1) {
+      if (skipping) { skipping = false; continue; }
+      const line = takeLine(chunk.slice(start, end));
       if (line.length > MAX_BUFFER_SIZE) {
         if (!dropOversized(line)) return;
         continue;
@@ -404,10 +401,18 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
       const msg = line.trim() ? parseMessage(line.trim()) : null;
       if (msg) dispatch(msg);
     }
-    if (buffer.length > MAX_BUFFER_SIZE && dropOversized(buffer)) {
-      buffer = "";
-      skipping = true;
-    }
+    if (skipping || start === chunk.length) return;
+    partial.push(chunk.slice(start));
+    partialLength += chunk.length - start;
+    if (partialLength > MAX_BUFFER_SIZE) skipping = dropOversized(takeLine(""));
+  }
+
+  /** The line begun in earlier chunks, completed with `rest`. */
+  function takeLine(rest: string): string {
+    const line = partial.length > 0 ? partial.join("") + rest : rest;
+    partial = [];
+    partialLength = 0;
+    return line;
   }
 
   function request<T = unknown>(method: string, params?: unknown): Promise<T> {

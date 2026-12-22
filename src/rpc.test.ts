@@ -140,7 +140,7 @@ describe("a line over the limit", () => {
   const big = "A".repeat(MAX_BUFFER_SIZE);
   const inChunks = (text: string, size = 64 * 1024) => Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
 
-  for (const [how, split] of [["in chunks", inChunks], ["in one piece", (text: string) => [text]]] as const) {
+  for (const [how, split] of [["in chunks", inChunks], ["in small chunks", (text: string) => inChunks(text, 1024)], ["in one piece", (text: string) => [text]]] as const) {
     test(`a reply, ${how}, fails its own request and the connection goes on`, async () => {
       const { ep, closed } = endpoint();
       const large = ep.request("thread/read").catch((e: Error) => e.message);
@@ -164,6 +164,15 @@ describe("a line over the limit", () => {
     ep.feed(JSON.stringify({ method: "turn/completed", params: {} }) + "\n");
     expect(seen).toEqual(["turn/completed"]);
     expect(closed).toEqual([]);
+  });
+
+  test("messages split anywhere are read whole", () => {
+    const { ep } = endpoint();
+    const seen: unknown[] = [];
+    ep.onAny((_method, params) => { seen.push(params); });
+    const text = [1, 2, 3].map((n) => JSON.stringify({ method: "x/y", params: { n } }) + "\n").join("\n");
+    for (const size of [1, 7, text.length]) for (const chunk of inChunks(text, size)) ep.feed(chunk);
+    expect(seen).toEqual([1, 2, 3, 1, 2, 3, 1, 2, 3].map((n) => ({ n })));
   });
 
   test("many short messages in one oversized chunk are all read", () => {
