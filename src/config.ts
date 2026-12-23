@@ -6,6 +6,7 @@ import { createHash } from "crypto";
 import { realpathSync, existsSync, readFileSync, readdirSync } from "fs";
 import { spawnSync } from "child_process";
 import pkg from "../package.json";
+import { ANSWER_TIMEOUT_MS, ranOutOfTime } from "./process";
 
 function getHome(): string {
   const home = homedir();
@@ -196,7 +197,8 @@ const workspaceDirCache = new Map<string, string>();
 
 /**
  * Find workspace root by running `git rev-parse --show-toplevel`.
- * If not in a git repo, returns the resolved (realpath) cwd.
+ * If not in a git repo, returns the resolved (realpath) cwd. Throws when git
+ * gives no answer in time.
  * Memoized per cwd — the result is stable within a process.
  */
 export function resolveWorkspaceDir(cwd: string): string {
@@ -205,9 +207,14 @@ export function resolveWorkspaceDir(cwd: string): string {
   const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd,
     encoding: "utf-8",
-    timeout: 5000,
+    timeout: ANSWER_TIMEOUT_MS,
     windowsHide: true,
   });
+  if (ranOutOfTime(result.error)) {
+    // The folder itself would be a guess, and in a repository's subfolder a
+    // wrong one: another workspace, without its threads and sessions.
+    throw new Error(`git did not answer within ${ANSWER_TIMEOUT_MS / 1000} s in ${cwd}, so it is not known which workspace this is. Try again; if it keeps happening, see what holds up 'git rev-parse --show-toplevel' there.`);
+  }
   let wsRoot: string;
   if (result.status === 0 && result.stdout) {
     wsRoot = result.stdout.trim();

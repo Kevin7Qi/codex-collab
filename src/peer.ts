@@ -45,7 +45,7 @@ import {
 import { EventDispatcher } from "./events";
 import { config, resolveModel, resolveWorkspaceDir, sandboxModeOf, sandboxPolicyFor, workspaceHash, type SandboxMode } from "./config";
 import { resolveModelDefaults } from "./models";
-import { sessionsDir, registryProcStart, procIdentity, isVerifiedRegistryEntry, type ProcProbes, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR, compareVersions, claudeCodeVersion, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
+import { sessionsDir, registryProcStart, procIdentity, isVerifiedRegistryEntry, type ProcProbes, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR, compareVersions, claudeCodeVersion, claudeVersionProblem, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
 import { localAddress, privateSocketUmask } from "./local-ipc";
 import { matchesPeerAuth, newPeerToken, peerAuthFrame, removePeerEntry, writePeerEntry } from "./claude-registry";
 import { type InboundMessage, parseEnvelope, peerModeFor, buildEnvelope } from "./claude-envelope";
@@ -613,7 +613,7 @@ export function messagingSupported(): { ok: boolean; reason: string } {
   const floor = process.platform === "win32" ? WINDOWS_MESSAGING_FLOOR : MESSAGING_FLOOR;
   const version = claudeCodeVersion();
   if (version === null) {
-    return { ok: false, reason: "Claude Code not found on PATH" };
+    return { ok: false, reason: claudeVersionProblem() };
   }
   if (compareVersions(version, floor) < 0) {
     return { ok: false, reason: `Claude Code ${version} is older than ${floor}` };

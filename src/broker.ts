@@ -173,7 +173,7 @@ export function saveSessionState(stateDir: string, state: SessionState): void {
  * Probe whether a broker is alive by attempting a socket connection.
  * Returns true if the connection succeeds within the timeout, false otherwise.
  */
-export async function isBrokerAlive(endpoint: string | null, timeoutMs = 150): Promise<boolean> {
+export async function isBrokerAlive(endpoint: string | null, timeoutMs?: number): Promise<boolean> {
   // Null endpoint means broker multiplexing is deferred — not alive
   if (!endpoint) return false;
 
@@ -396,7 +396,7 @@ async function waitForBrokerReady(
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (exitedEarly) return "exited";
-    if (await isBrokerAlive(endpoint, 200)) return "ready";
+    if (await isBrokerAlive(endpoint)) return "ready";
     await new Promise((r) => setTimeout(r, pollMs));
   }
   return exitedEarly ? "exited" : "timeout";

@@ -14,7 +14,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
-import { inspectWindowsProcess, type WindowsProcessInfo } from "./process";
+import { ANSWER_TIMEOUT_MS, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
 import { findWindowsLauncher } from "./windows-launcher";
 
 export function sessionsDir(): string {
@@ -274,24 +274,32 @@ export function compareVersions(a: string, b: string): number {
  *  Memoized: this shells out, and it is asked once per render and once per
  *  broker start. A version that changes under a running process is a Claude
  *  Code upgrade, which `skill sync` notices separately. */
-let claudeVersionCache: { value: string | null } | null = null;
+let claudeVersionCache: { value: string | null; timedOut: boolean } | null = null;
 
 export function claudeCodeVersion(): string | null {
   if (claudeVersionCache) return claudeVersionCache.value;
   let value: string | null = null;
+  let timedOut = false;
   try {
     // `claude --version` prints e.g. "2.1.241 (Claude Code)".
     const bin = claudeExecutable();
     const out = bin && execFileSync(bin, ["--version"], {
       encoding: "utf-8",
-      timeout: 5000,
+      timeout: ANSWER_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     });
     value = out ? /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null : null;
-  } catch { /* absent, not executable, or too slow — treat as unknown */ }
-  claudeVersionCache = { value };
+  } catch (e) { timedOut = ranOutOfTime(e); /* else absent, or not executable */ }
+  claudeVersionCache = { value, timedOut };
   return value;
+}
+
+/** Why there is no version: Claude Code gave none in time, or is not there. */
+export function claudeVersionProblem(): string {
+  return claudeVersionCache?.timedOut
+    ? `Claude Code did not answer 'claude --version' within ${ANSWER_TIMEOUT_MS / 1000} s`
+    : "Claude Code not found on PATH";
 }
 
 /** Test seam: forget the memoized version. */

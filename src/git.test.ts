@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from "fs";
+import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { getDefaultBranch } from "./git";
@@ -35,4 +36,35 @@ describe("getDefaultBranch", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+describe.skipIf(process.platform === "win32")("a program slower than its limit", () => {
+  // Its answer is missing, and is not guessed: each of these guesses was once made.
+  const ask = (program: "git" | "claude", code: string, limitMs: number) => {
+    const dir = mkdtempSync(join(tmpdir(), "cc-slow-"));
+    try {
+      const real = Bun.which(program);
+      writeFileSync(join(dir, program), `#!/bin/sh\nsleep 1\n${program === "git" ? `exec "${real}" "$@"` : 'echo "2.1.355 (Claude Code)"'}\n`, { mode: 0o755 });
+      const r = spawnSync(process.execPath, ["-e", code], {
+        cwd: import.meta.dir, encoding: "utf-8", windowsHide: true,
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CODEX_COLLAB_ANSWER_TIMEOUT_MS: String(limitMs) },
+      });
+      return r.stdout + r.stderr;
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  };
+  const from = (file: string, name: string) => `const { ${name} } = await import(${JSON.stringify(join(import.meta.dir, file))});`;
+
+  test("git: the workspace and the default branch are errors, and right once it answers", () => {
+    const workspace = `${from("config.ts", "resolveWorkspaceDir")} console.log(resolveWorkspaceDir(process.cwd()));`;
+    expect(ask("git", workspace, 100)).toContain("it is not known which workspace this is");
+    expect(ask("git", workspace, 20_000).trim()).toBe(realpathSync(join(import.meta.dir, "..")));
+    const branch = `${from("git.ts", "getDefaultBranch")} console.log(getDefaultBranch(process.cwd()));`;
+    expect(ask("git", branch, 100)).toContain("name the branch to review against with --base");
+  }, 30_000);
+
+  test("claude: messaging says it did not answer, and not that it is missing", () => {
+    const messaging = `${from("peer.ts", "messagingSupported")} console.log(JSON.stringify(messagingSupported()));`;
+    expect(ask("claude", messaging, 100)).toContain("Claude Code did not answer 'claude --version' within 0.1 s");
+    expect(ask("claude", messaging, 20_000).trim()).toBe('{"ok":true,"reason":""}');
+  }, 30_000);
 });

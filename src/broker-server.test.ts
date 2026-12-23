@@ -2689,12 +2689,12 @@ setInterval(() => {}, 1000);
       // Don't send any requests — just wait for the broker to exit
       const exitCode = await Promise.race([
         proc.exited,
-        new Promise<number>((r) => setTimeout(() => r(-999), 5000)),
+        new Promise<number>((r) => setTimeout(() => r(-999), 20_000)),
       ]);
 
       // Should exit with code 0 (idle timeout)
       expect(exitCode).toBe(0);
-    }, 10_000);
+    }, 40_000);
 
     test("activity resets the idle timer", async () => {
 
@@ -2724,10 +2724,10 @@ setInterval(() => {}, 1000);
       // Now wait for idle timeout after closing
       const exitCode = await Promise.race([
         proc.exited,
-        new Promise<number>((r) => setTimeout(() => r(-999), 5000)),
+        new Promise<number>((r) => setTimeout(() => r(-999), 20_000)),
       ]);
       expect(exitCode).toBe(0);
-    }, 15_000);
+    }, 40_000);
 
     test("active stream prevents idle shutdown", async () => {
       const sockPath = testSocketPath(tempDir);

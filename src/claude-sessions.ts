@@ -196,13 +196,20 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
   } catch {
     return [];
   }
+  // Another session's folder where git hangs (a share that is gone, say) is
+  // not this workspace, and does not keep the others from being listed.
+  const unanswered = new Set<string>();
+  const workspaceOf = (cwd: string): string | null => {
+    if (unanswered.has(cwd)) return null;
+    try { return resolveWorkspaceDir(cwd); } catch { unanswered.add(cwd); return null; }
+  };
   const ours = opts.all ? null : resolveWorkspaceDir(opts.cwd);
   const callers = ours ?? resolveWorkspaceDir(opts.cwd);
   // Each workspace's records, read once.
   const records = new Map<string, SpawnedSession[]>();
   const spawnedFor = (cwd: string): SpawnedSession[] => {
     if (!opts.stateDir) return [];
-    const stateDir = opts.all && cwd && existsSync(cwd) && resolveWorkspaceDir(cwd) !== callers
+    const stateDir = opts.all && cwd && existsSync(cwd) && workspaceOf(cwd) !== callers
       ? (opts.stateDirOf ?? resolveStateDir)(cwd)
       : opts.stateDir;
     let list = records.get(stateDir);
@@ -228,7 +235,7 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
     if (ours !== null) {
       // A cwd that no longer exists cannot be in this workspace.
       if (!cwd || !existsSync(cwd)) continue;
-      if (resolveWorkspaceDir(cwd) !== ours) continue;
+      if (workspaceOf(cwd) !== ours) continue;
     }
     const identity = procIdentity(entry, probes);
     const liveness = process.platform === "win32" && identity === "unverifiable"
