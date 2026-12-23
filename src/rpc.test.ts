@@ -156,12 +156,14 @@ describe("a line over the limit", () => {
     });
   }
 
-  for (const [how, split] of [["in chunks", inChunks], ["in one piece", (text: string) => [text]]] as const) {
+  // The limit is passed well before the last chunk, and the id is cut in two.
+  const idSplit = (text: string) => [...inChunks(text.slice(0, -5)), text.slice(-5)];
+  for (const [how, split] of [["in chunks", idSplit], ["in one piece", (text: string) => [text]]] as const) {
     test(`an error, whose id Codex puts last, fails its own request, ${how}`, async () => {
       const { ep, closed } = endpoint();
       const large = ep.request("thread/read").catch((e: Error) => e.message);
       const other = ep.request("thread/list");
-      for (const chunk of split(JSON.stringify({ error: { code: -32000, message: big, data: { id: 2 } }, id: 1 }) + "\n")) ep.feed(chunk);
+      for (const chunk of split(JSON.stringify({ error: { code: -32000, message: big + "A".repeat(200_000), data: { id: 2 } }, id: 1 }) + "\n")) ep.feed(chunk);
       ep.feed(JSON.stringify({ id: 2, result: "listed" }) + "\n");
       expect(await large).toBe("The reply to thread/read is larger than 10 MiB");
       expect(await other).toBe("listed");

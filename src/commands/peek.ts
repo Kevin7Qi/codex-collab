@@ -64,33 +64,32 @@ function withoutImageData(item: ThreadItem): ThreadItem {
   return rest as ThreadItem;
 }
 
+interface Peek {
+  selection: PeekSelection;
+  /** Whether the latest turn of those shown is still running. */
+  running: boolean;
+}
+
 /** What `selectPeekItems` picks from the whole thread, from a listing of its
  *  items, newest first. The whole thread can be larger than a reply may be:
  *  its generated images are in it. A Codex that can leave images out does
  *  (`deferImages`, 0.180); for one that ignores that, a page too large is
  *  asked for again in smaller pieces. */
-async function listPeekItems(request: Request, threadId: string, limit: number, full: boolean): Promise<PeekSelection> {
-  const latestTurn = async () =>
-    (await request("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded" }) as { data: Turn[] }).data[0];
-  let latest = await latestTurn();
-  for (let attempt = 1; ; attempt++) {
-    const selection = await listItems(request, threadId, latest, limit, full);
-    // A turn begun meanwhile is in the listing, its prompt after the previous
-    // turn's reply: listed again, with that turn as the latest.
-    const now = await latestTurn();
-    if (now?.id === latest?.id || attempt === 3) return selection;
-    latest = now;
-  }
-}
-
-async function listItems(request: Request, threadId: string, latest: Turn | undefined, limit: number, full: boolean): Promise<PeekSelection> {
+async function listPeekItems(request: Request, threadId: string, limit: number, full: boolean): Promise<Peek> {
+  const latestTurns = async (limit: number) =>
+    (await request("thread/turns/list", { threadId, limit, itemsView: "notLoaded" }) as { data: Turn[] }).data;
+  const [latest] = await latestTurns(1);
   const items: ThreadItem[] = [];
   let totalItems = 0;
-  if (!latest) return { items, totalItems, truncated: false };
+  if (!latest) return { selection: { items, totalItems, truncated: false }, running: false };
   const scope = latest.status === "completed" ? {} : { turnId: latest.id };
+  // The thread is shown as it was with `latest`. A turn begun since then is in
+  // the first page or not at all, and its prompt would read as following
+  // `latest`'s reply.
+  let begunSince: Set<string> | undefined;
   let size = PAGE_SIZE;
   for (let cursor: string | null = null; ;) {
-    let page: { data: Array<{ item: ThreadItem }>; nextCursor?: string | null };
+    let page: { data: Array<{ turnId: string; item: ThreadItem }>; nextCursor?: string | null };
     try {
       page = await request("thread/items/list", { threadId, ...scope, cursor, limit: size, sortDirection: "desc", deferImages: true }) as typeof page;
     } catch (e) {
@@ -98,8 +97,12 @@ async function listItems(request: Request, threadId: string, latest: Turn | unde
       size = Math.max(1, Math.floor(size / 4));
       continue;
     }
-    for (const { item } of page.data) {
-      if (!full && !MESSAGE_TYPES.has(item.type)) continue;
+    if (!begunSince) {
+      const ids = (await latestTurns(PAGE_SIZE)).map((t) => t.id);
+      begunSince = new Set(ids.slice(0, Math.max(0, ids.indexOf(latest.id))));
+    }
+    for (const { turnId, item } of page.data) {
+      if (begunSince.has(turnId) || (!full && !MESSAGE_TYPES.has(item.type))) continue;
       totalItems++;
       if (items.length < limit) items.push(withoutImageData(item));
     }
@@ -107,21 +110,22 @@ async function listItems(request: Request, threadId: string, latest: Turn | unde
     cursor = page.nextCursor;
     size = Math.min(PAGE_SIZE, size * 2);
   }
-  return { items: items.reverse(), totalItems, truncated: items.length < totalItems };
+  return { selection: { items: items.reverse(), totalItems, truncated: items.length < totalItems }, running: latest.status === "inProgress" };
 }
 
 /** The thread, without its turns, and the items to show of it. A Codex that
  *  cannot list items is asked for the whole thread. */
-export async function readPeek(request: Request, threadId: string, limit: number, full: boolean): Promise<{ thread: Thread; selection: PeekSelection }> {
+export async function readPeek(request: Request, threadId: string, limit: number, full: boolean): Promise<Peek & { thread: Thread }> {
   const { thread } = await request("thread/read", { threadId, includeTurns: false }) as { thread: Thread };
   try {
-    return { thread, selection: await listPeekItems(request, threadId, limit, full) };
+    return { thread, ...await listPeekItems(request, threadId, limit, full) };
   } catch (e) {
     // One item over the limit: the whole thread is over it too.
     if (isOversizedReply(e)) throw e;
     const whole = await request("thread/read", { threadId, includeTurns: true }) as { thread: Thread };
-    const selection = selectPeekItems(whole.thread.turns ?? [], limit, full);
-    return { thread, selection: { ...selection, items: selection.items.map(withoutImageData) } };
+    const turns = whole.thread.turns ?? [];
+    const selection = selectPeekItems(turns, limit, full);
+    return { thread, selection: { ...selection, items: selection.items.map(withoutImageData) }, running: turns.at(-1)?.status === "inProgress" };
   }
 }
 
@@ -248,8 +252,9 @@ export async function handlePeek(args: string[]): Promise<void> {
   // so withClient's finally can close the broker socket cleanly.
   let thread: Thread;
   let selection: PeekSelection;
+  let running: boolean;
   try {
-    ({ thread, selection } = await withClient(
+    ({ thread, selection, running } = await withClient(
       (client) => readPeek((m, p) => client.request(m, p), threadId, limit, options.full), options.dir));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -283,7 +288,7 @@ export async function handlePeek(args: string[]): Promise<void> {
 
   // Note in-progress threads where the last item is a user prompt with no agent reply yet.
   const lastItem = selection.items[selection.items.length - 1];
-  if (thread.status?.type === "active" && lastItem?.type === "userMessage") {
+  if (running && thread.status?.type === "active" && lastItem?.type === "userMessage") {
     console.log("");
     console.log("(thread is currently active — no agent reply yet for the last user message)");
   }

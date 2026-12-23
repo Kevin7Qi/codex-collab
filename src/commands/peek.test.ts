@@ -252,14 +252,14 @@ describe("readPeek", () => {
       } else if (opts.lists === false) {
         throw new Error(`JSON-RPC error -32600: Invalid request: unknown variant \`${method}\``);
       } else if (method === "thread/turns/list") {
-        result = { data: turns.slice(-1).map((t) => ({ ...t, items: [] })) };
+        result = { data: turns.slice(-params.limit).reverse().map((t) => ({ ...t, items: [] })) };
         opts.onListed?.();
       } else {
         const all = turns.filter((t) => !params.turnId || t.id === params.turnId).flatMap((t) => t.items).reverse();
         const from = Number(params.cursor ?? 0);
         items = all.slice(from, from + params.limit);
         if (opts.defers && params.deferImages) items = items.map((i) => { const { result: _r, ...rest } = i as any; return { ...rest, ...(_r ? { imageRef: { itemId: i.id } } : {}) }; });
-        result = { data: items.map((item) => ({ item })), nextCursor: from + params.limit < all.length ? String(from + params.limit) : null };
+        result = { data: items.map((item) => ({ turnId: turns.find((t) => t.items.some((i) => i.id === item.id))!.id, item })), nextCursor: from + params.limit < all.length ? String(from + params.limit) : null };
       }
       if (items.reduce((sum, i) => sum + image64(i), 0) > 10 * MB) throw new Error(`JSON-RPC error -32000: The reply to ${method} is larger than 10 MiB`);
       return result;
@@ -288,16 +288,30 @@ describe("readPeek", () => {
   test("a latest turn still running is all that is shown, and asked for", async () => {
     const running = [turns[0], { ...turn([userItem("q3", "u3")], "inProgress"), id: "t3" }];
     const { request, asked } = codex(running);
-    const { selection } = await readPeek(request, "thr-1", 2, false);
+    const { selection, running: isRunning } = await readPeek(request, "thr-1", 2, false);
     expect(ids(selection.items)).toEqual(["u3"]);
+    expect(isRunning).toBe(true);
     expect(asked.find((a) => a.method === "thread/items/list")?.turnId).toBe("t3");
   });
 
-  test("a turn that starts while the items are listed is not shown as following the last reply", async () => {
+  test("turns that start while the items are listed are left out: the thread is shown as it was when asked", async () => {
+    // One at every look, however often it looks: finished ones, then one at work.
     const live = [turns[0]];
-    let looks = 0;
-    const { request } = codex(live, { onListed: () => { if (++looks === 1) live.push({ ...turn([userItem("q3", "u3")], "inProgress"), id: "t3" }); } });
-    expect(ids((await readPeek(request, "thr-1", 2, false)).selection.items)).toEqual(["u3"]);
+    let n = 0;
+    const { request } = codex(live, { onListed: () => {
+      n++;
+      live.push(n < 3 ? { ...turn([userItem("q", `u-new${n}`), agentItem("a", `a-new${n}`)]), id: `new${n}` } : { ...turn([userItem("q", `u-new${n}`)], "inProgress"), id: `new${n}` });
+    } });
+    const { selection, running } = await readPeek(request, "thr-1", 2, false);
+    expect(ids(selection.items)).toEqual(["u1", "a1"]);
+    expect([selection.totalItems, running]).toEqual([2, false]);
+  });
+
+  test("a turn that was interrupted before its reply is not said to be running, though the next one is", async () => {
+    const live = [turns[0], { ...turn([userItem("q3", "u3")], "interrupted"), id: "t3" }];
+    const { request } = codex(live, { onListed: () => { live.push({ ...turn([userItem("q4", "u4")], "inProgress"), id: "t4" }); } });
+    const { selection, running } = await readPeek(request, "thr-1", 2, false);
+    expect([ids(selection.items), running]).toEqual([["u3"], false]);
   });
 
   test("a Codex that cannot list items is asked for the whole thread; an empty one shows nothing", async () => {
