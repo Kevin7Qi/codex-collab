@@ -314,7 +314,7 @@ codex-collab peer up      # 启动 broker 并注册 Codex；单独执行 `peer` 
 
 在 Codex 会话中，`codex-collab send <name> "message"` 将消息作为一项任务交给工作区内的某个 Claude Code 会话并等待回复（默认 600 秒）。等待时限只约束命令本身：发出后四小时内到达的回复同样会被保存，可用 `task wait` / `task result` 取回（退出码 0 已回复、3 仍在进行、5 停在确认提示、1 不会再有回复：失败、会话已结束或任务过期）。对于由 `send` 启动的会话，它停在你可通过 Remote Control 应答的提示上等待的时间不计入这四小时；你应答之后，它至少还有 `linger` 秒用于回复。无存活会话时 `send` 自动启动后台会话，空闲 60 分钟后停止。每次 `send` 与 `peers stop` 需经审批，`config codex-rule on`（实验性）可免除。安装脚本安装的 `claude-collab` 技能为 Codex 描述了这些命令。
 
-每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on`（需要 `codex-hook`）后，若该线程在 Codex 的共享 app-server 上处于空闲，或是 codex-collab 自己运行过的线程（以一次分离运行恢复），则会为它新开一个轮次送达。
+每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on`（需要 `codex-hook`）后，若该线程在 Codex 的共享 app-server 上处于空闲，或没有任何 app-server 持有它且 codex-collab 最近一次在其上运行的是任务（审查不算，此时以一次分离运行恢复），则会为它新开一个轮次送达。
 
 | 命令 | 说明 |
 |------|------|
@@ -373,7 +373,7 @@ Codex 可通过 `send --model <model> --effort <level>` 逐条消息指定模型
 
 `codex-hook`（`on` / `off`，默认 `off`）在 Codex 的 `~/.codex/hooks.json`（或 `$CODEX_HOME/hooks.json`）中、你自己的 hooks 之后添加三个 hook；`off` 或 `--unset` 只移除这三个；你的 hooks 保持原有位置，Codex 对它们的信任依赖于此。每次工具调用之后、轮次即将结束时，以及你给线程写消息时，它们把 Claude Code 会话发给该线程、而它尚未看到的消息交给它，每条只交一次；`send`、`task` 或 `messages` 已经打印过的消息视为已看到，开启 hook 时邮箱中已有的消息也是如此。若在轮次结束时交付，该轮次会继续，让 Codex 处理收到的内容。任务未得到回复就结束时，或会话的轮次因错误中止而任务仍未结束时，线程同样会收到通知。这些 hook 运行前，Codex 会先请你确认信任。只要 Codex 在过去一小时内在某个线程中运行过它们，且此后它们在文件中的位置和内容都没有变化，`send` 就会告诉该线程回复会自行送达，Codex 无需再去查看；`health` 会显示 Codex 上次运行它们的时间。一条 hook 容纳不下的长消息会被截断，并附上 `codex-collab messages <id>` 以打印全文。
 
-`codex-wake`（`on` / `off`，默认 `off`）：当某个 Claude Code 会话在 Codex 线程空闲时给它发来消息，codex-collab 会以该消息在线程上新开一个轮次，沿用线程自己的设置。它需要 `codex-hook`，适用于在 Codex 共享 app-server 上处于空闲的线程（通过 SSH 使用的 Codex 应用，或接入 `codex app-server daemon` 的终端 `codex`），以及 codex-collab 自己运行过的线程（以一次分离运行恢复）。在使用本地文件的 Codex 应用中打开的线程无法从外部触达，会在其下一个轮次收到消息。
+`codex-wake`（`on` / `off`，默认 `off`）：当某个 Claude Code 会话在 Codex 线程空闲时给它发来消息，codex-collab 会以该消息在线程上新开一个轮次，沿用线程自己的设置。它需要 `codex-hook`，适用于在 Codex 共享 app-server 上处于空闲的线程（通过 SSH 使用的 Codex 应用，或接入 `codex app-server daemon` 的终端 `codex`），以及没有任何 app-server 持有、且 codex-collab 最近一次在其上运行的是任务（审查不算）的线程（以一次分离运行恢复）。在使用本地文件的 Codex 应用中打开的线程无法从外部触达，会在其下一个轮次收到消息。
 
 `address-idle`（秒数或 `off`；默认 86400，即一天）：Codex 线程的地址在无任何消息经过时——没有发给它的消息、线程没有 `send`、也没有任务在等待回复——保持打开的时长。到时它会像与之交流过的 Claude Code 会话都已结束时那样关闭；线程下一次 `send` 会在同一个 socket 上重新打开它。`off` 表示只要这样的会话仍在运行就一直保持。
 
