@@ -87,6 +87,10 @@ function lockAgeMs(lockPath: string): number | null {
 function tryBreakStaleLock(lockPath: string, staleThresholdMs: number): void {
   const age = lockAgeMs(lockPath);
   if (age === null || age < staleThresholdMs) return;
+  breakLock(lockPath);
+}
+
+function breakLock(lockPath: string): void {
   const tombstone = `${lockPath}.stale-${process.pid}-${randomBytes(3).toString("hex")}`;
   try {
     renameSync(lockPath, tombstone);
@@ -106,7 +110,9 @@ function lookAt(lockPath: string): { name: string; age: number; key: string } | 
   try {
     const name = readFileSync(lockPath, "utf-8");
     const { ino, mtimeMs } = statSync(lockPath);
-    return { name, age: Date.now() - mtimeMs, key: `${ino} ${mtimeMs} ${name}` };
+    // A file's time is finer than the clock's: one just written can seem to
+    // be from a moment ahead.
+    return { name, age: Math.max(0, Date.now() - mtimeMs), key: `${ino} ${mtimeMs} ${name}` };
   } catch {
     return null;
   }
@@ -132,7 +138,7 @@ function tryBreakNamedLock(lockPath: string, staleThresholdMs: number, holder: L
     return;
   }
   try {
-    if (lookAt(lockPath)?.key === seen.key) tryBreakStaleLock(lockPath, 0);
+    if (lookAt(lockPath)?.key === seen.key) breakLock(lockPath);
   } finally {
     makeRelease(guard, guardPath)();
   }

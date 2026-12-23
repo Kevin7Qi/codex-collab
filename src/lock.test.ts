@@ -85,6 +85,16 @@ describe("a lock that names its holder", () => {
     }
   });
 
+  test("is taken over however new it is, unless it has to be of an age", () => {
+    const holder = { self: () => "me", gone: () => true };
+    fs.writeFileSync(lockPath, "gone");
+    const ahead = new Date(Date.now() + 5_000);
+    fs.utimesSync(lockPath, ahead, ahead);
+    expect(() => acquireLockSync(lockPath, { ...quick, holder, goneHolderAgeMs: 1000 })).toThrow(LockTimeoutError);
+    acquireLockSync(lockPath, { ...quick, holder })();
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
   test("taken by another process while this one looked is never touched", () => {
     let releaseOther: (() => void) | undefined;
     let taken = 0;
