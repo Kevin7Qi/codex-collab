@@ -1489,6 +1489,42 @@ describe("send", () => {
     expect(r.stdout).not.toContain("not for you");
   });
 
+  // The stand-in for Windows registers its session at once, which leaves no
+  // time to kill `send` in between; the parts are tested in claude-sessions.test.ts.
+  test.skipIf(onWindows)("a send killed while it starts a session leaves neither its lock nor that session behind", async () => {
+    await settleSpawnState();
+    const binDir = join(TEST_HOME, "bin-spawn-killed");
+    const fake = startFake(spawnedSessionName(WS), { reply: () => "ok" });
+    writeFakeClaude(binDir, fake.socketPath);
+    const claude = join(binDir, "claude");
+    writeFileSync(claude, readFileSync(claude, "utf-8").replace("  --bg)\n", "  --bg)\n    trap '' PIPE\n").replace("    sleep 300", "    sleep 1\n    sleep 300"));
+    writeConfig({ linger: 60 });
+    try {
+      const first = runCliLive(["send", "first", "--model", "haiku"], { PATH: fixturePath(binDir) });
+      await waitFor(() => existsSync(join(binDir, "bg.log")), 15_000);
+      first.child.kill("SIGKILL");
+      await first.done;
+      await waitFor(() => registryEntries().some(({ entry }) => entry.name === fake.name), 15_000);
+      expect(spawnedRecords()).toEqual([]);
+      // As old as it has to be for the next `send` to take it over.
+      const root = join(TEST_HOME, ".codex-collab", "workspaces");
+      const locks = readdirSync(root).map((d) => join(root, d, "spawn.lock")).filter((f) => existsSync(f));
+      expect(locks).toHaveLength(1);
+      const old = new Date(Date.now() - 25_000);
+      utimesSync(locks[0], old, old);
+
+      const second = await runCli(["send", "second"], { PATH: fixturePath(binDir) });
+      expect(second.code).toBe(0);
+      expect(second.stdout).toContain(`REPLY FROM ${fake.name}`);
+      expect(readFileSync(join(binDir, "bg.log"), "utf-8")).toBe("bg\n"); // no second session
+      expect(spawnedRecords()).toEqual([expect.objectContaining({ id: "cafe0001", model: "haiku", lingerSec: 60 })]);
+      await waitFor(() => reapersOf("cafe0001").length === 1, 10_000);
+    } finally {
+      removeConfig();
+      killFakeSleepers(binDir);
+    }
+  });
+
   test("a reaper that dies leaves its log, which says how it ended", async () => {
     await settleSpawnState();
     const binDir = join(TEST_HOME, "bin-spawn-reaper-dies");

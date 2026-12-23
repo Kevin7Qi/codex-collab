@@ -16,15 +16,15 @@
 // nothing else of ours has to be running for that to happen.
 
 import { execFileSync, spawn } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { resolveStateDir, resolveWorkspaceDir } from "./config";
 import { outstandingTasksFor } from "./claude-tasks";
 import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
-import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
+import { claudeExecutable, isCodexCollabSocket, procIdentity, processLockHolder, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
 import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
 import { WorkspaceLauncherError } from "./windows-launcher";
 import { replaceFileSync } from "./atomic-replace";
@@ -842,14 +842,108 @@ export interface SpawnClaudeOptions {
   registerTimeoutMs?: number;
 }
 
+/** A session being started, noted before `claude --bg` runs and removed once
+ *  it is recorded and has its reaper, or has failed. A `send` killed in
+ *  between leaves the note, and the session it asked for comes up all the
+ *  same: the note is what says that session is codex-collab's. */
+interface SessionStart {
+  name: string;
+  label?: string;
+  lingerSec: number;
+  model?: string;
+  effort?: string;
+  /** The stopped session it continues. */
+  resume?: SpawnedSession;
+}
+
+interface SessionStartNote extends SessionStart {
+  /** The jobs that ran under this name already: none of them is it. */
+  before: string[];
+  /** The process starting it (see processLockHolder). */
+  holder: string;
+}
+
+/** Well past the time a start can take: one that shows no session by then
+ *  has none to show. */
+const SESSION_START_KEEP_MS = 10 * 60_000;
+
+function sessionStartsDir(stateDir: string): string {
+  return join(stateDir, "starting");
+}
+
+function noteSessionStart(stateDir: string, start: SessionStartNote): () => void {
+  const dir = sessionStartsDir(stateDir);
+  const file = join(dir, `${process.pid}-${randomBytes(4).toString("hex")}.json`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(file, JSON.stringify(start) + "\n", { mode: 0o600 });
+  } catch { /* only a killed `send` needs it */ }
+  return () => { try { unlinkSync(file); } catch { /* never written */ } };
+}
+
+/** Take over the sessions a killed `send` was starting: record each, as that
+ *  `send` would have, and arm its reaper. Until then such a session reads as
+ *  the user's own, and nothing of ours stops it once it is idle. While
+ *  another `send` is starting one, nothing is taken: the session that shows
+ *  up may be that one's. */
+export async function adoptAbandonedSessions(opts: { cwd: string; stateDir: string; startReaper?: (session: SpawnedSession, cwd: string) => void }): Promise<void> {
+  const dir = sessionStartsDir(opts.stateDir);
+  let files: string[];
+  try { files = readdirSync(dir).filter((f) => f.endsWith(".json")); } catch { return; }
+  const starts: Array<{ file: string; start: SessionStartNote }> = [];
+  for (const name of files) {
+    const file = join(dir, name);
+    try {
+      if (Date.now() - statSync(file).mtimeMs > SESSION_START_KEEP_MS) unlinkSync(file);
+      else starts.push({ file, start: JSON.parse(readFileSync(file, "utf-8")) });
+    } catch { /* gone, or being written */ }
+  }
+  if (starts.some(({ start }) => !processLockHolder.gone(start.holder))) return;
+  for (const { file, start } of starts) {
+    const session = (await listClaudeSessions({ cwd: opts.cwd, all: true, name: start.name }))
+      .find((s) => s.kind === "bg" && !!s.jobId && !start.before.includes(s.jobId));
+    if (!session) continue;
+    const known = readSpawnedSessions(opts.stateDir).find((r) => r.id === session.jobId && !r.stoppedAt);
+    // Known, it was recorded, and may have been left without its reaper: a
+    // second one beside the first does no harm.
+    const record = known ?? recordStartedSession(opts.stateDir, session.jobId!, session, start);
+    (opts.startReaper ?? startReaper)(record, opts.cwd);
+    try { unlinkSync(file); } catch { /* taken over by another command as well */ }
+  }
+}
+
+/** Record a session that has come up, as it was started. */
+function recordStartedSession(stateDir: string, id: string, session: ClaudeSession, start: SessionStart): SpawnedSession {
+  // The identity is the registry entry's own, verbatim: the reaper compares
+  // it against later entries, and a start time computed here could be in the
+  // other representation (see procIdentity) — every entry would then read
+  // as someone else's, and the session would be forgotten, never stopped.
+  // A resumed conversation keeps the ids it had, the last twenty of them.
+  const { resume } = start;
+  const previous = resume ? [...(resume.previous ?? []), ...(resume.sessionId ? [resume.sessionId] : [])].filter((x) => x !== session.sessionId).slice(-20) : [];
+  const record: SpawnedSession = { id, pid: session.pid, name: start.name, ...(start.label ? { label: start.label } : {}), startedAt: new Date().toISOString(), lingerSec: start.lingerSec, procStart: session.procStart ?? undefined, sessionId: session.sessionId, ...(previous.length ? { previous } : {}), model: start.model, effort: start.effort };
+  recordSpawnedSession(stateDir, record, { supersedes: resume?.id });
+  return record;
+}
+
 /** Start a background Claude Code session for this workspace, wait for it
  *  to register, record it, and arm its reaper. Rejects with a message fit
  *  for Codex when the session cannot be started or never registers. */
 export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<ClaudeSession> {
-  const wsRoot = resolveWorkspaceDir(opts.cwd);
   const label = opts.resume ? opts.resume.label : opts.label;
-  const name = spawnedSessionName(opts.cwd, label);
-  const lingerSec = opts.lingerSec ?? DEFAULT_SPAWN_LINGER_SEC;
+  const start: SessionStart = { name: spawnedSessionName(opts.cwd, label), label, lingerSec: opts.lingerSec ?? DEFAULT_SPAWN_LINGER_SEC, model: opts.model, effort: opts.effort, resume: opts.resume };
+  const before = (await listClaudeSessions({ cwd: opts.cwd, all: true, name: start.name })).flatMap((s) => s.jobId ?? []);
+  const settled = noteSessionStart(opts.stateDir, { ...start, before, holder: processLockHolder.self() });
+  try {
+    return await startSession(opts, start);
+  } finally {
+    settled();
+  }
+}
+
+async function startSession(opts: SpawnClaudeOptions, start: SessionStart): Promise<ClaudeSession> {
+  const wsRoot = resolveWorkspaceDir(opts.cwd);
+  const { name } = start;
   let skipped: string | undefined;
   const bin = opts.claudeBin ?? claudeExecutable(process.env.PATH, wsRoot, candidate => { skipped ??= candidate; });
   if (!bin) {
@@ -897,7 +991,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
       const carry = await carryCodexTrust(wsRoot);
       if (!carry.carried) throw new WorkspaceNotTrustedError(wsRoot, said, carry.detail);
       process.stderr.write(`[codex] Claude Code had not trusted ${wsRoot}; Codex does, so codex-collab marked it trusted in ${carry.file} (spawn-trust codex).\n`);
-      return spawnClaudeSession({ ...opts, trustCarriedTo: carry.file });
+      return startSession({ ...opts, trustCarriedTo: carry.file }, start);
     }
     // A Claude Code without `--autocompact` refuses the whole command line.
     // Its own window is a worse fit than ours, and no session at all is worse
@@ -908,7 +1002,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
     // echoes it is some other failure.
     if (compaction.length > 0 && /option\W+--autocompact\b/i.test(detail)) {
       process.stderr.write("[codex] This Claude Code does not take --autocompact; starting the session on its own compaction window (`codex-collab config spawn-autocompact auto` settles it).\n");
-      return spawnClaudeSession({ ...opts, autocompact: "auto" });
+      return startSession({ ...opts, autocompact: "auto" }, start);
     }
     throw new Error(`Could not start a Claude Code session: ${detail || "claude --bg failed"}`);
   }
@@ -935,14 +1029,7 @@ export async function spawnClaudeSession(opts: SpawnClaudeOptions): Promise<Clau
     } catch { /* it may never have come up */ }
     throw new Error(`Started Claude Code session ${id} (${name}), but it did not register a messaging socket within ${Math.round((opts.registerTimeoutMs ?? SPAWN_REGISTER_TIMEOUT_MS) / 1000)}s; it was stopped again — \`claude logs ${id}\` shows what it did.`);
   }
-  // The identity is the registry entry's own, verbatim: the reaper compares
-  // it against later entries, and a start time computed here could be in the
-  // other representation (see procIdentity) — every entry would then read
-  // as someone else's, and the session would be forgotten, never stopped.
-  // A resumed conversation keeps the ids it had, the last twenty of them.
-  const previous = opts.resume ? [...(opts.resume.previous ?? []), ...(opts.resume.sessionId ? [opts.resume.sessionId] : [])].filter((x) => x !== session.sessionId).slice(-20) : [];
-  const record: SpawnedSession = { id, pid: session.pid, name, ...(label ? { label } : {}), startedAt: new Date().toISOString(), lingerSec, procStart: session.procStart ?? undefined, sessionId: session.sessionId, ...(previous.length ? { previous } : {}), model: opts.model, effort: opts.effort };
-  recordSpawnedSession(opts.stateDir, record, { supersedes: opts.resume?.id });
+  const record = recordStartedSession(opts.stateDir, id, session, start);
   (opts.startReaper ?? startReaper)(record, opts.cwd);
   return { ...session, spawned: record };
 }

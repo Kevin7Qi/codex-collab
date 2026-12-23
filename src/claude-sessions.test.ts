@@ -5,8 +5,8 @@
 // checks run for real. Nothing here touches the user's registry or starts
 // a real `claude`.
 
-import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { beforeEach, afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { readdirSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -37,6 +37,7 @@ import {
   reaperLog,
   reaperVerdict,
   addressOf,
+  adoptAbandonedSessions,
   holdsConversation,
   recordSpawnedSession,
   resolveSession,
@@ -60,7 +61,7 @@ import {
   WorkspaceNotTrustedError,
   type SpawnedSession,
 } from "./claude-sessions";
-import { buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
+import { processLockHolder, buildRegistryEntry, procIdentity, procStartOf, procStartTicksOf, spawnRegistryHolder } from "./claude-registry";
 import { isHelperAlive, isLinuxZombieStat, readPidFiles, readPidRecords, removeDirWithRetry, terminateChildAndWait, terminatePidRecordsAndWait, waitForPidsExit, type TerminateResult } from "./test-helpers";
 
 const onWindows = process.platform === "win32";
@@ -755,6 +756,70 @@ describe("stopped sessions and resuming", () => {
     expect(readSpawnedSessions(stateDir).map((s) => s.id).sort()).toEqual(["cccc3333", "dddd4444", "eeee5555"]);
   });
 
+  describe("a session whose `send` was killed while it started", () => {
+    const name = spawnedSessionName(wsA, "docs");
+    const gone = JSON.stringify({ pid: Bun.spawnSync([process.execPath, "-e", "0"], { windowsHide: true }).pid });
+    const note = (stateDir: string, file: string, over: Record<string, unknown> = {}) => {
+      mkdirSync(join(stateDir, "starting"), { recursive: true });
+      writeFileSync(join(stateDir, "starting", file), JSON.stringify({ name, label: "docs", lingerSec: 90, model: "haiku", effort: "low", before: [], holder: gone, ...over }));
+    };
+    const live = (over: Record<string, unknown> = {}) => register(`${sleeper.pid}.json`, { name, kind: "bg", jobId: "abcd1234", ...over });
+    const adopt = async (stateDir: string) => {
+      const reaped: SpawnedSession[] = [];
+      await adoptAbandonedSessions({ cwd: wsA, stateDir, startReaper: (s) => reaped.push(s) });
+      return { reaped: reaped.map((r) => r.id), records: readSpawnedSessions(stateDir), notes: readdirSync(join(stateDir, "starting")) };
+    };
+    beforeEach(clearRegistry);
+
+    test("is recorded as it was started, in place of the one it resumed, and gets its reaper", async () => {
+      const stateDir = join(root, "state-adopt");
+      const stopped = rec("aaaa1111", { name, label: "docs", previous: ["sess-older"] });
+      recordSpawnedSession(stateDir, stopped);
+      markSpawnedSessionStopped(stateDir, "aaaa1111");
+      note(stateDir, "1.json", { resume: stopped });
+      // Not up yet: the note waits for it.
+      expect(await adopt(stateDir)).toMatchObject({ reaped: [], notes: ["1.json"] });
+      live();
+      const { reaped, records, notes } = await adopt(stateDir);
+      expect(reaped).toEqual(["abcd1234"]);
+      expect(records).toEqual([expect.objectContaining({ id: "abcd1234", pid: sleeper.pid, name, label: "docs", lingerSec: 90, model: "haiku", effort: "low", previous: ["sess-older", "sess-aaaa1111"] })]);
+      expect(notes).toEqual([]);
+      expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("abcd1234");
+    });
+
+    test("recorded already, still gets a reaper, and keeps its record", async () => {
+      const stateDir = join(root, "state-adopt-known");
+      note(stateDir, "1.json");
+      live();
+      recordSpawnedSession(stateDir, rec("abcd1234", { name, pid: sleeper.pid!, model: "opus" }));
+      expect(await adopt(stateDir)).toMatchObject({ reaped: ["abcd1234"], records: [{ model: "opus" }], notes: [] });
+    });
+
+    test("is not mistaken for another: one that ran before, one in a terminal, or one being started now", async () => {
+      const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+        ["before", { before: ["abcd1234"] }, {}],
+        ["terminal", {}, { kind: "interactive" }],
+        ["starting", {}, {}],
+      ];
+      for (const [what, noted, entry] of cases) {
+        const stateDir = join(root, `state-adopt-not-${what}`);
+        note(stateDir, "1.json", noted);
+        if (what === "starting") note(stateDir, "2.json", { holder: processLockHolder.self() });
+        live(entry);
+        expect(await adopt(stateDir)).toMatchObject({ reaped: [], records: [] });
+      }
+    });
+
+    test("is given up on once no start could take that long", async () => {
+      const stateDir = join(root, "state-adopt-old");
+      note(stateDir, "1.json");
+      const old = new Date(Date.now() - 11 * 60_000);
+      utimesSync(join(stateDir, "starting", "1.json"), old, old);
+      live();
+      expect(await adopt(stateDir)).toEqual({ reaped: [], records: [], notes: [] });
+    });
+  });
+
   test("a stopped record's pid never marks a live session as ours", async () => {
     clearRegistry();
     register(`${sleeper.pid}.json`, { name: "someone-elses" });
@@ -1156,6 +1221,8 @@ describe("spawnClaudeSession", () => {
       .rejects.toThrow(/did not register.*claude logs deadbeef/s);
     // Nothing would ever reap it: it is stopped again right away.
     expect(readFileSync(fake.stopLog, "utf-8")).toBe("stop deadbeef\n");
+    // Settled, if badly: there is nothing for a later command to take over.
+    expect(readdirSync(join(root, "state-spawn-silent", "starting"))).toEqual([]);
   }, FIXTURE_TEST_TIMEOUT_MS);
 
   test("the entry waited for is the new job's own session, whatever else wears its name", async () => {

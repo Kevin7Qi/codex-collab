@@ -40,6 +40,7 @@ import {
   isSpawnEffortSetting,
   jobHasWorkInFlight,
   LABEL_RULE,
+  adoptAbandonedSessions,
   listClaudeSessions,
   markSpawnedSessionStopped,
   resolveSession,
@@ -449,6 +450,7 @@ export async function handleSend(args: string[]): Promise<void> {
     die(`Invalid effort for a Claude Code session: ${askedEffort}\nValid: ${CLAUDE_EFFORTS.join(", ")} (\`codex-collab models --claude\` lists the models)`);
   }
 
+  await adoptAbandonedSessions({ cwd, stateDir });
   const sessions = await listClaudeSessions({ cwd, stateDir });
   let targetName: string | null;
   let message: string;
@@ -601,7 +603,8 @@ export async function handleSend(args: string[]): Promise<void> {
       // A `send` killed while it started a session leaves the lock, and its
       // `claude --bg` running: the session that gives is live a few seconds
       // later. The lock is taken over once it has had the time, so that the
-      // look at the live sessions below finds it, and no second is started.
+      // look at the live sessions below finds it (adoptAbandonedSessions
+      // makes it ours), and no second is started.
       held = await acquireLockAsync(join(stateDir, "spawn.lock"), {
         maxAttempts: 2000, staleThresholdMs: 120_000, holder: processLockHolder, goneHolderAgeMs: 20_000,
       });
@@ -641,6 +644,7 @@ export async function handleSend(args: string[]): Promise<void> {
     // first's session live and uses it.
     await takeLock();
     try {
+      await adoptAbandonedSessions({ cwd, stateDir });
       const again = await listClaudeSessions({ cwd, stateDir });
       // `--new` cannot start a second session under one name — live before
       // this `send`, or started by another while it waited.
