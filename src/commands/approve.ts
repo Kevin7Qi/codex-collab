@@ -156,7 +156,7 @@ async function handleGuardianOverride(
   await withClient(async (client) => {
     // The RPC needs the thread loaded in the app-server; a minimal resume
     // loads it without starting a turn or changing settings.
-    await client.request("thread/resume", { threadId, persistExtendedHistory: false });
+    await client.request("thread/resume", { threadId, persistExtendedHistory: false, excludeTurns: true });
     await client.request("thread/approveGuardianDeniedAction", { threadId, event });
   }, threadCwd);
 

@@ -4,7 +4,7 @@ import { spawn as childSpawn, spawnSync } from "node:child_process";
 import { openSync, closeSync, readFileSync } from "fs";
 import { join, resolve } from "path";
 import { updateThreadStatus, generateRunId, loadRun, updateRun, runLogRelPath } from "../threads";
-import { ThreadBusyError, runTurnWithGoalFollow } from "../turns";
+import { ThreadBusyError, runningTurnId, runTurnWithGoalFollow } from "../turns";
 import { goalNeedsAttention, setThreadGoal, readThreadGoal, pauseThreadGoal, isGoalFeatureUnavailable, GOAL_COLLAB_ASK_NOTE } from "../goals";
 import type { RunGoalState, ThreadGoal } from "../types";
 import { config, loadTemplateWithMeta, interpolateTemplate, type SandboxMode } from "../config";
@@ -321,8 +321,7 @@ export async function handleRun(args: string[]): Promise<void> {
       // the goal set on their work. Refuse up front; thrown here, the run
       // record is finalized as failed like any other launch failure.
       if (options.goal !== null && options.resumeId && client.server.kind === "shared") {
-        const read = await client.request<{ thread?: { turns?: Array<{ status?: unknown }> } }>("thread/read", { threadId, includeTurns: true }).catch(() => null);
-        if (read?.thread?.turns?.some((t) => t.status === "inProgress")) {
+        if (await runningTurnId((m, p) => client.request(m, p), threadId).catch(() => null)) {
           throw new ThreadBusyError("Cannot set a goal on this thread: another client of the shared app-server is running a turn on it. Wait for that turn to finish, or drop --goal to add to it.");
         }
       }

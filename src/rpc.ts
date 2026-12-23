@@ -19,7 +19,18 @@ import type {
 } from "./types";
 import { RpcError } from "./types";
 
+/** The longest line an endpoint reads. */
 export const MAX_BUFFER_SIZE = 10 * 1024 * 1024;
+const LIMIT = `${MAX_BUFFER_SIZE / (1024 * 1024)} MiB`;
+const TOO_LARGE = `is larger than ${LIMIT}`;
+/** How much of the end of a dropped line is kept: enough for its id. */
+const TAIL_LENGTH = 256;
+
+/** Whether a request failed because its reply was over MAX_BUFFER_SIZE, here
+ *  or, as the broker passes it on, there: asking for less may work. */
+export function isOversizedReply(e: unknown): boolean {
+  return e instanceof Error && e.message.includes(TOO_LARGE);
+}
 
 /** Format a JSON-RPC-style notification (no id, no response). Returns newline-terminated JSON.
  *  Note: Codex app server protocol omits the standard `jsonrpc: "2.0"` field. */
@@ -109,6 +120,7 @@ export function isNotification(msg: JsonRpcMessage): msg is JsonRpcNotification 
 
 /** Pending request tracker. */
 export interface PendingRequest {
+  method: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -144,9 +156,9 @@ export interface RpcEndpointOptions {
    *  socket destroyed), or null while healthy. Consulted before each request
    *  and when deciding whether a write failure is worth logging. */
   downReason: () => string | null;
-  /** Rejection reason when the receive buffer exceeds MAX_BUFFER_SIZE. */
+  /** Rejection reason when a line over MAX_BUFFER_SIZE ends the connection. */
   overflowReason: string;
-  /** Transport teardown after a buffer overflow (pending already rejected). */
+  /** Transport teardown after such a line (pending already rejected). */
   onOverflow: () => void;
   /** Prefix for the rejection reason when a transport write throws. */
   writeFailedPrefix: string;
@@ -215,7 +227,9 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
   let closed = false;
   let failReason: string | null = null;
   let nextId = 1;
-  let buffer = "";
+  /** The line still arriving, in the pieces it came in. */
+  let partial: string[] = [];
+  let partialLength = 0;
 
   function write(data: string): void {
     if (closed) return;
@@ -345,26 +359,112 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
   }
 
   let overflowed = false;
+  /** A line over MAX_BUFFER_SIZE, being dropped: what it is, as far as its
+   *  start tells, and the end of what came of it so far. */
+  let dropping: { kind: "settled" | "reply" | "notification"; method?: string; tail: string } | null = null;
+
+  /** Give up on a line over MAX_BUFFER_SIZE. A thread's history carries the
+   *  images generated in it, so a reply can be any size, and the connection
+   *  may be serving other threads: a reply fails the request it answers, a
+   *  notification is dropped, and the connection goes on. Anything else ends
+   *  the connection — a server request left unanswered would hang its turn.
+   *  The id that tells them apart comes first or last (Codex puts it last in
+   *  an error), so what the start leaves open, `endDropping` decides.
+   *  Returns whether the connection goes on. */
+  function startDropping(text: string): boolean {
+    const head = text.slice(0, 1024);
+    const tail = text.slice(-TAIL_LENGTH);
+    const id = /^\s*\{"id":(\d+|"[^"\\]*"),"(?:result|error)":/.exec(head)?.[1];
+    if (id !== undefined) {
+      failOversized(JSON.parse(id) as RequestId);
+      dropping = { kind: "settled", tail };
+      return true;
+    }
+    if (/^\s*\{"(?:result|error)":/.test(head)) {
+      dropping = { kind: "reply", tail };
+      return true;
+    }
+    const method = /^\s*\{"method":"([^"\\]*)","params":/.exec(head)?.[1];
+    if (method !== undefined) {
+      dropping = { kind: "notification", method, tail };
+      return true;
+    }
+    return giveUp();
+  }
+
+  /** The line being dropped has ended. Returns whether the connection goes on. */
+  function endDropping(): boolean {
+    const { kind, method, tail } = dropping!;
+    dropping = null;
+    if (kind === "settled") return true;
+    // One closing brace: the message's own. An id inside its params has more.
+    const id = /,"id":(\d+|"[^"\\]*")\}\s*$/.exec(tail)?.[1];
+    if (kind === "reply" && id !== undefined) {
+      failOversized(JSON.parse(id) as RequestId);
+      return true;
+    }
+    if (kind === "notification" && id === undefined) {
+      console.error(`[${label}] Warning: dropped a ${method} notification over ${LIMIT}`);
+      return true;
+    }
+    return giveUp();
+  }
+
+  function failOversized(id: RequestId): void {
+    const entry = pending.get(id);
+    console.error(`[${label}] Warning: dropped a reply over ${LIMIT} (${entry?.method ?? `request ${id}`})`);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pending.delete(id);
+    entry.reject(new Error(`The reply to ${entry.method} ${TOO_LARGE}`));
+  }
+
+  function giveUp(): false {
+    overflowed = true;
+    console.error(`[${label}] ${opts.overflowReason}`);
+    fail(opts.overflowReason);
+    opts.onOverflow();
+    return false;
+  }
 
   function feed(chunk: string): void {
     if (overflowed) return;
-    buffer += chunk;
-    if (buffer.length > MAX_BUFFER_SIZE) {
-      overflowed = true;
-      buffer = "";
-      console.error(`[${label}] ${opts.overflowReason}`);
-      fail(opts.overflowReason);
-      opts.onOverflow();
-      return;
-    }
-    let newlineIdx: number;
-    while ((newlineIdx = buffer.indexOf("\n")) !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
-      buffer = buffer.slice(newlineIdx + 1);
-      if (!line) continue;
-      const msg = parseMessage(line);
+    // Only the new chunk is searched, and a line is joined once, when it is
+    // whole: a large reply comes in thousands of pieces, and going over all
+    // of it again for each would hold up everything else here for seconds.
+    let start = 0;
+    for (let end: number; (end = chunk.indexOf("\n", start)) !== -1; start = end + 1) {
+      const piece = chunk.slice(start, end);
+      if (dropping) {
+        dropping.tail = (dropping.tail + piece).slice(-TAIL_LENGTH);
+        if (!endDropping()) return;
+        continue;
+      }
+      const line = takeLine(piece);
+      if (line.length > MAX_BUFFER_SIZE) {
+        if (!startDropping(line) || !endDropping()) return;
+        continue;
+      }
+      const msg = line.trim() ? parseMessage(line.trim()) : null;
       if (msg) dispatch(msg);
     }
+    if (start === chunk.length) return;
+    const rest = chunk.slice(start);
+    if (dropping) {
+      dropping.tail = (dropping.tail + rest).slice(-TAIL_LENGTH);
+      return;
+    }
+    partial.push(rest);
+    partialLength += rest.length;
+    if (partialLength > MAX_BUFFER_SIZE) startDropping(takeLine(""));
+  }
+
+  /** The line begun in earlier chunks, completed with `rest`. */
+  function takeLine(rest: string): string {
+    const line = partial.length > 0 ? partial.join("") + rest : rest;
+    partial = [];
+    partialLength = 0;
+    return line;
   }
 
   function request<T = unknown>(method: string, params?: unknown): Promise<T> {
@@ -383,7 +483,7 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
         reject(new Error(`Request ${method} (id=${id}) timed out after ${requestTimeout}ms`));
       }, requestTimeout);
 
-      pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      pending.set(id, { method, resolve: resolve as (value: unknown) => void, reject, timer });
       write(line);
     });
   }

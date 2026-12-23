@@ -17,6 +17,7 @@ import { resolveWorkspaceDir, resolveMailboxDir } from "../config";
 import { sweepQuestions } from "../questions";
 import { TASK_KEEP_MS, sweepTasks } from "../claude-tasks";
 import { sweepChannels } from "../claude-channel";
+import { interruptRunningTurn } from "../turns";
 import type { AppServerClient } from "../client";
 import type { Thread, RunRecord } from "../types";
 import {
@@ -491,25 +492,7 @@ export async function handleDelete(args: string[]): Promise<void> {
       // Interrupt active turn before archiving (only if running)
       if (localStatus === "running") {
         try {
-          const { thread } = await client.request<{
-            thread: {
-              id: string;
-              status: { type: string };
-              turns: Array<{ id: string; status: string }>;
-            };
-          }>("thread/read", { threadId, includeTurns: true });
-
-          if (thread.status.type === "active") {
-            const activeTurn = thread.turns?.find(
-              (t) => t.status === "inProgress",
-            );
-            if (activeTurn) {
-              await client.request("turn/interrupt", {
-                threadId,
-                turnId: activeTurn.id,
-              });
-            }
-          }
+          await interruptRunningTurn((m, p) => client.request(m, p), threadId);
         } catch (e) {
           if (e instanceof Error && !e.message.includes("not found") && !e.message.includes("archived")) {
             console.error(`[codex] Warning: could not read/interrupt thread during delete: ${e.message}`);

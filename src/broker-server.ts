@@ -28,7 +28,7 @@ import { terminateProcessTree, waitForProcessTreeExit } from "./process";
 import { parseEndpoint, BROKER_BUSY_RPC_CODE } from "./broker";
 import { RpcError } from "./types";
 import { config, resolveStateDir, sandboxModeOf } from "./config";
-import { inputTexts, readThreadFacts } from "./turns";
+import { inputTexts, readThreadFacts, runningTurnId } from "./turns";
 import { adoptionFor, createPeer, type InternalOwner, type Peer } from "./peer";
 
 // ─── Constants ──────────────────────────────────────────────────────────────
@@ -333,7 +333,7 @@ async function main() {
    *  it, null when idle, unreadable, or not a shared server at all. */
   async function activeTurnOf(threadId: string): Promise<string | null> {
     if (appClient.server.kind !== "shared") return null;
-    return (await readThreadFacts((m, p) => appClient.request(m, p), threadId, [])).active;
+    return runningTurnId((m, p) => appClient.request(m, p), threadId).catch(() => null);
   }
 
   interface Verdict {
@@ -695,7 +695,7 @@ async function main() {
         return (async () => {
           let mode: ReturnType<typeof sandboxModeOf>;
           try {
-            const resumed = await appClient.request<{ sandbox?: unknown }>("thread/resume", { threadId });
+            const resumed = await appClient.request<{ sandbox?: unknown }>("thread/resume", { threadId, excludeTurns: true });
             subscribedThreads.add(threadId); // a resume subscribes, like every other
             mode = sandboxModeOf(resumed?.sandbox);
           } catch { /* unverifiable: refused below */ }
@@ -850,7 +850,9 @@ async function main() {
     if (opts.onlyIfLoaded && !loaded) return null;
     const result = await appClient.request<Record<string, unknown>>(
       "thread/resume",
-      loaded ? { threadId } : { threadId, ...resumeParams },
+      // Without the turns: nothing here reads them, and with generated
+      // images in them the answer can be larger than a reply may be.
+      { threadId, ...(loaded ? {} : resumeParams), excludeTurns: true },
     );
     subscribedThreads.add(threadId);
     return result;

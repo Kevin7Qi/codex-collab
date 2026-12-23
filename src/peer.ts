@@ -1540,6 +1540,7 @@ export function createPeer(host: PeerHost): Peer {
       await host.request("thread/resume", {
         threadId: conv.threadId,
         developerInstructions: PEER_RESUME_INSTRUCTIONS,
+        excludeTurns: true,
       });
       return false; // same thread, history intact
     } catch (e) {
@@ -1949,7 +1950,7 @@ export function createPeer(host: PeerHost): Peer {
 
   async function currentSandbox(threadId: string): Promise<SandboxMode | null> {
     try {
-      const result = await host.request("thread/resume", { threadId }) as { sandbox?: unknown };
+      const result = await host.request("thread/resume", { threadId, excludeTurns: true }) as { sandbox?: unknown };
       return sandboxModeOf(result.sandbox) ?? null;
     } catch {
       return null;
