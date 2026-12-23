@@ -75,7 +75,7 @@ import { wakeThread } from "../codex-wake";
 import { WorkspaceLauncherError } from "../windows-launcher";
 import { isThreadId, messageIdsSince, openChannel, wakeThroughHost, watchInbox, writeNotice, type ChannelMessage, type Contact } from "../claude-channel";
 import { MAX_TIMEOUT_SECONDS, die, loadUserConfig, parseOptions, type UserConfig, resumeWindowSec } from "./shared";
-import { buildRegistryEntry, ownPidDomain, procIdentity, procStartOf, procStartTicksOf, registryProcStart, sessionsDir, sniffRegistryVersion, workspaceSuffix } from "../claude-registry";
+import { processLockHolder, buildRegistryEntry, ownPidDomain, procIdentity, procStartOf, procStartTicksOf, registryProcStart, sessionsDir, sniffRegistryVersion, workspaceSuffix } from "../claude-registry";
 import { buildEnvelope, parseEnvelope } from "../claude-envelope";
 import { isCollabPipe, localAddress, privateSocketUmask } from "../local-ipc";
 import { matchesPeerAuth, newPeerToken, peerAuthFrame, entryProcStart, removePeerEntry, writePeerEntry } from "../claude-registry";
@@ -598,7 +598,13 @@ export async function handleSend(args: string[]): Promise<void> {
       die(`Could not create ${stateDir}: ${e instanceof Error ? e.message : String(e)}${sandboxHint()}`);
     }
     try {
-      held = await acquireLockAsync(join(stateDir, "spawn.lock"), { maxAttempts: 2000, staleThresholdMs: 120_000 });
+      // A `send` killed while it started a session leaves the lock, and its
+      // `claude --bg` running: the session that gives is live a few seconds
+      // later. The lock is taken over once it has had the time, so that the
+      // look at the live sessions below finds it, and no second is started.
+      held = await acquireLockAsync(join(stateDir, "spawn.lock"), {
+        maxAttempts: 2000, staleThresholdMs: 120_000, holder: processLockHolder, goneHolderAgeMs: 20_000,
+      });
     } catch {
       die("Another `codex-collab send` is still starting a Claude Code session for this workspace — retry in a moment.");
     }
