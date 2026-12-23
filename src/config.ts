@@ -193,27 +193,31 @@ export function validateId(id: string): string {
 // a single command resolves it several times (resolveStateDir, workspaceDirName,
 // and the migration cwd-scope filter all call this on every invocation). Cache
 // by cwd so the `git` subprocess spawns at most once per cwd instead of 2-3×.
-const workspaceDirCache = new Map<string, string>();
+const workspaceDirCache = new Map<string, string | Error>();
 
 /**
  * Find workspace root by running `git rev-parse --show-toplevel`.
  * If not in a git repo, returns the resolved (realpath) cwd. Throws when git
  * gives no answer in time.
- * Memoized per cwd — the result is stable within a process.
+ * Memoized per cwd — the result is stable within a process, and a git that
+ * hangs is waited for once.
  */
-export function resolveWorkspaceDir(cwd: string): string {
+export function resolveWorkspaceDir(cwd: string, timeoutMs = ANSWER_TIMEOUT_MS): string {
   const cached = workspaceDirCache.get(cwd);
+  if (cached instanceof Error) throw cached;
   if (cached !== undefined) return cached;
   const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd,
     encoding: "utf-8",
-    timeout: ANSWER_TIMEOUT_MS,
+    timeout: timeoutMs,
     windowsHide: true,
   });
   if (ranOutOfTime(result.error)) {
     // The folder itself would be a guess, and in a repository's subfolder a
     // wrong one: another workspace, without its threads and sessions.
-    throw new Error(`git did not answer within ${ANSWER_TIMEOUT_MS / 1000} s in ${cwd}, so it is not known which workspace this is. Try again; if it keeps happening, see what holds up 'git rev-parse --show-toplevel' there.`);
+    const error = new Error(`git did not answer within ${timeoutMs / 1000} s in ${cwd}, so it is not known which workspace this is. Try again; if it keeps happening, see what holds up 'git rev-parse --show-toplevel' there.`);
+    workspaceDirCache.set(cwd, error);
+    throw error;
   }
   let wsRoot: string;
   if (result.status === 0 && result.stdout) {

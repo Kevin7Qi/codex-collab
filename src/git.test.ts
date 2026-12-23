@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { buildRegistryEntry, registryProcStart } from "./claude-registry";
+import { config } from "./config";
 import { getDefaultBranch } from "./git";
+import { ASIDE_TIMEOUT_MS } from "./process";
 
 describe("getDefaultBranch", () => {
   test("returns 'main' for this repo", () => {
@@ -67,13 +69,13 @@ describe.skipIf(process.platform === "win32")("a program slower than its limit",
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-slow-")));
     try {
       for (const d of ["bin", "registry", "hangs", "state"]) mkdirSync(join(dir, d));
-      writeFileSync(join(dir, "bin", "git"), `#!/bin/sh\ncase "$(pwd -P)" in */hangs) sleep 1;; esac\nexec "${Bun.which("git")}" "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "bin", "git"), `#!/bin/sh\ncase "$(pwd -P)" in */hangs) echo asked >> ${join(dir, "asked")}; sleep 1;; esac\nexec "${Bun.which("git")}" "$@"\n`, { mode: 0o755 });
       writeFileSync(join(dir, "registry", `${process.pid}.json`), JSON.stringify(buildRegistryEntry({
         pid: process.pid, cwd: join(dir, "hangs"), name: "elsewhere", socketPath: join(dir, "s.sock"),
         version: "2.1.355", procStart: registryProcStart(process.pid), sessionId: "00000000-0000-4000-8000-000000000001",
       })));
       const list = (all: boolean) => {
-        const r = spawnSync(process.execPath, ["-e", `${from("claude-sessions.ts", "listClaudeSessions")} console.log(JSON.stringify((await listClaudeSessions({ cwd: ${JSON.stringify(import.meta.dir)}, all: ${all}, stateDir: ${JSON.stringify(join(dir, "state"))} })).map((s) => s.name)));`], {
+        const r = spawnSync(process.execPath, ["-e", `${from("claude-sessions.ts", "listClaudeSessions")} const list = () => listClaudeSessions({ cwd: ${JSON.stringify(import.meta.dir)}, all: ${all}, stateDir: ${JSON.stringify(join(dir, "state"))} }); await list(); console.log(JSON.stringify((await list()).map((s) => s.name)));`], {
           encoding: "utf-8", windowsHide: true,
           env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, CODEX_COLLAB_SESSIONS_DIR: join(dir, "registry"), CODEX_COLLAB_ANSWER_TIMEOUT_MS: "500" },
         });
@@ -81,12 +83,16 @@ describe.skipIf(process.platform === "win32")("a program slower than its limit",
       };
       expect(list(true)).toBe('["elsewhere"]');
       expect(list(false)).toBe("[]");
+      // Twice in each of two commands, and waited for once in each.
+      expect(readFileSync(join(dir, "asked"), "utf-8")).toBe("asked\nasked\n");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 30_000);
 
-  test("claude: messaging says it did not answer, and not that it is missing", () => {
+  test("claude: messaging stays on, and a broker still starts in time", () => {
     const messaging = `${from("peer.ts", "messagingSupported")} console.log(JSON.stringify(messagingSupported()));`;
-    expect(ask("claude", messaging, 100)).toContain("Claude Code did not answer 'claude --version' within 0.1 s");
+    expect(JSON.parse(ask("claude", messaging, 100))).toEqual({ ok: true, reason: expect.stringContaining("did not answer 'claude --version' within 0.1 s") });
+    // The broker asks before it listens, and its app-server has to start too.
+    expect(ASIDE_TIMEOUT_MS).toBeLessThanOrEqual(config.brokerReadyTimeout / 3);
     expect(ask("claude", messaging, 20_000).trim()).toBe('{"ok":true,"reason":""}');
   }, 30_000);
 });

@@ -26,6 +26,7 @@ import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
 import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
 import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
+import { ASIDE_TIMEOUT_MS } from "./process";
 import { WorkspaceLauncherError } from "./windows-launcher";
 import { replaceFileSync } from "./atomic-replace";
 
@@ -198,10 +199,8 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
   }
   // Another session's folder where git hangs (a share that is gone, say) is
   // not this workspace, and does not keep the others from being listed.
-  const unanswered = new Set<string>();
   const workspaceOf = (cwd: string): string | null => {
-    if (unanswered.has(cwd)) return null;
-    try { return resolveWorkspaceDir(cwd); } catch { unanswered.add(cwd); return null; }
+    try { return resolveWorkspaceDir(cwd, ASIDE_TIMEOUT_MS); } catch { return null; }
   };
   const ours = opts.all ? null : resolveWorkspaceDir(opts.cwd);
   const callers = ours ?? resolveWorkspaceDir(opts.cwd);

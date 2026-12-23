@@ -14,7 +14,7 @@ import { homedir, hostname } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
-import { ANSWER_TIMEOUT_MS, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
+import { ASIDE_TIMEOUT_MS, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
 import { findWindowsLauncher } from "./windows-launcher";
 
 export function sessionsDir(): string {
@@ -285,7 +285,7 @@ export function claudeCodeVersion(): string | null {
     const bin = claudeExecutable();
     const out = bin && execFileSync(bin, ["--version"], {
       encoding: "utf-8",
-      timeout: ANSWER_TIMEOUT_MS,
+      timeout: ASIDE_TIMEOUT_MS,
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -295,11 +295,9 @@ export function claudeCodeVersion(): string | null {
   return value;
 }
 
-/** Why there is no version: Claude Code gave none in time, or is not there. */
-export function claudeVersionProblem(): string {
-  return claudeVersionCache?.timedOut
-    ? `Claude Code did not answer 'claude --version' within ${ANSWER_TIMEOUT_MS / 1000} s`
-    : "Claude Code not found on PATH";
+/** Whether `claudeCodeVersion` found Claude Code, and had no answer in time. */
+export function claudeVersionTimedOut(): boolean {
+  return claudeVersionCache?.timedOut ?? false;
 }
 
 /** Test seam: forget the memoized version. */

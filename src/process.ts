@@ -14,6 +14,10 @@ const isWindows = process.platform === "win32";
  *  seconds just to start. */
 export const ANSWER_TIMEOUT_MS = Number(process.env.CODEX_COLLAB_ANSWER_TIMEOUT_MS) || 30_000;
 
+/** The same, for an answer the work can go on without: it is not to hold up a
+ *  command for long, nor a broker, which has `brokerReadyTimeout` to start. */
+export const ASIDE_TIMEOUT_MS = Math.min(ANSWER_TIMEOUT_MS, 10_000);
+
 /** Whether a program run with a `timeout` was stopped by it: it gave no
  *  answer, which is not the answer that something is missing. */
 export function ranOutOfTime(error: unknown): boolean {
