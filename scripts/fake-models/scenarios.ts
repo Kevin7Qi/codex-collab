@@ -931,7 +931,9 @@ async function stopBroker(dir: string) {
     }
   }
   if (process.platform === "win32" && pid) {
-    await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`);
+    // Its own steps may take 10 s there: 5 to stop the app-server, 3 for that
+    // to exit and 2 for its connections to close.
+    await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`, 20_000);
   }
 }
 
