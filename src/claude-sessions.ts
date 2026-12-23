@@ -209,9 +209,9 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
   const records = new Map<string, SpawnedSession[]>();
   const spawnedFor = (cwd: string): SpawnedSession[] => {
     if (!opts.stateDir) return [];
-    const stateDir = opts.all && cwd && existsSync(cwd) && workspaceOf(cwd) !== callers
-      ? (opts.stateDirOf ?? resolveStateDir)(cwd)
-      : opts.stateDir;
+    const workspace = opts.all && cwd && existsSync(cwd) ? workspaceOf(cwd) : callers;
+    if (workspace === null) return []; // nor is it known where its records are
+    const stateDir = workspace !== callers ? (opts.stateDirOf ?? resolveStateDir)(cwd) : opts.stateDir;
     let list = records.get(stateDir);
     if (list === undefined) {
       list = readSpawnedSessions(stateDir);

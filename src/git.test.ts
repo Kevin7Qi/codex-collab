@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync, rmSync } from "fs"
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
+import { buildRegistryEntry, registryProcStart } from "./claude-registry";
 import { getDefaultBranch } from "./git";
 
 describe("getDefaultBranch", () => {
@@ -60,6 +61,27 @@ describe.skipIf(process.platform === "win32")("a program slower than its limit",
     expect(ask("git", workspace, 20_000).trim()).toBe(realpathSync(join(import.meta.dir, "..")));
     const branch = `${from("git.ts", "getDefaultBranch")} console.log(getDefaultBranch(process.cwd()));`;
     expect(ask("git", branch, 100)).toContain("name the branch to review against with --base");
+  }, 30_000);
+
+  test("git: another session's folder where it hangs does not keep the sessions from being listed", () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-slow-")));
+    try {
+      for (const d of ["bin", "registry", "hangs", "state"]) mkdirSync(join(dir, d));
+      writeFileSync(join(dir, "bin", "git"), `#!/bin/sh\ncase "$(pwd -P)" in */hangs) sleep 1;; esac\nexec "${Bun.which("git")}" "$@"\n`, { mode: 0o755 });
+      writeFileSync(join(dir, "registry", `${process.pid}.json`), JSON.stringify(buildRegistryEntry({
+        pid: process.pid, cwd: join(dir, "hangs"), name: "elsewhere", socketPath: join(dir, "s.sock"),
+        version: "2.1.355", procStart: registryProcStart(process.pid), sessionId: "00000000-0000-4000-8000-000000000001",
+      })));
+      const list = (all: boolean) => {
+        const r = spawnSync(process.execPath, ["-e", `${from("claude-sessions.ts", "listClaudeSessions")} console.log(JSON.stringify((await listClaudeSessions({ cwd: ${JSON.stringify(import.meta.dir)}, all: ${all}, stateDir: ${JSON.stringify(join(dir, "state"))} })).map((s) => s.name)));`], {
+          encoding: "utf-8", windowsHide: true,
+          env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, CODEX_COLLAB_SESSIONS_DIR: join(dir, "registry"), CODEX_COLLAB_ANSWER_TIMEOUT_MS: "500" },
+        });
+        return (r.stdout + r.stderr).trim();
+      };
+      expect(list(true)).toBe('["elsewhere"]');
+      expect(list(false)).toBe("[]");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   }, 30_000);
 
   test("claude: messaging says it did not answer, and not that it is missing", () => {
