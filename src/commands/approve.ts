@@ -10,6 +10,7 @@ import {
   getWorkspacePaths,
   withClient,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 import {
   buildGuardianOverrideEvent,
   describeGuardianAction,
@@ -59,7 +60,7 @@ async function handleApproveOrDecline(
     if (decision !== "accept") die("--guardian is only valid with approve (Guardian denials are already declines)");
     return handleGuardianOverride(ws.stateDir, ws.guardianDir, approvalId);
   }
-  if (!approvalId) die(`Usage: codex-collab ${verb} <approval-id>\nIDs: codex-collab next`);
+  if (!approvalId) die(`Usage: codex-collab ${verb} <approval-id>\nIDs: codex-collab next${dirHint(options)}`);
   validateIdOrDie(approvalId);
 
   const requestPath = findApprovalRequest(join(ws.approvalsDir, `${approvalId}.json`), approvalId);

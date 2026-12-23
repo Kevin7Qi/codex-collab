@@ -11,11 +11,12 @@ const INDEX = `Usage: codex-collab <command> [options]
        codex-collab <command> --help   options, exit codes and examples
 
 Hands tasks and reviews to Codex, and lets a Codex session message peer
-agent sessions. <id> is a thread's short ID: a run prints it, 'threads'
-lists them. State is per workspace: the git repository of the directory.
+agent sessions. Threads, questions and tasks belong to a workspace: the git
+repository of the directory. Saved defaults ('config') apply to all of them.
 
 Give Codex work (waits for the answer; can take minutes)
   run "prompt"            Start a thread; --resume <id> continues one
+                          (<id>: the short ID a run prints and 'threads' lists)
   review                  Read-only code review of this branch
 
 Threads
@@ -31,17 +32,18 @@ Threads
 When a thread needs you
   next                    Wait for a question or approval request
   questions [id]          Pending questions
-  answer <id> "text"      Answer a question
-  approve <id>            Approve a request (decline <id>: refuse it)
+  answer <question> "text"
+                          Answer a question ('questions' lists their IDs)
+  approve <request>       Approve a request, named by 'next' (decline: refuse)
   ask "question"          Run by Codex mid-turn: ask the collaborator
 
 Peer sessions (run by Codex)
   send [<peer>] "message" Hand a session a task and print its reply
   peers                   Sessions 'send' can reach (peers stop: end one)
-  task status|wait|result <id>
-                          Follow up on a sent task
+  task status|wait|result <task>
+                          Follow up on a sent task ('tasks' lists their IDs)
   tasks                   Tasks sent from this workspace
-  messages [<id>]         What peer sessions sent this thread
+  messages [<message>]    What peer sessions sent this thread
 
 Setup
   peer [status|up]        This workspace's endpoint for peer messages
@@ -51,7 +53,7 @@ Setup
   skill, update, uninstall
                           Maintain the installation
 
-  -d, --dir <path>        Working directory (default: cwd); any command
+  -d, --dir <path>        Act in this directory's workspace (default: cwd)
   -h, --help              This page, or a command's page
   -v, --version           Print the version (before the command only)
 `;
@@ -87,9 +89,11 @@ Options
   -s, --sandbox <mode>    ${list(config.sandboxModes)}
                           (default: ${config.defaultSandbox})
   --approval <policy>     ${list(config.approvalModes)}
-                          (default: ${config.defaultApprovalPolicy}). auto: Codex's Guardian reviewer
-                          approves or denies each request, never a human.
-                          The others raise requests: 'next --help'
+                          (default: ${config.defaultApprovalPolicy}).
+                          never: nobody is asked; Codex works within the
+                          sandbox. auto: Codex's Guardian reviewer approves
+                          or denies each request, never a human. on-request,
+                          on-failure and untrusted ask you: 'next --help'
   --timeout <sec>         Turn timeout (default: ${config.defaultTimeout}). When a goal is
                           active it scopes the WHOLE goal; on expiry the
                           goal is paused, never left running
@@ -212,7 +216,9 @@ Examples
   codex-collab answer q7f3a2c1 "Dual-write; drop the constraints later"
 `;
 
-const CONFIG = `  config                  Show the saved values and list the keys
+const CONFIG = `Saved values apply to every workspace; --dir makes no difference here.
+
+  config                  Show the saved values and list the keys
   config <key>            Show one value (and, on stderr, what it accepts)
   config <key> <value>    Set it
   config <key> --unset    Back to the built-in default (--unset alone: all)

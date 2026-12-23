@@ -17,6 +17,7 @@ import {
   writeAnswerExclusive,
 } from "../questions";
 import { die, parseOptions, validateIdOrDie } from "./shared";
+import { dirHint } from "./task-outcome";
 import type { QuestionRecord } from "../types";
 import { formatAge } from "../format";
 
@@ -63,7 +64,7 @@ function findQuestion(cwd: string, idOrPrefix: string): FoundQuestion | null {
 export async function handleAnswer(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const idArg = positional[0];
-  if (!idArg) die('Usage: codex-collab answer <question-id> "<text>"  (or: answer <id> - for stdin)\nIDs: codex-collab questions');
+  if (!idArg) die(`Usage: codex-collab answer <question-id> "<text>"  (or: answer <id> - for stdin)\nIDs: codex-collab questions${dirHint(options)}`);
   validateIdOrDie(idArg);
 
   let text = positional.slice(1).join(" ");

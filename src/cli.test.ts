@@ -252,6 +252,20 @@ describe("CLI invalid inputs", () => {
     expect(stderr).toContain("--reasoning requires a value");
   });
 
+  it("the command that lists the IDs is suggested for the workspace the caller named", () => {
+    const dir = import.meta.dir;
+    for (const [command, lists] of [["kill", "threads"], ["output", "threads"], ["peek", "threads"], ["delete", "threads"], ["answer", "questions"], ["approve", "next"]]) {
+      expect(run(command, "-d", dir).stderr.trimEnd()).toEndWith(`IDs: codex-collab ${lists} -d '${dir}'`);
+      expect(run(command).stderr.trimEnd()).toEndWith(`IDs: codex-collab ${lists}`);
+    }
+  });
+
+  it("run --help does not say that the default approval policy asks anyone", () => {
+    const help = run("run", "--help").stdout.replace(/\s+/g, " ");
+    expect(help).toContain("(default: never). never: nobody is asked");
+    expect(help).toContain("on-request, on-failure and untrusted ask you");
+  });
+
   it("--dir without value exits 1", () => {
     const { stderr, exitCode } = run("run", "test", "--dir");
     expect(exitCode).toBe(1);
