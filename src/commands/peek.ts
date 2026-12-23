@@ -70,8 +70,20 @@ function withoutImageData(item: ThreadItem): ThreadItem {
  *  (`deferImages`, 0.180); for one that ignores that, a page too large is
  *  asked for again in smaller pieces. */
 async function listPeekItems(request: Request, threadId: string, limit: number, full: boolean): Promise<PeekSelection> {
-  const turns = await request("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded" }) as { data: Turn[] };
-  const latest = turns.data[0];
+  const latestTurn = async () =>
+    (await request("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded" }) as { data: Turn[] }).data[0];
+  let latest = await latestTurn();
+  for (let attempt = 1; ; attempt++) {
+    const selection = await listItems(request, threadId, latest, limit, full);
+    // A turn begun meanwhile is in the listing, its prompt after the previous
+    // turn's reply: listed again, with that turn as the latest.
+    const now = await latestTurn();
+    if (now?.id === latest?.id || attempt === 3) return selection;
+    latest = now;
+  }
+}
+
+async function listItems(request: Request, threadId: string, latest: Turn | undefined, limit: number, full: boolean): Promise<PeekSelection> {
   const items: ThreadItem[] = [];
   let totalItems = 0;
   if (!latest) return { items, totalItems, truncated: false };
@@ -104,7 +116,9 @@ export async function readPeek(request: Request, threadId: string, limit: number
   const { thread } = await request("thread/read", { threadId, includeTurns: false }) as { thread: Thread };
   try {
     return { thread, selection: await listPeekItems(request, threadId, limit, full) };
-  } catch {
+  } catch (e) {
+    // One item over the limit: the whole thread is over it too.
+    if (isOversizedReply(e)) throw e;
     const whole = await request("thread/read", { threadId, includeTurns: true }) as { thread: Thread };
     const selection = selectPeekItems(whole.thread.turns ?? [], limit, full);
     return { thread, selection: { ...selection, items: selection.items.map(withoutImageData) } };

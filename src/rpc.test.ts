@@ -156,11 +156,24 @@ describe("a line over the limit", () => {
     });
   }
 
+  for (const [how, split] of [["in chunks", inChunks], ["in one piece", (text: string) => [text]]] as const) {
+    test(`an error, whose id Codex puts last, fails its own request, ${how}`, async () => {
+      const { ep, closed } = endpoint();
+      const large = ep.request("thread/read").catch((e: Error) => e.message);
+      const other = ep.request("thread/list");
+      for (const chunk of split(JSON.stringify({ error: { code: -32000, message: big, data: { id: 2 } }, id: 1 }) + "\n")) ep.feed(chunk);
+      ep.feed(JSON.stringify({ id: 2, result: "listed" }) + "\n");
+      expect(await large).toBe("The reply to thread/read is larger than 10 MiB");
+      expect(await other).toBe("listed");
+      expect(closed).toEqual([]);
+    });
+  }
+
   test("a notification is dropped, and the next one arrives", () => {
     const { ep, closed } = endpoint();
     const seen: string[] = [];
     ep.onAny((method) => { seen.push(method); });
-    for (const chunk of inChunks(JSON.stringify({ method: "item/completed", params: { item: big } }) + "\n")) ep.feed(chunk);
+    for (const chunk of inChunks(JSON.stringify({ method: "item/completed", params: { item: big, id: 7 } }) + "\n")) ep.feed(chunk);
     ep.feed(JSON.stringify({ method: "turn/completed", params: {} }) + "\n");
     expect(seen).toEqual(["turn/completed"]);
     expect(closed).toEqual([]);
@@ -186,6 +199,7 @@ describe("a line over the limit", () => {
 
   for (const [what, line] of [
     ["a server request", JSON.stringify({ method: "item/tool/call", id: 1, params: { big } })],
+    ["a server request whose id comes last", JSON.stringify({ method: "item/tool/call", params: { big }, id: 1 }) + "\n"],
     ["anything else", big + "A"],
   ] as const) {
     test(`${what} ends the connection`, async () => {

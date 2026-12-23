@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "bun:test";
-import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn, readThreadFacts, runningTurnId } from "./turns";
+import { runTurn, runReview, runTurnWithGoalFollow, belongsToTurn, tryInterruptTurn, interruptRunningTurn, readThreadFacts, runningTurnId } from "./turns";
 import { NO_RESPONSE, SERVER_REQUEST_RESOLVED, type ServerRequestHandler } from "./rpc";
 import { EventDispatcher } from "./events";
 import { autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
@@ -2099,6 +2099,21 @@ describe("the turn running on a thread", () => {
   test("is read from the whole thread on a Codex that cannot list turns; a thread that cannot be read throws", async () => {
     expect(await runningTurnId(asking({ "thread/read": () => ({ thread: { turns } }) }).request, "thr-1")).toBe("now-2");
     await expect(runningTurnId(asking({}).request, "thr-1")).rejects.toThrow("thread/read");
+  });
+
+  test("is interrupted by the id it had before the thread was asked if it is active", async () => {
+    // Our turn ends, and another client's starts, between the two answers.
+    let current = "ours-1";
+    const { request, asked } = asking({
+      "thread/turns/list": () => { const data = [{ id: current, status: "inProgress" }]; current = "theirs-2"; return { data }; },
+      "thread/read": () => ({ thread: { status: { type: "active" } } }),
+      "turn/interrupt": () => ({}),
+    });
+    expect(await interruptRunningTurn(request, "thr-1")).toBe("ours-1");
+    expect(asked.at(-1)).toEqual(["turn/interrupt", { threadId: "thr-1", turnId: "ours-1" }]);
+    // Listed as running on a thread that is not: left over from a crash.
+    const idle = asking({ "thread/turns/list": () => ({ data: turns }), "thread/read": () => ({ thread: { status: { type: "idle" } } }) });
+    expect(await interruptRunningTurn(idle.request, "thr-1")).toBeNull();
   });
 
   test("settles whose turn it is when the whole thread is too large to read, and an idle one stays unknown", async () => {

@@ -240,6 +240,20 @@ export async function runningTurnId(request: Request, threadId: string): Promise
   return runningIn(read?.thread?.turns ?? []);
 }
 
+/** Interrupt the turn running on `threadId`: its id, or null when none is.
+ *  The turn is named first and only then is the thread asked whether it is
+ *  active. The other way round, the turn named could be one another client
+ *  started in between; named first, it can only have ended, and Codex
+ *  refuses that. Throws when the thread cannot be read. */
+export async function interruptRunningTurn(request: Request, threadId: string): Promise<string | null> {
+  const turnId = await runningTurnId(request, threadId);
+  if (!turnId) return null;
+  const { thread } = await request("thread/read", { threadId, includeTurns: false }) as { thread: { status: { type: string } } };
+  if (thread.status.type !== "active") return null;
+  await request("turn/interrupt", { threadId, turnId });
+  return turnId;
+}
+
 /** The turn running on `threadId` right now, or null. Asked only on a
  *  shared app-server, where another client may be driving the thread. */
 async function activeTurnOn(client: AppServerClient, threadId: string): Promise<string | null> {

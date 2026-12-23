@@ -239,7 +239,7 @@ describe("readPeek", () => {
   ];
 
   /** Codex, as far as peek asks it: replies over 10 MiB fail, as they do on the way here. */
-  function codex(turns: Turn[], opts: { lists?: boolean; defers?: boolean } = {}) {
+  function codex(turns: Turn[], opts: { lists?: boolean; defers?: boolean; onListed?: () => void } = {}) {
     const asked: Array<Record<string, any>> = [];
     const thread = (whole: boolean) => ({ thread: { id: "thr-1", name: null, cwd: "/ws", turns: whole ? turns : [] } });
     const request = async (method: string, params: Record<string, any>) => {
@@ -253,6 +253,7 @@ describe("readPeek", () => {
         throw new Error(`JSON-RPC error -32600: Invalid request: unknown variant \`${method}\``);
       } else if (method === "thread/turns/list") {
         result = { data: turns.slice(-1).map((t) => ({ ...t, items: [] })) };
+        opts.onListed?.();
       } else {
         const all = turns.filter((t) => !params.turnId || t.id === params.turnId).flatMap((t) => t.items).reverse();
         const from = Number(params.cursor ?? 0);
@@ -292,6 +293,13 @@ describe("readPeek", () => {
     expect(asked.find((a) => a.method === "thread/items/list")?.turnId).toBe("t3");
   });
 
+  test("a turn that starts while the items are listed is not shown as following the last reply", async () => {
+    const live = [turns[0]];
+    let looks = 0;
+    const { request } = codex(live, { onListed: () => { if (++looks === 1) live.push({ ...turn([userItem("q3", "u3")], "inProgress"), id: "t3" }); } });
+    expect(ids((await readPeek(request, "thr-1", 2, false)).selection.items)).toEqual(["u3"]);
+  });
+
   test("a Codex that cannot list items is asked for the whole thread; an empty one shows nothing", async () => {
     const small = [{ ...turn([userItem("q1", "u1"), image("i1", 4), agentItem("a1", "a1")]), id: "t1" }];
     const { selection } = await readPeek(codex(small, { lists: false }).request, "thr-1", 5, true);
@@ -301,8 +309,11 @@ describe("readPeek", () => {
   });
 
   test("one item larger than a reply fails, and the error says so", async () => {
-    const failed = await readPeek(codex([{ ...turn([image("i1", 11)]), id: "t1" }]).request, "thr-1", 5, true).catch((e: unknown) => e) as Error;
-    expect(failed.message).toContain("is larger than 10 MiB");
+    const { request, asked } = codex([{ ...turn([image("i1", 11)]), id: "t1" }]);
+    const failed = await readPeek(request, "thr-1", 5, true).catch((e: unknown) => e) as Error;
+    expect(failed.message).toContain("The reply to thread/items/list is larger than 10 MiB");
+    // The whole thread, larger still, is not asked for.
+    expect(asked.some((a) => a.includeTurns)).toBe(false);
   });
 
   test("an image is shown as the file it was saved to", async () => {
