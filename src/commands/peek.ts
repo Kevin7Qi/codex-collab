@@ -13,6 +13,7 @@ import {
   withClient,
   getWorkspacePaths,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 
 const DEFAULT_PEEK_LIMIT = 2;
 
@@ -236,7 +237,7 @@ export function formatPeekHuman(
 export async function handlePeek(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab peek <id> [--limit N] [--full] [--json]");
+  if (!id) die(`Usage: codex-collab peek <id> [--limit N] [--full] [--json]\nIDs: codex-collab threads${dirHint(options)}`);
   validateIdOrDie(id);
 
   const ws = getWorkspacePaths(options.dir);

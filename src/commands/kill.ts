@@ -19,6 +19,7 @@ import {
   getWorkspacePaths,
   isThreadProcessAlive,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 
 /** Read the thread goal with a few retries: a live goal-following run owns
  *  the broker stream and its own in-flight polls can transiently bounce our
@@ -46,7 +47,7 @@ export async function handleKill(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab kill <id> [--clear]");
+  if (!id) die(`Usage: codex-collab kill <id> [--clear]\nIDs: codex-collab threads${dirHint(options)}`);
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);

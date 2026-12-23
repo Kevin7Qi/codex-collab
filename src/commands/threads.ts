@@ -48,6 +48,7 @@ import {
   fetchAllPages,
   type WorkspacePaths,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 import { formatAge } from "../format";
 
 // ---------------------------------------------------------------------------
@@ -401,7 +402,7 @@ export function pickLastOutput(rec: RunRecord | null, logContent: string): LastO
 export async function handleOutput(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab output <id>", ws);
+  const { shortId } = resolveLogTarget(positional, `Usage: codex-collab output <id>\nIDs: codex-collab threads${dirHint(options)}`, ws);
   // The log may not exist yet for a just-started run — for --last the run
   // record is authoritative, so only the log-reading modes require the file.
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
@@ -439,7 +440,7 @@ export async function handleOutput(args: string[]): Promise<void> {
 export async function handleProgress(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab progress <id>", ws);
+  const { shortId } = resolveLogTarget(positional, `Usage: codex-collab progress <id>\nIDs: codex-collab threads${dirHint(options)}`, ws);
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
   if (content === null) {
     // No local log AND no local runs: the thread's history lives on the
@@ -467,7 +468,7 @@ export async function handleDelete(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab delete <id>");
+  if (!id) die(`Usage: codex-collab delete <id>\nIDs: codex-collab threads${dirHint(options)}`);
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);
