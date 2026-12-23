@@ -21,6 +21,14 @@ import { RpcError } from "./types";
 
 /** The longest line an endpoint reads. */
 export const MAX_BUFFER_SIZE = 10 * 1024 * 1024;
+const LIMIT = `${MAX_BUFFER_SIZE / (1024 * 1024)} MiB`;
+const TOO_LARGE = `is larger than ${LIMIT}`;
+
+/** Whether a request failed because its reply was over MAX_BUFFER_SIZE, here
+ *  or, as the broker passes it on, there: asking for less may work. */
+export function isOversizedReply(e: unknown): boolean {
+  return e instanceof Error && e.message.includes(TOO_LARGE);
+}
 
 /** Format a JSON-RPC-style notification (no id, no response). Returns newline-terminated JSON.
  *  Note: Codex app server protocol omits the standard `jsonrpc: "2.0"` field. */
@@ -360,22 +368,21 @@ export function createRpcEndpoint(opts: RpcEndpointOptions): RpcEndpoint {
    *  Returns whether the connection goes on. */
   function dropOversized(text: string): boolean {
     const head = text.slice(0, 1024);
-    const limit = `${MAX_BUFFER_SIZE / (1024 * 1024)} MiB`;
     const reply = /^\s*\{"id":(\d+|"[^"\\]*"),"(?:result|error)":/.exec(head);
     if (reply) {
       const id = JSON.parse(reply[1]) as RequestId;
       const entry = pending.get(id);
-      console.error(`[${label}] Warning: dropped a reply over ${limit} (${entry?.method ?? `request ${id}`})`);
+      console.error(`[${label}] Warning: dropped a reply over ${LIMIT} (${entry?.method ?? `request ${id}`})`);
       if (entry) {
         clearTimeout(entry.timer);
         pending.delete(id);
-        entry.reject(new Error(`The reply to ${entry.method} is larger than ${limit}`));
+        entry.reject(new Error(`The reply to ${entry.method} ${TOO_LARGE}`));
       }
       return true;
     }
     const notification = /^\s*\{"method":"([^"\\]*)","params":/.exec(head);
     if (notification) {
-      console.error(`[${label}] Warning: dropped a ${notification[1]} notification over ${limit}`);
+      console.error(`[${label}] Warning: dropped a ${notification[1]} notification over ${LIMIT}`);
       return true;
     }
     overflowed = true;

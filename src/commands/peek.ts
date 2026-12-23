@@ -3,6 +3,7 @@
 import type { Turn, ThreadItem, Thread, UserMessageItem, AgentMessageItem } from "../types";
 
 import { sanitizeForTerminal } from "../questions";
+import { isOversizedReply } from "../rpc";
 
 import {
   die,
@@ -16,6 +17,9 @@ import {
 const DEFAULT_PEEK_LIMIT = 2;
 
 const MESSAGE_TYPES = new Set(["userMessage", "agentMessage"]);
+
+/** Items asked for at a time, while they fit in a reply. */
+const PAGE_SIZE = 100;
 
 export interface PeekSelection {
   items: ThreadItem[];
@@ -48,6 +52,63 @@ export function selectPeekItems(
     totalItems: eligible.length,
     truncated: items.length < eligible.length,
   };
+}
+
+type Request = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+/** An item without the data of an image Codex generated: megabytes of base64
+ *  that say nothing here. The file it was saved to is named in `savedPath`. */
+function withoutImageData(item: ThreadItem): ThreadItem {
+  if (item.type !== "imageGeneration" || !("result" in item)) return item;
+  const { result: _data, ...rest } = item;
+  return rest as ThreadItem;
+}
+
+/** What `selectPeekItems` picks from the whole thread, from a listing of its
+ *  items, newest first. The whole thread can be larger than a reply may be:
+ *  its generated images are in it. A Codex that can leave images out does
+ *  (`deferImages`, 0.180); for one that ignores that, a page too large is
+ *  asked for again in smaller pieces. */
+async function listPeekItems(request: Request, threadId: string, limit: number, full: boolean): Promise<PeekSelection> {
+  const turns = await request("thread/turns/list", { threadId, limit: 1, itemsView: "notLoaded" }) as { data: Turn[] };
+  const latest = turns.data[0];
+  const items: ThreadItem[] = [];
+  let totalItems = 0;
+  if (!latest) return { items, totalItems, truncated: false };
+  const scope = latest.status === "completed" ? {} : { turnId: latest.id };
+  let size = PAGE_SIZE;
+  for (let cursor: string | null = null; ;) {
+    let page: { data: Array<{ item: ThreadItem }>; nextCursor?: string | null };
+    try {
+      page = await request("thread/items/list", { threadId, ...scope, cursor, limit: size, sortDirection: "desc", deferImages: true }) as typeof page;
+    } catch (e) {
+      if (!isOversizedReply(e) || size === 1) throw e;
+      size = Math.max(1, Math.floor(size / 4));
+      continue;
+    }
+    for (const { item } of page.data) {
+      if (!full && !MESSAGE_TYPES.has(item.type)) continue;
+      totalItems++;
+      if (items.length < limit) items.push(withoutImageData(item));
+    }
+    if (!page.nextCursor) break;
+    cursor = page.nextCursor;
+    size = Math.min(PAGE_SIZE, size * 2);
+  }
+  return { items: items.reverse(), totalItems, truncated: items.length < totalItems };
+}
+
+/** The thread, without its turns, and the items to show of it. A Codex that
+ *  cannot list items is asked for the whole thread. */
+export async function readPeek(request: Request, threadId: string, limit: number, full: boolean): Promise<{ thread: Thread; selection: PeekSelection }> {
+  const { thread } = await request("thread/read", { threadId, includeTurns: false }) as { thread: Thread };
+  try {
+    return { thread, selection: await listPeekItems(request, threadId, limit, full) };
+  } catch {
+    const whole = await request("thread/read", { threadId, includeTurns: true }) as { thread: Thread };
+    const selection = selectPeekItems(whole.thread.turns ?? [], limit, full);
+    return { thread, selection: { ...selection, items: selection.items.map(withoutImageData) } };
+  }
 }
 
 interface PeekSimpleItem {
@@ -134,6 +195,9 @@ export function formatPeekHuman(
         }
         break;
       }
+      case "imageGeneration":
+        lines.push(`[image]: ${(item as any).savedPath ?? (item as any).status ?? ""}`);
+        break;
       default:
         lines.push(`[${item.type}]`);
     }
@@ -169,21 +233,14 @@ export async function handlePeek(args: string[]): Promise<void> {
   // Fetch the thread inside withClient; do all rendering / die() calls outside
   // so withClient's finally can close the broker socket cleanly.
   let thread: Thread;
+  let selection: PeekSelection;
   try {
-    thread = await withClient(async (client) => {
-      const response = await client.request<{ thread: Thread }>("thread/read", {
-        threadId,
-        includeTurns: true,
-      });
-      return response.thread;
-    }, options.dir);
+    ({ thread, selection } = await withClient(
+      (client) => readPeek((m, p) => client.request(m, p), threadId, limit, options.full), options.dir));
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     die(`Could not read thread "${id}": ${msg}`);
   }
-
-  const turns = thread.turns ?? [];
-  const selection = selectPeekItems(turns, limit, options.full);
 
   if (options.json) {
     const out = formatPeekJson(

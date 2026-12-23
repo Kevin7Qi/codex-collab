@@ -906,9 +906,15 @@ async function held() {
 }
 
 /** Add to a thread's stored history, in its last turn, what Codex records
- *  for generated images: each with the image itself, 4 MB of base64. */
+ *  for generated images: each with the image itself, 4 MB of base64. Codex
+ *  must not be running. Its databases go too: they index each thread's items,
+ *  and are built again from the history. */
 function storeImages(threadId: string, count: number) {
-  const sessions = join(home, ".codex", "sessions");
+  const codexHome = join(home, ".codex");
+  for (const file of readdirSync(codexHome)) {
+    if (/\.sqlite(-\w+)?$/.test(file)) rmSync(join(codexHome, file), { force: true, maxRetries: 10, retryDelay: 200 });
+  }
+  const sessions = join(codexHome, "sessions");
   const name = (readdirSync(sessions, { recursive: true }) as string[]).find(file => file.includes(threadId));
   assert(name, `No stored history for ${threadId}`);
   const file = join(sessions, name);
@@ -917,7 +923,7 @@ function storeImages(threadId: string, count: number) {
   const { timestamp, payload } = entries[end];
   entries.splice(end, 0, ...Array.from({ length: count }, (_, i) => ({ timestamp, type: "event_msg", payload: {
     type: "item_completed", thread_id: threadId, turn_id: payload.turn_id, started_at_ms: 1, completed_at_ms: 2,
-    item: { type: "Extension", kind: "image_gen.generation", id: `ig_fixture_${i}`, status: "completed", revisedPrompt: "fixture", result: "A".repeat(4_000_000), transparentBackground: false, failure: null },
+    item: { type: "Extension", kind: "image_gen.generation", id: `ig_fixture_${i}`, status: "completed", revisedPrompt: "fixture", result: "A".repeat(4_000_000), savedPath: join(home, `fixture-${i}.png`), transparentBackground: false, failure: null },
   } })));
   const numbered = entries[0].ordinal !== undefined;
   writeFileSync(file, entries.map((entry, i) => JSON.stringify(numbered ? { ...entry, ordinal: i } : entry) + "\n").join(""));
@@ -949,10 +955,16 @@ async function largeHistory() {
       await releaseModel(gate);
       await running;
     }
-    // The whole history, images included, is more than the CLI reads.
-    const peek = await command([...cli, "peek", entry.shortId]);
-    assert.equal(peek.code, 1, peek.output);
-    assert.match(peek.output, /The reply to thread\/read is larger than 10 MiB/);
+    // The whole thread, images included, is more than a reply may be; peek
+    // shows it all the same, each image as the file it was saved to.
+    const whole = await client.request("thread/read", { threadId: entry.threadId, includeTurns: true }).catch((e: unknown) => e);
+    assert.match(String(whole), /The reply to thread\/read is larger than 10 MiB/);
+    const resumed = await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_HISTORY_PEEKED"));
+    assert.match(resumed, /FIXTURE_HISTORY_PEEKED_OK/);
+    assert.match(await ok([...cli, "peek", entry.shortId]), /User: FIXTURE_HISTORY_PEEKED\nCodex: FIXTURE_HISTORY_PEEKED_OK/);
+    const peeked = await ok([...cli, "peek", entry.shortId, "--full", "--limit", "50"]);
+    assert.equal(peeked.match(/^\[image\]: .*fixture-\d\.png$/gm)?.length, 5, peeked);
+    assert(!(await ok([...cli, "peek", entry.shortId, "--full", "--limit", "50", "--json"])).includes("AAAAAAAAAA"));
     assert.match(await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_HISTORY_RESUMED")), /FIXTURE_HISTORY_RESUMED_OK/);
     assert.equal(loadBrokerState(stateDir)?.pid, broker, "The broker was replaced");
     assert(isProcessAlive(broker));

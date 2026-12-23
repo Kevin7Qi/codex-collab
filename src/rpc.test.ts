@@ -1,6 +1,6 @@
 // Tests for rpc.ts — the JSON-RPC endpoint shared by every transport.
 import { describe, expect, test } from "bun:test";
-import { createRpcEndpoint, MAX_BUFFER_SIZE, NO_RESPONSE } from "./rpc";
+import { createRpcEndpoint, isOversizedReply, MAX_BUFFER_SIZE, NO_RESPONSE } from "./rpc";
 import type { RequestId } from "./types";
 
 function endpoint() {
@@ -143,7 +143,7 @@ describe("a line over the limit", () => {
   for (const [how, split] of [["in chunks", inChunks], ["in small chunks", (text: string) => inChunks(text, 1024)], ["in one piece", (text: string) => [text]]] as const) {
     test(`a reply, ${how}, fails its own request and the connection goes on`, async () => {
       const { ep, closed } = endpoint();
-      const large = ep.request("thread/read").catch((e: Error) => e.message);
+      const large = ep.request("thread/read").catch((e: Error) => { expect(isOversizedReply(e)).toBe(true); return e.message; });
       const other = ep.request("thread/list");
       const line = JSON.stringify({ id: 1, result: { thread: { image: big } } }) + "\n" + JSON.stringify({ id: 2, result: "listed" }) + "\n";
       for (const chunk of split(line)) ep.feed(chunk);

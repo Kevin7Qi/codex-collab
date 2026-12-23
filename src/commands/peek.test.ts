@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { selectPeekItems, formatPeekJson, formatPeekHuman } from "./peek";
+import { selectPeekItems, formatPeekJson, formatPeekHuman, readPeek } from "./peek";
 import type { Turn, ThreadItem, Thread } from "../types";
 
 function userItem(text: string, id: string = "u1"): ThreadItem {
@@ -225,5 +225,88 @@ describe("formatPeekHuman", () => {
     const out = formatPeekHuman(thread, "abc12345", items, 47, true, true);
     expect(out).toContain("--limit");
     expect(out).not.toContain("--full");
+  });
+});
+
+describe("readPeek", () => {
+  const MB = 1024 * 1024;
+  const image = (id: string, mb: number): ThreadItem =>
+    ({ type: "imageGeneration", id, status: "completed", result: "A".repeat(mb * MB), savedPath: `/images/${id}.png` }) as ThreadItem;
+  const image64 = (i: ThreadItem) => ("result" in i ? (i as { result: string }).result.length : 0);
+  const turns = [
+    { ...turn([userItem("q1", "u1"), image("i1", 4), image("i2", 4), agentItem("a1", "a1")]), id: "t1" },
+    { ...turn([userItem("q2", "u2"), reasoningItem("r2"), image("i3", 6), image("i4", 6), image("i5", 3), agentItem("a2", "a2")]), id: "t2" },
+  ];
+
+  /** Codex, as far as peek asks it: replies over 10 MiB fail, as they do on the way here. */
+  function codex(turns: Turn[], opts: { lists?: boolean; defers?: boolean } = {}) {
+    const asked: Array<Record<string, any>> = [];
+    const thread = (whole: boolean) => ({ thread: { id: "thr-1", name: null, cwd: "/ws", turns: whole ? turns : [] } });
+    const request = async (method: string, params: Record<string, any>) => {
+      asked.push({ method, ...params });
+      let items: ThreadItem[] = [];
+      let result: unknown;
+      if (method === "thread/read") {
+        if (params.includeTurns) items = turns.flatMap((t) => t.items);
+        result = thread(params.includeTurns);
+      } else if (opts.lists === false) {
+        throw new Error(`JSON-RPC error -32600: Invalid request: unknown variant \`${method}\``);
+      } else if (method === "thread/turns/list") {
+        result = { data: turns.slice(-1).map((t) => ({ ...t, items: [] })) };
+      } else {
+        const all = turns.filter((t) => !params.turnId || t.id === params.turnId).flatMap((t) => t.items).reverse();
+        const from = Number(params.cursor ?? 0);
+        items = all.slice(from, from + params.limit);
+        if (opts.defers && params.deferImages) items = items.map((i) => { const { result: _r, ...rest } = i as any; return { ...rest, ...(_r ? { imageRef: { itemId: i.id } } : {}) }; });
+        result = { data: items.map((item) => ({ item })), nextCursor: from + params.limit < all.length ? String(from + params.limit) : null };
+      }
+      if (items.reduce((sum, i) => sum + image64(i), 0) > 10 * MB) throw new Error(`JSON-RPC error -32000: The reply to ${method} is larger than 10 MiB`);
+      return result;
+    };
+    return { asked, request };
+  }
+  const ids = (items: ThreadItem[]) => items.map((i) => i.id);
+
+  for (const [codexIs, defers] of [["one that cannot leave images out", false], ["one that can", true]] as const) {
+    test(`a thread larger than a reply shows what the whole of it would, on ${codexIs}`, async () => {
+      for (const [limit, full] of [[2, false], [3, false], [4, true], [100, true]] as const) {
+        const { request, asked } = codex(turns, { defers });
+        const { thread, selection } = await readPeek(request, "thr-1", limit, full);
+        const whole = selectPeekItems(turns, limit, full);
+        expect(thread.cwd).toBe("/ws");
+        expect(ids(selection.items)).toEqual(ids(whole.items));
+        expect([selection.totalItems, selection.truncated]).toEqual([whole.totalItems, whole.truncated]);
+        expect(selection.items.map(image64).every((n) => n === 0)).toBe(true);
+        expect(asked.some((a) => a.includeTurns)).toBe(false);
+        // Left out by Codex: one page does.
+        if (defers) expect(asked.filter((a) => a.method === "thread/items/list")).toHaveLength(1);
+      }
+    });
+  }
+
+  test("a latest turn still running is all that is shown, and asked for", async () => {
+    const running = [turns[0], { ...turn([userItem("q3", "u3")], "inProgress"), id: "t3" }];
+    const { request, asked } = codex(running);
+    const { selection } = await readPeek(request, "thr-1", 2, false);
+    expect(ids(selection.items)).toEqual(["u3"]);
+    expect(asked.find((a) => a.method === "thread/items/list")?.turnId).toBe("t3");
+  });
+
+  test("a Codex that cannot list items is asked for the whole thread; an empty one shows nothing", async () => {
+    const small = [{ ...turn([userItem("q1", "u1"), image("i1", 4), agentItem("a1", "a1")]), id: "t1" }];
+    const { selection } = await readPeek(codex(small, { lists: false }).request, "thr-1", 5, true);
+    expect(ids(selection.items)).toEqual(["u1", "i1", "a1"]);
+    expect(selection.items.map(image64)).toEqual([0, 0, 0]);
+    expect((await readPeek(codex([]).request, "thr-1", 5, true)).selection).toEqual({ items: [], totalItems: 0, truncated: false });
+  });
+
+  test("one item larger than a reply fails, and the error says so", async () => {
+    const failed = await readPeek(codex([{ ...turn([image("i1", 11)]), id: "t1" }]).request, "thr-1", 5, true).catch((e: unknown) => e) as Error;
+    expect(failed.message).toContain("is larger than 10 MiB");
+  });
+
+  test("an image is shown as the file it was saved to", async () => {
+    const { thread, selection } = await readPeek(codex(turns).request, "thr-1", 2, true);
+    expect(formatPeekHuman(thread, null, selection.items, selection.totalItems, false, true)).toBe("[image]: /images/i5.png\nCodex: a2");
   });
 });

@@ -35,7 +35,7 @@ bun run test:fake-models --install
 | `consult-isolation` | Two scripted local Claude message sockets and real Codex. The consult takes the original sender's answer, not the other sender's message. When an unanswered turn times out, a late reply becomes new work on the same thread. |
 | `failures` | A mid-stream model error fails the run; delaying a response triggers the CLI's timeout. |
 | `held` | A separate app-server holding a thread prevents resume with exit code 8. |
-| `large-history` | A thread whose stored history holds more generated images than one reply may carry: a turn, `kill`, a refused `peek` and a resume, all on the same broker. |
+| `large-history` | A thread whose stored history holds more generated images than one reply may carry: a turn, `kill`, a resume and `peek`, with the images shown as files, all on the same broker. |
 | `contract` | Runs the live `item/tool/call` contract against the fixture, asserting the real callback and returned answer. |
 | `shared` | Starts Codex's standard daemon in the disposable profile, discovers and attaches to it, verifies a regular turn receives a mailbox message through the installed Codex hooks, and wakes the idle thread with a second message. On Windows, run from a non-elevated terminal. |
 | `admin` | Config persistence, validation and unset; model/template/version/help output; private server health and strict shared-without-daemon diagnostic in a workspace with no broker. |
