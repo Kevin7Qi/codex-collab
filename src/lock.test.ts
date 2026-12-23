@@ -85,18 +85,33 @@ describe("a lock that names its holder", () => {
     }
   });
 
-  test("taken by another process between the look and the break is put back, still its holder's own", () => {
+  test("taken by another process while this one looked is never touched", () => {
     let releaseOther: (() => void) | undefined;
+    let taken = 0;
     fs.writeFileSync(lockPath, "gone");
     const holder = { self: () => "me", gone: (name: string) => {
       if (name !== "gone") return false;
       fs.unlinkSync(lockPath);
       releaseOther = acquireLockSync(lockPath, { holder: { self: () => "other", gone: () => false } });
+      taken = fs.statSync(lockPath).ctimeMs;
       return true;
     } };
     expect(() => acquireLockSync(lockPath, { ...quick, holder })).toThrow(LockTimeoutError);
     expect(fs.readFileSync(lockPath, "utf-8")).toBe("other");
+    expect(fs.statSync(lockPath).ctimeMs).toBe(taken); // not moved away and back either
     releaseOther!();
     expect(fs.readdirSync(dir)).toEqual([]);
   });
+
+  test("is broken by one contender at a time, and one that died at it holds nobody up", () => {
+    const holder = { self: () => "me", gone: () => true };
+    fs.writeFileSync(lockPath, "gone");
+    fs.writeFileSync(`${lockPath}.takeover`, "");
+    expect(() => acquireLockSync(lockPath, { ...quick, holder })).toThrow(LockTimeoutError);
+    expect(fs.readFileSync(lockPath, "utf-8")).toBe("gone");
+    const old = new Date(Date.now() - 61_000);
+    fs.utimesSync(`${lockPath}.takeover`, old, old);
+    acquireLockSync(lockPath, { ...quick, maxAttempts: 60, holder })();
+    expect(fs.readdirSync(dir)).toEqual([]);
+  }, 20_000);
 });

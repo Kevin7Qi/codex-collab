@@ -18,7 +18,7 @@
 //   process created (verified via inode), so a release after a stale-break
 //   cannot delete the breaker's live lock.
 
-import { openSync, closeSync, linkSync, readFileSync, unlinkSync, statSync, fstatSync, renameSync, writeSync } from "fs";
+import { openSync, closeSync, readFileSync, unlinkSync, statSync, fstatSync, renameSync, writeSync } from "fs";
 import { randomBytes } from "crypto";
 
 export interface LockOptions {
@@ -44,6 +44,8 @@ const DEFAULT_STALE_THRESHOLD_MS = 60_000;
 const MAX_WINDOWS_EPERM_ATTEMPTS = 50;
 /** How often a waiting process looks whether the holder is still there: it can take a `ps`. */
 const HOLDER_CHECK_MS = 1000;
+/** The guard is held for two looks at a file and a rename: past this its holder died in between. */
+const GUARD_STALE_MS = 60_000;
 
 /** Acquisition gave up while another process legitimately held the lock. */
 export class LockTimeoutError extends Error {
@@ -98,33 +100,52 @@ function tryBreakStaleLock(lockPath: string, staleThresholdMs: number): void {
   }
 }
 
-/** Break the lock if the process named in it is gone. Between the look and
- *  the break another contender may have done the same and taken the lock:
- *  what was moved away is checked, and a lock that is someone else's is put
- *  back (the same file, so its holder's release still finds it its own). */
-function tryBreakAbandonedLock(lockPath: string, holder: LockHolder, minAgeMs: number): void {
-  const age = lockAgeMs(lockPath);
-  if (age === null || age < minAgeMs) return;
-  let name: string;
-  try { name = readFileSync(lockPath, "utf-8"); } catch { return; }
-  // Empty: just created, or by a version that names no holder. Its age decides.
-  if (!name || !holder.gone(name)) return;
-  const tombstone = `${lockPath}.gone-${process.pid}-${randomBytes(3).toString("hex")}`;
-  try { renameSync(lockPath, tombstone); } catch { return; }
+/** The lock file as it is now: who it names, how old it is, and a key no
+ *  other lock at this path shares. Null when there is none. */
+function lookAt(lockPath: string): { name: string; age: number; key: string } | null {
   try {
-    if (readFileSync(tombstone, "utf-8") !== name) linkSync(tombstone, lockPath);
-  } catch { /* taken again meanwhile */ }
-  try { unlinkSync(tombstone); } catch { /* harmless: a unique name */ }
+    const name = readFileSync(lockPath, "utf-8");
+    const { ino, mtimeMs } = statSync(lockPath);
+    return { name, age: Date.now() - mtimeMs, key: `${ino} ${mtimeMs} ${name}` };
+  } catch {
+    return null;
+  }
+}
+
+/** Break a lock that names its holder: it is stale, or the holder is gone.
+ *  Finding that out takes time (it can start a `ps`), in which another
+ *  contender may break the lock and take it. So one contender at a time does
+ *  the breaking, under a guard of its own, and only to the very lock it
+ *  looked at: a lock in use is never moved, not even for a moment. */
+function tryBreakNamedLock(lockPath: string, staleThresholdMs: number, holder: LockHolder, goneHolderAgeMs: number): void {
+  const seen = lookAt(lockPath);
+  if (!seen) return;
+  // Unnamed: just created, or by a version that names no holder. Its age decides.
+  const abandoned = seen.age >= staleThresholdMs || (seen.age >= goneHolderAgeMs && seen.name !== "" && holder.gone(seen.name));
+  if (!abandoned) return;
+  const guardPath = `${lockPath}.takeover`;
+  let guard: number;
+  try {
+    guard = openSync(guardPath, "wx");
+  } catch {
+    tryBreakStaleLock(guardPath, GUARD_STALE_MS);
+    return;
+  }
+  try {
+    if (lookAt(lockPath)?.key === seen.key) tryBreakStaleLock(lockPath, 0);
+  } finally {
+    makeRelease(guard, guardPath)();
+  }
 }
 
 /** What a contender does between attempts to a lock someone else has. */
 function breaker(lockPath: string, staleThresholdMs: number, { holder, goneHolderAgeMs = 0 }: LockOptions = {}): () => void {
+  if (!holder) return () => tryBreakStaleLock(lockPath, staleThresholdMs);
   let nextLook = 0;
   return () => {
-    tryBreakStaleLock(lockPath, staleThresholdMs);
-    if (!holder || Date.now() < nextLook) return;
+    if (Date.now() < nextLook) return;
     nextLook = Date.now() + HOLDER_CHECK_MS;
-    tryBreakAbandonedLock(lockPath, holder, goneHolderAgeMs);
+    tryBreakNamedLock(lockPath, staleThresholdMs, holder, goneHolderAgeMs);
   };
 }
 
