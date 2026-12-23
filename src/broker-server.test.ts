@@ -278,6 +278,11 @@ process.stdin.on("data", (chunk) => {
         respond({ id: msg.id, result: { unsubscribed: [...unsubscribed], calls: [...calls], approvalAnswers: [...approvalAnswers] } });
         break;
 
+      case "mock/completeTurn":
+        respond({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: msg.params.turnId, items: [], status: "completed", error: null } } });
+        respond({ id: msg.id, result: {} });
+        break;
+
       case "mock/resolveApproval":
         respond({ method: "serverRequest/resolved", params: { threadId: msg.params.threadId, requestId: "approval-" + (approvalIdCounter - 1) } });
         respond({ id: msg.id, result: {} });
@@ -347,9 +352,6 @@ process.stdin.on("data", (chunk) => {
         if (turnCounter === 1) {
           respond({ method: "turn/started", params: { threadId: threadId, turn: { id: "turn-001", items: [], status: "inProgress", error: null } } });
           respond({ id: msg.id, error: { code: -32000, message: "simulated request failure after turn/started" } });
-          setTimeout(() => {
-            respond({ method: "turn/completed", params: { threadId: threadId, turn: { id: "turn-001", items: [], status: "completed", error: null } } });
-          }, 400);
         } else {
           respond({ id: msg.id, result: { turn: { id: "turn-002", items: [], status: "inProgress", error: null } } });
           respond({ method: "turn/started", params: { threadId: threadId, turn: { id: "turn-002", items: [], status: "inProgress", error: null } } });
@@ -3286,8 +3288,9 @@ setInterval(() => {}, 1000);
         }
         expect(refused).toBe(true);
 
-        // Turn 1's completion (mock replays it at +400ms) frees the thread —
-        // the reservation is held until the turn really ends, not forever.
+        // Turn 1's completion frees the thread — the reservation is held
+        // until the turn really ends, not forever.
+        await other.request("mock/completeTurn", { threadId: "thread-001", turnId: "turn-001" });
         let second: { turn: { id: string } } | null = null;
         const deadline = Date.now() + 8000;
         while (Date.now() < deadline && !second) {

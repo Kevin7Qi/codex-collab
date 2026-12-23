@@ -65,7 +65,7 @@ function withFixtureEvidence(register: typeof bunTest) {
       await fn();
     } catch (error) {
       try { console.error(fixtureEvidence(name, trace)); } catch (diagnosticError) {
-        console.error(`Could not read Windows fixture evidence for ${name}:`, diagnosticError);
+        console.error(`Could not read the fixture evidence for ${name}:`, diagnosticError);
       }
       throw error;
     } finally {
@@ -74,9 +74,9 @@ function withFixtureEvidence(register: typeof bunTest) {
   }, options);
 }
 
-const test = onWindows ? Object.assign(withFixtureEvidence(bunTest), {
+const test = Object.assign(withFixtureEvidence(bunTest), {
   skipIf: (condition: boolean) => withFixtureEvidence(bunTest.skipIf(condition)),
-}) : bunTest;
+});
 
 const fixturePath = (bin: string) => [bin, process.env.PATH ?? ""].join(delimiter);
 // Each case spawns the CLI; the reaper cases also wait out a linger.
@@ -590,7 +590,7 @@ function taskIdOf(stdout: string): string {
 }
 
 function fixtureEvidence(name: string, trace: FixtureTrace): string {
-  const out = [`Windows fixture evidence: ${name}`];
+  const out = [`Fixture evidence: ${name}`];
   const taskIds = new Set<string>();
   for (const { command, result } of trace.commands.slice(-6)) {
     const { stdout, stderr, code } = result();
@@ -836,11 +836,16 @@ beforeAll(async () => {
       watcher.unref();
       await import(${JSON.stringify(installedCli)});
     `);
-    const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe", windowsHide: true });
-    const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
-    if (status !== 0) throw new Error(stderr || "Could not build the Claude fixture");
+    // A build takes about 3 s and has been seen to hang on CI: one that takes
+    // far longer is stopped and tried once more.
+    for (let attempt = 1; ; attempt++) {
+      const build = Bun.spawn([process.execPath, "build", join(import.meta.dir, "..", "session-fixture.ts"), "--compile", "--outfile", join(TEST_HOME, "claude.exe")], { cwd: TEST_HOME, stderr: "pipe", windowsHide: true, timeout: 20_000, killSignal: "SIGKILL" });
+      const [status, stderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
+      if (status === 0) break;
+      if (attempt === 2) throw new Error(stderr || "Could not build the Claude fixture");
+    }
   }
-});
+}, 60_000);
 
 // Windows kill terminates without dispatching the CLI's signal handler.
 function signalCli(pid: number, signal: "SIGTERM" | "SIGINT" = "SIGTERM"): void {
