@@ -58,6 +58,9 @@ test.skipIf(!onWindows)("peer status probes named-pipe liveness", async () => {
 // answer set or clear the variable themselves.
 const prevPeerEnv = process.env.CODEX_COLLAB_PEER;
 beforeAll(() => { process.env.CODEX_COLLAB_PEER = "on"; });
+// In a folder that does not exist, so nothing is saved.
+beforeAll(() => { process.env.CODEX_COLLAB_CLAUDE_VERSION_FILE = join(tmpdir(), "codex-collab-none", "claude-version.json"); });
+afterAll(() => { delete process.env.CODEX_COLLAB_CLAUDE_VERSION_FILE; });
 // No alias ships, so the alias tests bring one.
 beforeAll(() => { MODEL_ALIASES.quick = "gpt-test-quick"; });
 afterAll(() => { delete MODEL_ALIASES.quick; });

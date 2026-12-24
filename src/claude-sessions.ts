@@ -26,7 +26,6 @@ import { acquireLockSync } from "./lock";
 import { carryCodexTrust, codexTrustNote, type SpawnTrustSetting } from "./claude-trust";
 import { claudeExecutable, isCodexCollabSocket, procIdentity, entryProcStart, sessionsDir, workspaceSuffix, type ProcProbes } from "./claude-registry";
 import { isLocalWindowsPipe, localSocketAcceptsConnections } from "./local-ipc";
-import { ASIDE_TIMEOUT_MS } from "./process";
 import { WorkspaceLauncherError } from "./windows-launcher";
 import { replaceFileSync } from "./atomic-replace";
 
@@ -197,20 +196,15 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
   } catch {
     return [];
   }
-  // Another session's folder where git hangs (a share that is gone, say) is
-  // not this workspace, and does not keep the others from being listed.
-  const workspaceOf = (cwd: string): string | null => {
-    try { return resolveWorkspaceDir(cwd, ASIDE_TIMEOUT_MS); } catch { return null; }
-  };
   const ours = opts.all ? null : resolveWorkspaceDir(opts.cwd);
   const callers = ours ?? resolveWorkspaceDir(opts.cwd);
   // Each workspace's records, read once.
   const records = new Map<string, SpawnedSession[]>();
   const spawnedFor = (cwd: string): SpawnedSession[] => {
     if (!opts.stateDir) return [];
-    const workspace = opts.all && cwd && existsSync(cwd) ? workspaceOf(cwd) : callers;
-    if (workspace === null) return []; // nor is it known where its records are
-    const stateDir = workspace !== callers ? (opts.stateDirOf ?? resolveStateDir)(cwd) : opts.stateDir;
+    const stateDir = opts.all && cwd && existsSync(cwd) && resolveWorkspaceDir(cwd) !== callers
+      ? (opts.stateDirOf ?? resolveStateDir)(cwd)
+      : opts.stateDir;
     let list = records.get(stateDir);
     if (list === undefined) {
       list = readSpawnedSessions(stateDir);
@@ -234,7 +228,7 @@ export async function listClaudeSessions(opts: { cwd: string; all?: boolean; sta
     if (ours !== null) {
       // A cwd that no longer exists cannot be in this workspace.
       if (!cwd || !existsSync(cwd)) continue;
-      if (workspaceOf(cwd) !== ours) continue;
+      if (resolveWorkspaceDir(cwd) !== ours) continue;
     }
     const identity = procIdentity(entry, probes);
     const liveness = process.platform === "win32" && identity === "unverifiable"

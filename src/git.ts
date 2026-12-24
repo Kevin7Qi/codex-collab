@@ -1,14 +1,16 @@
 // src/git.ts — Git operations for review scoping
 
 import { spawnSync } from "child_process";
-import { ANSWER_TIMEOUT_MS, ranOutOfTime } from "./process";
+import { answerTimeout, ranOutOfTime } from "./process";
+
+const TIMEOUT_MS = answerTimeout(30_000);
 
 /** Run a git command synchronously. Throws when it gives no answer in time:
  *  taken for a "no", that would review against the wrong branch. */
 function git(args: string[], cwd: string): { stdout: string; status: number | null } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf-8", timeout: ANSWER_TIMEOUT_MS, windowsHide: true });
+  const result = spawnSync("git", args, { cwd, encoding: "utf-8", timeout: TIMEOUT_MS, windowsHide: true });
   if (ranOutOfTime(result.error)) {
-    throw new Error(`git did not answer within ${ANSWER_TIMEOUT_MS / 1000} s (git ${args.join(" ")}). Try again, or name the branch to review against with --base.`);
+    throw new Error(`git did not answer within ${TIMEOUT_MS / 1000} s (git ${args.join(" ")}). Try again, or name the branch to review against with --base.`);
   }
   return { stdout: (result.stdout ?? "").trim(), status: result.status };
 }

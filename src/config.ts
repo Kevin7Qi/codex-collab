@@ -1,12 +1,12 @@
 // src/config.ts — Configuration for codex-collab
 
 import { homedir, tmpdir } from "os";
-import { join, basename, resolve, sep } from "path";
+import { join, basename, dirname, resolve, sep } from "path";
 import { createHash } from "crypto";
-import { realpathSync, existsSync, readFileSync, readdirSync } from "fs";
+import { realpathSync, existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { spawnSync } from "child_process";
 import pkg from "../package.json";
-import { ANSWER_TIMEOUT_MS, ranOutOfTime } from "./process";
+import { answerTimeout, ranOutOfTime } from "./process";
 
 function getHome(): string {
   const home = homedir();
@@ -193,36 +193,47 @@ export function validateId(id: string): string {
 // a single command resolves it several times (resolveStateDir, workspaceDirName,
 // and the migration cwd-scope filter all call this on every invocation). Cache
 // by cwd so the `git` subprocess spawns at most once per cwd instead of 2-3×.
-const workspaceDirCache = new Map<string, string | Error>();
+const workspaceDirCache = new Map<string, string>();
+
+/** The root of the repository `cwd` is in, as git would name it, without
+ *  asking git: the nearest folder up that holds a `.git` (a file in a
+ *  worktree or submodule). Null outside a repository. git alone knows of the
+ *  settings that move a work tree elsewhere, so it is asked first. */
+export function findRepositoryRoot(cwd: string): string | null {
+  let dir: string;
+  try { dir = realpathSync.native(cwd); } catch { return null; }
+  for (;;) {
+    try {
+      const git = join(dir, ".git");
+      if (statSync(git).isFile() || existsSync(join(git, "HEAD"))) {
+        return process.platform === "win32" ? dir.replaceAll("\\", "/") : dir;
+      }
+    } catch { /* none here */ }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    dir = parent;
+  }
+}
 
 /**
- * Find workspace root by running `git rev-parse --show-toplevel`.
- * If not in a git repo, returns the resolved (realpath) cwd. Throws when git
- * gives no answer in time.
- * Memoized per cwd — the result is stable within a process, and a git that
- * hangs is waited for once.
+ * Find workspace root by running `git rev-parse --show-toplevel`, or, when
+ * git does not answer in time, by looking for the repository ourselves.
+ * If not in a git repo, returns the resolved (realpath) cwd.
+ * Memoized per cwd — the result is stable within a process.
  */
-export function resolveWorkspaceDir(cwd: string, timeoutMs = ANSWER_TIMEOUT_MS): string {
+export function resolveWorkspaceDir(cwd: string): string {
   const cached = workspaceDirCache.get(cwd);
-  if (cached instanceof Error) throw cached;
   if (cached !== undefined) return cached;
   const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd,
     encoding: "utf-8",
-    timeout: timeoutMs,
+    timeout: answerTimeout(5000),
     windowsHide: true,
   });
-  if (ranOutOfTime(result.error)) {
-    // The folder itself would be a guess, and in a repository's subfolder a
-    // wrong one: another workspace, without its threads and sessions.
-    const error = new Error(`git did not answer within ${timeoutMs / 1000} s in ${cwd}, so it is not known which workspace this is. Try again; if it keeps happening, see what holds up 'git rev-parse --show-toplevel' there.`);
-    workspaceDirCache.set(cwd, error);
-    throw error;
-  }
-  let wsRoot: string;
-  if (result.status === 0 && result.stdout) {
-    wsRoot = result.stdout.trim();
-  } else {
+  let wsRoot = result.status === 0 && result.stdout ? result.stdout.trim()
+    : ranOutOfTime(result.error) ? findRepositoryRoot(cwd)
+    : null;
+  if (!wsRoot) {
     // Canonicalize like git does (it returns the physical path) so state-dir
     // hashing is stable across symlinked cwds — e.g. macOS's /var → /private/var.
     const resolved = resolve(cwd);

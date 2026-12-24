@@ -9,12 +9,13 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, readlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
-import { ASIDE_TIMEOUT_MS, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
+import { replaceFileSync } from "./atomic-replace";
+import { answerTimeout, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
 import { findWindowsLauncher } from "./windows-launcher";
 
 export function sessionsDir(): string {
@@ -268,31 +269,82 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
+/** The oldest Claude Code that can carry peer messages here. */
+export function messagingFloor(): string {
+  return process.platform === "win32" ? WINDOWS_MESSAGING_FLOOR : MESSAGING_FLOOR;
+}
+
+/** The last answer of `claude --version`, and the file that gave it. */
+interface SavedClaudeVersion {
+  file: string;
+  size: number;
+  mtimeMs: number;
+  /** When it was asked (ms since epoch). */
+  at: number;
+  /** Null: it did not answer in time. */
+  version: string | null;
+}
+
+/** How long a saved answer stands while the file is unchanged: behind a
+ *  launcher that never changes, Claude Code may have been updated. */
+const SAVED_VERSION_KEEP_MS = 24 * 3600_000;
+
 /** The installed Claude Code's version, or null when it cannot be determined
  *  (not installed, not on PATH, or output we do not recognize).
  *
- *  Memoized: this shells out, and it is asked once per render and once per
- *  broker start. A version that changes under a running process is a Claude
- *  Code upgrade, which `skill sync` notices separately. */
+ *  Every `run` and every broker start need it, and it changes only with an
+ *  update of Claude Code, which replaces the file: the answer is saved, and
+ *  asked for again when the file is another or the answer a day old. An
+ *  answer that keeps messaging off is not saved, so that an update shows at
+ *  the next command whatever it did to the file. */
 let claudeVersionCache: { value: string | null; timedOut: boolean } | null = null;
 
 export function claudeCodeVersion(): string | null {
-  if (claudeVersionCache) return claudeVersionCache.value;
+  claudeVersionCache ??= readClaudeVersion();
+  return claudeVersionCache.value;
+}
+
+function readClaudeVersion(): { value: string | null; timedOut: boolean } {
+  const bin = claudeExecutable();
+  const found = bin && (process.platform === "win32" ? bin : Bun.which(bin, { PATH: process.env.PATH ?? "" }));
+  if (!found) return { value: null, timedOut: false };
+  // Override for tests, which are not to write among the user's files.
+  const savedIn = process.env.CODEX_COLLAB_CLAUDE_VERSION_FILE ?? join(config.dataDir, "claude-version.json");
+  let installed: Pick<SavedClaudeVersion, "file" | "size" | "mtimeMs"> | null = null;
+  try {
+    const file = realpathSync(found);
+    const { size, mtimeMs } = statSync(file);
+    installed = { file, size, mtimeMs };
+    const saved = JSON.parse(readFileSync(savedIn, "utf-8")) as SavedClaudeVersion;
+    const age = Date.now() - saved.at;
+    if (saved.file === file && saved.size === size && saved.mtimeMs === mtimeMs && age >= 0 && age < SAVED_VERSION_KEEP_MS
+      && (saved.version === null || typeof saved.version === "string")) {
+      return { value: saved.version, timedOut: saved.version === null };
+    }
+  } catch { /* none saved */ }
   let value: string | null = null;
   let timedOut = false;
   try {
     // `claude --version` prints e.g. "2.1.241 (Claude Code)".
-    const bin = claudeExecutable();
-    const out = bin && execFileSync(bin, ["--version"], {
+    const out = execFileSync(found, ["--version"], {
       encoding: "utf-8",
-      timeout: ASIDE_TIMEOUT_MS,
+      // The broker asks before it listens, while a command waits for it
+      // (`brokerReadyTimeout`): well within that.
+      timeout: answerTimeout(10_000),
       stdio: ["ignore", "pipe", "ignore"],
       windowsHide: true,
     });
-    value = out ? /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null : null;
-  } catch (e) { timedOut = ranOutOfTime(e); /* else absent, or not executable */ }
-  claudeVersionCache = { value, timedOut };
-  return value;
+    value = /(\d+\.\d+\.\d+)/.exec(out)?.[1] ?? null;
+  } catch (e) { timedOut = ranOutOfTime(e); /* else not executable */ }
+  if (installed && (timedOut || (value !== null && compareVersions(value, messagingFloor()) >= 0))) {
+    // Never makes the data folder: an uninstall may just have removed it.
+    const tmp = `${savedIn}.tmp-${process.pid}`;
+    try {
+      writeFileSync(tmp, JSON.stringify({ ...installed, at: Date.now(), version: value } satisfies SavedClaudeVersion) + "\n");
+      replaceFileSync(tmp, savedIn);
+    } catch { /* asked again next time */ }
+  }
+  return { value, timedOut };
 }
 
 /** Whether `claudeCodeVersion` found Claude Code, and had no answer in time. */

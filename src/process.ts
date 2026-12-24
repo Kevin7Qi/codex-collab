@@ -8,15 +8,14 @@ import { spawnSync } from "child_process";
 
 const isWindows = process.platform === "win32";
 
-/** How long a program that only answers a question (`git rev-parse`,
- *  `claude --version`) is given. This is for one that hangs, never a measure
- *  of how fast it should be: on some machines a program takes several
- *  seconds just to start. */
-export const ANSWER_TIMEOUT_MS = Number(process.env.CODEX_COLLAB_ANSWER_TIMEOUT_MS) || 30_000;
-
-/** The same, for an answer the work can go on without: it is not to hold up a
- *  command for long, nor a broker, which has `brokerReadyTimeout` to start. */
-export const ASIDE_TIMEOUT_MS = Math.min(ANSWER_TIMEOUT_MS, 10_000);
+/** The `timeout` of a program that only answers a question (`git rev-parse`,
+ *  `claude --version`). It is for one that hangs, and says nothing of how fast
+ *  a program should be: on some machines one takes seconds just to start. So
+ *  running out of it is never taken for an answer (`ranOutOfTime`). The
+ *  variable is a test seam. */
+export function answerTimeout(ms: number): number {
+  return Number(process.env.CODEX_COLLAB_ANSWER_TIMEOUT_MS) || ms;
+}
 
 /** Whether a program run with a `timeout` was stopped by it: it gave no
  *  answer, which is not the answer that something is missing. */

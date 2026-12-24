@@ -1,12 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
-import { buildRegistryEntry, registryProcStart } from "./claude-registry";
-import { config } from "./config";
+import { findRepositoryRoot } from "./config";
 import { getDefaultBranch } from "./git";
-import { ASIDE_TIMEOUT_MS } from "./process";
 
 describe("getDefaultBranch", () => {
   test("returns 'main' for this repo", () => {
@@ -41,58 +39,94 @@ describe("getDefaultBranch", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("a program slower than its limit", () => {
-  // Its answer is missing, and is not guessed: each of these guesses was once made.
-  const ask = (program: "git" | "claude", code: string, limitMs: number) => {
-    const dir = mkdtempSync(join(tmpdir(), "cc-slow-"));
+describe("findRepositoryRoot", () => {
+  test("names the folder git names, wherever in it one is", () => {
+    const root = mkdtempSync(join(tmpdir(), "cc-root-"));
+    const git = (cwd: string, ...args: string[]) =>
+      spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: join(root, cwd), encoding: "utf-8", windowsHide: true });
     try {
-      const real = Bun.which(program);
-      writeFileSync(join(dir, program), `#!/bin/sh\nsleep 1\n${program === "git" ? `exec "${real}" "$@"` : 'echo "2.1.355 (Claude Code)"'}\n`, { mode: 0o755 });
-      const r = spawnSync(process.execPath, ["-e", code], {
-        cwd: import.meta.dir, encoding: "utf-8", windowsHide: true,
-        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, CODEX_COLLAB_ANSWER_TIMEOUT_MS: String(limitMs) },
-      });
-      return r.stdout + r.stderr;
+      for (const d of ["repo/sub/deep", "repo/nested/in", "repo/not-one/.git", "repo/not-one/in", "plain"]) mkdirSync(join(root, d), { recursive: true });
+      git("repo", "init", "-q");
+      git("repo/nested", "init", "-q");
+      git("repo", "commit", "-q", "--allow-empty", "-m", "first");
+      expect(git("repo", "worktree", "add", "-q", join(root, "tree")).status).toBe(0);
+      mkdirSync(join(root, "tree", "in"));
+      for (const d of ["repo", "repo/sub/deep", "repo/nested/in", "repo/not-one/in", "tree/in"]) {
+        const asked = git(d, "rev-parse", "--show-toplevel").stdout.trim();
+        expect(asked).not.toBe("");
+        expect(findRepositoryRoot(join(root, d))).toBe(asked);
+      }
+      expect(git("plain", "rev-parse", "--show-toplevel").status).not.toBe(0);
+      expect(findRepositoryRoot(join(root, "plain"))).toBeNull();
+      expect(findRepositoryRoot(join(root, "gone"))).toBeNull();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+});
+
+describe.skipIf(process.platform === "win32")("a program slower than its limit", () => {
+  /** Run `code` in this folder with a stand-in for `program` first on PATH,
+   *  in a home of its own. */
+  const withStandIn = <T>(program: string, script: string, use: (run: (code: string, limitMs?: number) => string, dir: string) => T): T => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-slow-")));
+    try {
+      mkdirSync(join(dir, ".codex-collab"));
+      writeFileSync(join(dir, program), `#!/bin/sh\necho asked >> "${join(dir, "asked")}"\n${script}\n`, { mode: 0o755 });
+      return use((code, limitMs) => {
+        const { CODEX_COLLAB_PEER: _peer, ...env } = process.env;
+        const r = spawnSync(process.execPath, ["-e", code], {
+          cwd: import.meta.dir, encoding: "utf-8", windowsHide: true,
+          env: { ...env, HOME: dir, PATH: `${dir}:${env.PATH}`, ...(limitMs ? { CODEX_COLLAB_ANSWER_TIMEOUT_MS: String(limitMs) } : {}) },
+        });
+        return (r.stdout + r.stderr).trim();
+      }, dir);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   };
   const from = (file: string, name: string) => `const { ${name} } = await import(${JSON.stringify(join(import.meta.dir, file))});`;
 
-  test("git: the workspace and the default branch are errors, and right once it answers", () => {
-    const workspace = `${from("config.ts", "resolveWorkspaceDir")} console.log(resolveWorkspaceDir(process.cwd()));`;
-    expect(ask("git", workspace, 100)).toContain("it is not known which workspace this is");
-    expect(ask("git", workspace, 20_000).trim()).toBe(realpathSync(join(import.meta.dir, "..")));
-    const branch = `${from("git.ts", "getDefaultBranch")} console.log(getDefaultBranch(process.cwd()));`;
-    expect(ask("git", branch, 100)).toContain("name the branch to review against with --base");
+  test("git: a subfolder's workspace is the repository all the same; the branch to review against is not guessed", () => {
+    withStandIn("git", `sleep 1; exec "${Bun.which("git")}" "$@"`, (run) => {
+      expect(run(`${from("config.ts", "resolveWorkspaceDir")} console.log(resolveWorkspaceDir(process.cwd()));`, 100)).toBe(realpathSync(join(import.meta.dir, "..")));
+      expect(run(`${from("git.ts", "getDefaultBranch")} console.log(getDefaultBranch(process.cwd()));`, 100)).toContain("name the branch to review against with --base");
+    });
   }, 30_000);
 
-  test("git: another session's folder where it hangs does not keep the sessions from being listed", () => {
-    const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-slow-")));
-    try {
-      for (const d of ["bin", "registry", "hangs", "state"]) mkdirSync(join(dir, d));
-      writeFileSync(join(dir, "bin", "git"), `#!/bin/sh\ncase "$(pwd -P)" in */hangs) echo asked >> ${join(dir, "asked")}; sleep 1;; esac\nexec "${Bun.which("git")}" "$@"\n`, { mode: 0o755 });
-      writeFileSync(join(dir, "registry", `${process.pid}.json`), JSON.stringify(buildRegistryEntry({
-        pid: process.pid, cwd: join(dir, "hangs"), name: "elsewhere", socketPath: join(dir, "s.sock"),
-        version: "2.1.355", procStart: registryProcStart(process.pid), sessionId: "00000000-0000-4000-8000-000000000001",
-      })));
-      const list = (all: boolean) => {
-        const r = spawnSync(process.execPath, ["-e", `${from("claude-sessions.ts", "listClaudeSessions")} const list = () => listClaudeSessions({ cwd: ${JSON.stringify(import.meta.dir)}, all: ${all}, stateDir: ${JSON.stringify(join(dir, "state"))} }); await list(); console.log(JSON.stringify((await list()).map((s) => s.name)));`], {
-          encoding: "utf-8", windowsHide: true,
-          env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, CODEX_COLLAB_SESSIONS_DIR: join(dir, "registry"), CODEX_COLLAB_ANSWER_TIMEOUT_MS: "500" },
-        });
-        return (r.stdout + r.stderr).trim();
-      };
-      expect(list(true)).toBe('["elsewhere"]');
-      expect(list(false)).toBe("[]");
-      // Twice in each of two commands, and waited for once in each.
-      expect(readFileSync(join(dir, "asked"), "utf-8")).toBe("asked\nasked\n");
-    } finally { rmSync(dir, { recursive: true, force: true }); }
+  const messaging = `${from("peer.ts", "messagingSupported")} console.log(JSON.stringify(messagingSupported()));`;
+  const answering = (version: string) => `echo "${version} (Claude Code)"`;
+  const asked = (dir: string) => readFileSync(join(dir, "asked"), "utf-8").split("\n").length - 1;
+
+  test("claude: messaging stays on, and no command waits for it again", () => {
+    withStandIn("claude", "exec sleep 20", (run, dir) => {
+      for (let i = 0; i < 2; i++) expect(JSON.parse(run(messaging, 300))).toEqual({ ok: true, reason: expect.stringContaining("did not answer") });
+      expect(asked(dir)).toBe(1);
+    });
   }, 30_000);
 
-  test("claude: messaging stays on, and a broker still starts in time", () => {
-    const messaging = `${from("peer.ts", "messagingSupported")} console.log(JSON.stringify(messagingSupported()));`;
-    expect(JSON.parse(ask("claude", messaging, 100))).toEqual({ ok: true, reason: expect.stringContaining("did not answer 'claude --version' within 0.1 s") });
-    // The broker asks before it listens, and its app-server has to start too.
-    expect(ASIDE_TIMEOUT_MS).toBeLessThanOrEqual(config.brokerReadyTimeout / 3);
-    expect(ask("claude", messaging, 20_000).trim()).toBe('{"ok":true,"reason":""}');
+  test("claude's version is asked for again only when its file changed or a day has passed", () => {
+    withStandIn("claude", answering("2.1.355"), (run, dir) => {
+      const saved = join(dir, ".codex-collab", "claude-version.json");
+      const supported = () => { expect(run(messaging)).toBe('{"ok":true,"reason":""}'); return asked(dir); };
+      expect([supported(), supported()]).toEqual([1, 1]);
+      utimesSync(join(dir, "claude"), new Date(), new Date(Date.now() + 5000));
+      expect([supported(), supported()]).toEqual([2, 2]);
+      const day = JSON.parse(readFileSync(saved, "utf-8"));
+      writeFileSync(saved, JSON.stringify({ ...day, at: day.at - 24 * 3600_000 }));
+      expect([supported(), supported()]).toEqual([3, 3]);
+      writeFileSync(saved, "{ not json");
+      expect([supported(), supported()]).toEqual([4, 4]);
+    });
+  }, 30_000);
+
+  test("a claude too old for messaging is asked every time, so that its update shows at once", () => {
+    withStandIn("claude", answering("2.0.1"), (run, dir) => {
+      for (let i = 0; i < 2; i++) expect(run(messaging)).toContain("Claude Code 2.0.1 is older than");
+      expect(asked(dir)).toBe(2);
+    });
+  }, 30_000);
+
+  test("saving the version never makes codex-collab's folder", () => {
+    withStandIn("claude", answering("2.1.355"), (run, dir) => {
+      rmSync(join(dir, ".codex-collab"), { recursive: true });
+      expect(run(`${messaging} console.log((await import("fs")).existsSync(${JSON.stringify(join(dir, ".codex-collab"))}));`)).toBe('{"ok":true,"reason":""}\nfalse');
+    });
   }, 30_000);
 });
