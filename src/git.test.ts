@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync, utimesSync } from "fs";
-import { devNull, tmpdir } from "os";
+import { tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { findRepositoryRoot } from "./config";
@@ -44,12 +44,13 @@ describe("findRepositoryRoot", () => {
     const root = mkdtempSync(join(tmpdir(), "cc-root-"));
     // None of the caller's own settings: run from a git hook, GIT_DIR would
     // have these commands commit to the repository the hook runs in.
-    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))), GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1" };
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))), GIT_CONFIG_GLOBAL: join(root, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1" };
     const git = (cwd: string, ...args: string[]) =>
       spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: join(root, cwd), encoding: "utf-8", windowsHide: true, env });
     const names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"];
     const own = names.map((name) => [name, process.env[name]] as const);
     try {
+      writeFileSync(join(root, "gitconfig"), "");
       for (const name of names) delete process.env[name];
       for (const d of ["repo/sub/deep", "repo/nested/in", "repo/not-one/.git", "repo/not-one/in", "plain"]) mkdirSync(join(root, d), { recursive: true });
       git("repo", "init", "-q");
