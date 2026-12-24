@@ -27,3 +27,11 @@ codex-collab is a local CLI. It runs as your OS user, drives Codex through the `
 - **Transcripts, run logs and approval records.** Those under `~/.codex-collab/` may contain workspace code or secrets and should stay private to your user.
 
 A bug that breaks one of these is a vulnerability. Choosing a permissive setting yourself (for example `--sandbox danger-full-access` or approval `never`) is not.
+
+**What you accept by using it**
+
+codex-collab exists so that Codex and Claude Code can work together without asking you at every step. Messages pass freely between them. Permissions do not come along: Codex keeps its sandbox, and Claude decides what to do about a message under its own permission rules. Some settings give up more than that:
+
+- **`config codex-rule on`** lets Codex message Claude, and start Claude Code sessions, without asking you. A session starts with the project's own Claude Code settings, hooks included, and Codex can write those files from its sandbox. So with this on, treat Codex as able to run commands outside its sandbox in folders you trust in Claude Code. With `spawn-trust codex` as well, that includes every folder you trust in Codex.
+- **Network access in Codex's sandbox** (`network_access = true` in Codex's config; off by default) also lets sandboxed commands connect to codex-collab's local sockets, and through them ask for a Codex turn with full access.
+- **A project folder on your `PATH`**, such as an activated virtual environment, can hold a program Codex put there. codex-collab, Codex itself and your own shell would all run it. On Windows, codex-collab skips a `codex` or `claude` found inside the project.

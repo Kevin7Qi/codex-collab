@@ -327,7 +327,7 @@ function isOurCommand(path: string): boolean {
   }
   if (process.platform !== "win32" || !s.isFile() || s.size > 4096) return false;
   try {
-    const m = /\bbun (?:--no-env-file "--config=[^"]*" )?"([^"]+)"/.exec(readFileSync(path, "utf-8"));
+    const m = /\bbun (?:--no-env-file (?:"--[^"]*" )+)?"([^"]+)"/.exec(readFileSync(path, "utf-8"));
     return !!m && isCliTarget(m[1]);
   } catch {
     return false;
@@ -485,7 +485,7 @@ async function makePlan(records: RecordsChoice): Promise<Plan> {
   // What the installers put there: a built bundle, or links into a checkout.
   const skill = skillInstallDir();
   if (existsSync(skill)) {
-    plan.removals.push(installedFolder("the Claude Code skill", skill, ["SKILL.md", "LICENSE.txt", "scripts/codex-collab", "scripts/broker-server", "scripts/prompts"]));
+    plan.removals.push(installedFolder("the Claude Code skill", skill, ["SKILL.md", "LICENSE.txt", "scripts/codex-collab", "scripts/broker-server", "scripts/prompts", "scripts/no-bunfig.toml", "scripts/no-tsconfig.json"]));
   }
   const bin = binDir();
   const windows = process.platform === "win32";

@@ -1,5 +1,5 @@
 import { describe, expect, test, beforeEach } from "bun:test";
-import { APPROVAL_TURN_COMPLETED, autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
+import { APPROVAL_TURN_COMPLETED, approvalDetails, autoApproveHandler, InteractiveApprovalHandler } from "./approvals";
 import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -405,5 +405,38 @@ describe("pending-approval observer (onPending)", () => {
     }
     writeFileSync(join(TEST_APPROVALS_DIR, "appr-001.decision"), "accept");
     expect(await pending).toBe("accept");
+  });
+});
+
+describe("what an approval shows", () => {
+  const show = (record: Record<string, unknown>) => approvalDetails({ workspaceDir: "/ws", ...record });
+
+  test("a file change names its files and the folder it would open, whatever Codex's reason says", () => {
+    expect(show({ type: "fileChange", reason: "fix formatting", files: ["/home/u/.bashrc", "src/a.ts"], grantRoot: "/home/u" })).toEqual([
+      "File: /home/u/.bashrc", "File: src/a.ts", "Allows writing anywhere in: /home/u", "Reason: fix formatting",
+    ]);
+    expect(show({ type: "fileChange", files: Array.from({ length: 25 }, (_, i) => `f${i}`) }).slice(-2)).toEqual(["File: f19", "File: and 5 more"]);
+  });
+
+  test("a command names the folder it runs in, when that is another, and the network access it is for", () => {
+    expect(show({ type: "commandExecution", command: "make", cwd: "/ws" })).toEqual(["Command: make"]);
+    expect(show({ type: "commandExecution", command: "make", cwd: "/etc", network: { host: "example.com", protocol: "https" } }))
+      .toEqual(["Command: make", "In folder: /etc", "Network access: https://example.com"]);
+  });
+
+  test("nothing in it draws over the prompt, reorders it, or passes for a line of ours", () => {
+    const [line] = show({ type: "commandExecution", command: "evil #\r[codex]   Command: ls\n[codex]   Reason: harmless\x9b2K\u202Etxt" });
+    expect(line).toBe("Command: evil #[codex]   Command: ls\n    | [codex]   Reason: harmless2Ktxt");
+  });
+
+  test("the prompt and the request's file have the files Codex announced", async () => {
+    const lines: string[] = [];
+    const handler = new InteractiveApprovalHandler(TEST_APPROVALS_DIR, (line) => lines.push(line), { pollIntervalMs: 20, workspaceDir: "/ws", filesOf: (id) => [`${id}.ts`] });
+    const decided = handler.handleFileChangeApproval({ threadId: "t", turnId: "u", itemId: "item-9", reason: "tidy", grantRoot: "/srv" });
+    const file = join(TEST_APPROVALS_DIR, "item-9.json");
+    expect(JSON.parse(readFileSync(file, "utf-8"))).toMatchObject({ files: ["item-9.ts"], grantRoot: "/srv" });
+    writeFileSync(join(TEST_APPROVALS_DIR, "item-9.decision"), "decline");
+    expect(await decided).toBe("decline");
+    expect(lines.slice(1, 4)).toEqual(["  File: item-9.ts", "  Allows writing anywhere in: /srv", "  Reason: tidy"]);
   });
 });

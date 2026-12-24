@@ -46,7 +46,10 @@ $installAction = if ($isUpgrade) { "Updating existing" } else { "Installing new"
 $installDone = if ($isUpgrade) { "Updated" } else { "Installed" }
 
 # An older Bun fails in ways nobody would trace back to Bun; say so now.
-& bun (Join-Path $RepoDir "scripts\check-bun.ts")
+# Bun reads files of the folder it is started in, which may be any project of
+# the user's: see src\bun-options.ts
+$bunOptions = @("--no-env-file", "--config=$(Join-Path $RepoDir 'src\no-bunfig.toml')", "--tsconfig-override=$(Join-Path $RepoDir 'src\no-tsconfig.json')")
+& bun @bunOptions (Join-Path $RepoDir "scripts\check-bun.ts")
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 # Install dependencies
@@ -79,7 +82,7 @@ function Generate-SkillMd {
     try {
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         $skillHost = if ($Codex) { "codex" } else { "claude" }
-        $lines = & bun $Entry skill render --host $skillHost
+        $lines = & bun @bunOptions $Entry skill render --host $skillHost
         if ($LASTEXITCODE -ne 0) { throw "'skill render' failed with exit code $LASTEXITCODE" }
     } finally {
         [Console]::OutputEncoding = $prevEncoding
@@ -135,6 +138,7 @@ if ($Dev) {
     # Build CLI and broker server
     $cliBuild = Join-Path $skillBuild "scripts\codex-collab"
     $brokerBuild = Join-Path $skillBuild "scripts\broker-server"
+    Push-Location $RepoDir
     try {
         bun build (Join-Path $RepoDir "src\cli.ts") --outfile $cliBuild --target bun
         if ($LASTEXITCODE -ne 0) { throw "'bun build cli' failed with exit code $LASTEXITCODE" }
@@ -143,13 +147,15 @@ if ($Dev) {
     } catch {
         Write-Host "Error: $_"
         exit 1
+    } finally {
+        Pop-Location
     }
 
     # Prepend shebangs if missing (needed for Unix execution; harmless on Windows with Bun)
     foreach ($built in @($cliBuild, $brokerBuild)) {
         $content = Get-Content $built -Raw
         if (-not $content.StartsWith("#!/")) {
-            [System.IO.File]::WriteAllText($built, "#!/usr/bin/env -S bun --no-env-file --config=/dev/null`n" + $content, [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($built, "#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null`n" + $content, [System.Text.UTF8Encoding]::new($false))
         }
     }
 
@@ -157,8 +163,10 @@ if ($Dev) {
     # templates relative to the built binary (scripts\prompts)
     Copy-Item (Join-Path $RepoDir "src\prompts") (Join-Path $skillBuild "scripts\prompts") -Recurse
 
-    # The empty bunfig.toml the shims name: see src\bun-options.ts
-    Copy-Item (Join-Path $RepoDir "src\no-bunfig.toml") (Join-Path $skillBuild "scripts\no-bunfig.toml")
+    # The empty files the shims name: see src\bun-options.ts
+    foreach ($empty in @("no-bunfig.toml", "no-tsconfig.json")) {
+        Copy-Item (Join-Path $RepoDir "src\$empty") (Join-Path $skillBuild "scripts\$empty")
+    }
 
     # Generate SKILL.md with injected template table, copy LICENSE
     Generate-SkillMd -Entry $cliBuild -OutPath (Join-Path $skillBuild "SKILL.md")
@@ -197,12 +205,13 @@ if (Get-Item -LiteralPath $codexSkillFile -Force -ErrorAction SilentlyContinue) 
 
 # Create .cmd shim (CMD/PowerShell) and extensionless bash wrapper (Git Bash/MSYS2)
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-# Bun is not to read a project's .env or bunfig.toml: see src\bun-options.ts
+# Bun is not to read the files of a project: see src\bun-options.ts
 $bunConfig = Join-Path (Split-Path $shimTarget) "no-bunfig.toml"
+$bunTsconfig = Join-Path (Split-Path $shimTarget) "no-tsconfig.json"
 $cmdShim = Join-Path $BinDir "codex-collab.cmd"
-[System.IO.File]::WriteAllText($cmdShim, "@bun --no-env-file `"--config=$bunConfig`" `"$shimTarget`" %*`r`n", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($cmdShim, "@bun --no-env-file `"--config=$bunConfig`" `"--tsconfig-override=$bunTsconfig`" `"$shimTarget`" %*`r`n", [System.Text.UTF8Encoding]::new($false))
 $bashShim = Join-Path $BinDir "codex-collab"
-[System.IO.File]::WriteAllText($bashShim, "#!/usr/bin/env bash`nexec bun --no-env-file `"--config=$bunConfig`" `"$shimTarget`" `"`$@`"", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($bashShim, "#!/usr/bin/env bash`nexec bun --no-env-file `"--config=$bunConfig`" `"--tsconfig-override=$bunTsconfig`" `"$shimTarget`" `"`$@`"", [System.Text.UTF8Encoding]::new($false))
 Write-Host "Created/updated binary shims at $BinDir"
 
 # Add bin dir to user PATH if not already present

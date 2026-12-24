@@ -48,7 +48,11 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 # An older Bun fails in ways nobody would trace back to Bun; say so now.
-bun "$REPO_DIR/scripts/check-bun.ts"
+# Bun reads files of the folder it is started in, which may be any project of
+# the user's: see src/bun-options.ts.
+run_cli() { bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null "$@"; }
+
+run_cli "$REPO_DIR/scripts/check-bun.ts"
 
 # Install dependencies
 echo "Installing dependencies..."
@@ -67,7 +71,7 @@ generate_skill_md() {
   # installed SKILL.md before bun even runs, so a render failure (set -e)
   # would leave a dev install with an empty file and the old one gone.
   out_tmp=$(mktemp)
-  bun "$entry" skill render --host claude > "$out_tmp"
+  run_cli "$entry" skill render --host claude > "$out_tmp"
   # Remove old file/symlink so a stale symlink is never written through.
   rm -f "$out"
   mv "$out_tmp" "$out"
@@ -81,7 +85,7 @@ generate_codex_skill_md() {
   # Render OUTSIDE Codex's skills directory: a failed render (set -e) must
   # not leave a stray file where Codex scans for skills.
   out_tmp="$(mktemp)"
-  bun "$entry" skill render --host codex > "$out_tmp"
+  run_cli "$entry" skill render --host codex > "$out_tmp"
   mkdir -p "$(dirname "$out")"
   mv "$out_tmp" "$out"
 }
@@ -92,11 +96,11 @@ generate_codex_skill_md() {
 # recorded, so a reinstall does not ask again); never written otherwise.
 offer_or_refresh_codex_rule() {
   local entry="$1" setting out_tmp answer
-  setting="$(bun "$entry" config codex-rule 2>/dev/null || true)"
+  setting="$(run_cli "$entry" config codex-rule 2>/dev/null || true)"
   case "$setting" in
     *": on")
       out_tmp="$(mktemp)"
-      bun "$entry" config codex-rule --print > "$out_tmp"
+      run_cli "$entry" config codex-rule --print > "$out_tmp"
       mkdir -p "$(dirname "$CODEX_RULES_FILE")"
       mv "$out_tmp" "$CODEX_RULES_FILE"
       echo "Refreshed Codex rule at $CODEX_RULES_FILE (config codex-rule is on: Codex runs \`send\` and \`peers stop\` without asking)"
@@ -115,8 +119,8 @@ offer_or_refresh_codex_rule() {
         answer=""
         if read -r -t 60 -p "Let Codex run \`codex-collab send\` and \`peers stop\` without asking? [y/N] " answer; then
           case "$answer" in
-            [yY]*) bun "$entry" config codex-rule on ;;
-            *)     bun "$entry" config codex-rule off ;;
+            [yY]*) run_cli "$entry" config codex-rule on ;;
+            *)     run_cli "$entry" config codex-rule off ;;
           esac
         else
           echo ""
@@ -138,7 +142,7 @@ offer_or_refresh_codex_rule() {
 # an interactive install, of a user who has not decided; never assumed.
 offer_spawn_trust() {
   local entry="$1" answer
-  case "$(bun "$entry" config spawn-trust 2>/dev/null || true)" in
+  case "$(run_cli "$entry" config spawn-trust 2>/dev/null || true)" in
     *"not set"*) ;;
     *) return 0 ;;
   esac
@@ -154,8 +158,8 @@ offer_spawn_trust() {
       case "$answer" in
         # Refused, with the reason, when it is Codex that answers: the install
         # goes on.
-        [yY]*) bun "$entry" config spawn-trust codex || true ;;
-        *)     bun "$entry" config spawn-trust off || true ;;
+        [yY]*) run_cli "$entry" config spawn-trust codex || true ;;
+        *)     run_cli "$entry" config spawn-trust off || true ;;
       esac
       return 0
     fi
@@ -190,15 +194,15 @@ else
   # Build bundled JS (CLI + broker server)
   rm -rf "$REPO_DIR/skill"
   mkdir -p "$REPO_DIR/skill/codex-collab/scripts"
-  bun build "$REPO_DIR/src/cli.ts" --outfile "$REPO_DIR/skill/codex-collab/scripts/codex-collab" --target bun
-  bun build "$REPO_DIR/src/broker-server.ts" --outfile "$REPO_DIR/skill/codex-collab/scripts/broker-server" --target bun
+  (cd "$REPO_DIR" && bun build src/cli.ts --outfile skill/codex-collab/scripts/codex-collab --target bun)
+  (cd "$REPO_DIR" && bun build src/broker-server.ts --outfile skill/codex-collab/scripts/broker-server --target bun)
 
   # Prepend shebangs
   for BUILT in "$REPO_DIR/skill/codex-collab/scripts/codex-collab" "$REPO_DIR/skill/codex-collab/scripts/broker-server"; do
     if ! head -1 "$BUILT" | grep -q '^#!/'; then
       TEMP=$(mktemp)
       trap 'rm -f "$TEMP"' EXIT
-      printf '%s\n' '#!/usr/bin/env -S bun --no-env-file --config=/dev/null' > "$TEMP"
+      printf '%s\n' '#!/usr/bin/env -S bun --no-env-file --config=/dev/null --tsconfig-override=/dev/null' > "$TEMP"
       cat "$BUILT" >> "$TEMP"
       mv "$TEMP" "$BUILT"
       trap - EXIT
@@ -213,7 +217,7 @@ else
   # Generate SKILL.md with injected template table, copy LICENSE
   generate_skill_md "$REPO_DIR/skill/codex-collab/scripts/codex-collab" "$REPO_DIR/skill/codex-collab/SKILL.md"
   cp "$REPO_DIR/LICENSE" "$REPO_DIR/skill/codex-collab/LICENSE.txt"
-  cp "$REPO_DIR/src/no-bunfig.toml" "$REPO_DIR/skill/codex-collab/scripts/no-bunfig.toml"
+  cp "$REPO_DIR/src/no-bunfig.toml" "$REPO_DIR/src/no-tsconfig.json" "$REPO_DIR/skill/codex-collab/scripts/"
 
   # Install skill (copy to ~/.claude/skills/)
   rm -rf "$SKILL_DIR"

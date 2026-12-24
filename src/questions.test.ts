@@ -1,7 +1,7 @@
 // src/questions.test.ts — Tests for the ask-channel question mailbox
 
 import { describe, expect, test, afterAll } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "fs";
 import { join } from "path";
 import {
   DEFAULT_ASK_TIMEOUT_SEC,
@@ -17,6 +17,8 @@ import {
   parseQuestionMarker,
   pollForAnswer,
   questionPath,
+  readAnswer,
+  writeAnswerExclusive,
   questionSummary,
   removeQuestion,
   sanitizeForTerminal,
@@ -400,5 +402,46 @@ describe("review-hardening regressions", () => {
     updateQuestion(dir, { ...longAsk, expired: true });
     utimesSync(questionPath(dir, longAsk.id), old, old);
     expect(sweepQuestions(dir, 24 * 3600 * 1000)).toBe(1);
+  });
+});
+
+describe("a mailbox a sandboxed process has been writing to", () => {
+  // Codex writes its questions from inside the sandbox; `answer` runs outside.
+  const setup = (name: string) => {
+    const root = join(tmpRoot, `planted-${name}`);
+    const box = join(root, "box");
+    mkdirSync(box, { recursive: true, mode: 0o700 });
+    const theirs = join(root, "the-users-own");
+    writeFileSync(theirs, "untouched\n");
+    const ask = (file: string, id = file) => writeFileSync(join(box, `${file}.json`), JSON.stringify({
+      id, question: "which?", askedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600_000).toISOString(), pid: process.pid,
+    }));
+    return { root, box, theirs, ask };
+  };
+
+  test.skipIf(process.platform === "win32")("an answer is not written through a link put in its way", () => {
+    const { box, theirs, ask } = setup("link");
+    ask("q1111111");
+    for (const name of ["q1111111.answer.tmp", "q1111111.answer"]) symlinkSync(theirs, join(box, name));
+    expect(writeAnswerExclusive(box, "q1111111", "the answer")).toBe(true);
+    expect(readFileSync(theirs, "utf-8")).toBe("untouched\n");
+    expect(readAnswer(box, "q1111111")).toBe("the answer");
+  });
+
+  test("a question whose id is not its file's is none, so no path or command gets in as one", () => {
+    const { box, ask } = setup("ids");
+    ask("q7654321", "q7654321/../../elsewhere");
+    ask("q7654322", "q7654322$(touch x)");
+    ask("q7654323", "q7654324");
+    ask("question");
+    ask("q7654325");
+    expect(listQuestions(box).map((r) => r.id)).toEqual(["q7654325"]);
+  });
+
+  test.skipIf(process.platform === "win32")("a pipe in place of a question keeps nobody waiting", () => {
+    const { box, ask } = setup("pipe");
+    expect(Bun.spawnSync(["mkfifo", join(box, "q2222222.json")], { windowsHide: true }).exitCode).toBe(0);
+    ask("q3333333");
+    expect(listQuestions(box).map((r) => r.id)).toEqual(["q3333333"]);
   });
 });

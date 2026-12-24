@@ -84,7 +84,7 @@ export function stableCliPath(cli: string = process.argv[1], links: Array<string
 }
 
 const WINDOWS_HOOK_PREFIX = /^[a-z]:\\[\w.\\-]+\\cmd\.exe \/d \/c echo --% >nul & /i;
-const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)"(?: --no-env-file "--config=[^"%!\r\n]+")? "([^"%!\r\n]+)" hook$/;
+const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)"(?: --no-env-file(?: "--[^"%!\r\n]+")+)? "([^"%!\r\n]+)" hook$/;
 
 /** The command each hook runs: Bun and this CLI by absolute path, since a
  *  hook the Codex app starts on macOS has a PATH with neither. Bun's options
@@ -92,15 +92,15 @@ const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)"(?: --no-env-file "--config=[^"%!\r\
  *  has just been writing to. */
 export function hookCommand(bun: string = process.execPath, cli: string = stableCliPath(), platform: string = process.platform): string {
   if (platform === "win32") {
-    const [noEnv, noConfig] = bunOptions(platform);
-    if ([bun, noConfig, cli].some((part) => /["%!\r\n]/.test(part))) {
+    const [noEnv, ...files] = bunOptions(platform);
+    if ([bun, ...files, cli].some((part) => /["%!\r\n]/.test(part))) {
       throw new Error("Codex hook paths cannot contain cmd.exe expansion characters (quotes, %, or !)");
     }
     const cmd = windowsCommandShell();
     if (!/^[a-z]:\\[\w.\\-]+$/i.test(cmd)) throw new Error("Cannot safely invoke cmd.exe from the Windows system directory");
     // PowerShell passes everything after --% to cmd literally. In cmd, the
     // outer shell runs Bun after the silenced echo instead.
-    return `${cmd} /d /c echo --% >nul & "${bun}" ${noEnv} "${noConfig}" "${cli}" hook`;
+    return `${cmd} /d /c echo --% >nul & "${bun}" ${noEnv} ${files.map((f) => `"${f}"`).join(" ")} "${cli}" hook`;
   }
   return `${shQuote(bun)} ${bunOptions(platform).join(" ")} ${shQuote(cli)} hook`;
 }
@@ -123,7 +123,7 @@ export function isOurHandler(h: unknown, current: string = currentHookCommand())
     (activeWindowsPaths?.[1] === bun && activeWindowsPaths[2] === cli) || /codex-collab/.test(cli);
   const windowsPaths = WINDOWS_HOOK_PATHS.exec(command.replace(WINDOWS_HOOK_PREFIX, ""));
   if (windowsPaths) return matchesWindows(windowsPaths[1], windowsPaths[2]);
-  const m = /^'(?:[^']|'\\'')+'(?: --no-env-file --config=\S+)? '((?:[^']|'\\'')+)' hook$/.exec(command);
+  const m = /^'(?:[^']|'\\'')+'(?: --no-env-file(?: --\S+)+)? '((?:[^']|'\\'')+)' hook$/.exec(command);
   return !!m && /codex-collab/.test(m[1]);
 }
 

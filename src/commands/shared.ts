@@ -851,7 +851,7 @@ export function getApprovalHandler(policy: ApprovalPolicy, approvalsDir: string,
   const onPending = stateDir && runId
     ? (pending: PendingApproval | null) => updateRun(stateDir, runId, { pendingApproval: pending })
     : undefined;
-  return new InteractiveApprovalHandler(approvalsDir, onProgress, { workspaceDir: ctx?.workspaceDir, onPending });
+  return new InteractiveApprovalHandler(approvalsDir, onProgress, { workspaceDir: ctx?.workspaceDir, onPending, filesOf: (itemId) => ctx?.dispatcher?.announcedFiles(itemId) ?? [] });
 }
 
 /** Best-effort close that swallows + logs errors. Cleanup runs on every

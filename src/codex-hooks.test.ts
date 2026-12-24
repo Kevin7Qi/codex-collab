@@ -28,10 +28,11 @@ afterAll(() => {
 
 describe("codex-collab's hooks in Codex's hooks file", () => {
   test("the command runs Bun and this CLI by absolute path, quoted", () => {
-    expect(COMMAND).toBe("'/opt/bun' --no-env-file --config=/dev/null '/home/u/.local/bin/codex-collab' hook");
-    expect(hookCommand("/opt/bun", "/it's here/cli.ts", "linux")).toBe("'/opt/bun' --no-env-file --config=/dev/null '/it'\\''s here/cli.ts' hook");
+    expect(COMMAND).toBe("'/opt/bun' --no-env-file --config=/dev/null --tsconfig-override=/dev/null '/home/u/.local/bin/codex-collab' hook");
+    expect(hookCommand("/opt/bun", "/it's here/cli.ts", "linux")).toBe("'/opt/bun' --no-env-file --config=/dev/null --tsconfig-override=/dev/null '/it'\\''s here/cli.ts' hook");
     expect(isOurHandler({ command: COMMAND })).toBe(true);
     // As they were before they had Bun's options: ours, to be replaced.
+    expect(isOurHandler({ command: "'/opt/bun' --no-env-file --config=/dev/null '/home/u/.local/bin/codex-collab' hook" }, "other")).toBe(true);
     expect(isOurHandler({ command: "'/opt/bun' '/home/u/.local/bin/codex-collab' hook" }, "other")).toBe(true);
     expect(isOurHandler({ command: hookCommand("/opt/bun", "/home/u/src/codex-collab/src/cli.ts") })).toBe(true);
     expect(isOurHandler({ command: "notify-me" })).toBe(false);
@@ -48,7 +49,7 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
 
   test("Windows hooks invoke Bun without PowerShell and recognize prior installs", () => {
     const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
-    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" --no-env-file "' + bunOptions("win32")[1] + '" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
+    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" --no-env-file "' + bunOptions("win32").slice(1).join('" "') + '" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);

@@ -691,7 +691,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     const reinstall = () => {
       const r = spawnSync("bash", ["-c", [
         "set -euo pipefail",
-        `eval "$(sed -n '/^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
+        `eval "$(sed -n '/^run_cli() {/p; /^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
         `offer_or_refresh_codex_rule ${CLI}`,
       ].join("\n")], {
         encoding: "utf-8",
@@ -739,7 +739,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     const install = () => {
       const r = spawnSync("bash", ["-c", [
         "set -euo pipefail",
-        `eval "$(sed -n '/^offer_spawn_trust() {/,/^}/p' install.sh)"`,
+        `eval "$(sed -n '/^run_cli() {/p; /^offer_spawn_trust() {/,/^}/p' install.sh)"`,
         `offer_spawn_trust ${CLI}`,
       ].join("\n")], {
         encoding: "utf-8", cwd: import.meta.dir + "/..", stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, windowsHide: true,
