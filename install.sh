@@ -132,6 +132,38 @@ offer_or_refresh_codex_rule() {
   esac
 }
 
+# Trusting a folder in Codex and in Claude Code are two questions, and `send`
+# cannot start a session where only the first was answered. Whether one answer
+# is to do for both (`codex-collab config spawn-trust codex`) is asked once, on
+# an interactive install, of a user who has not decided; never assumed.
+offer_spawn_trust() {
+  local entry="$1" answer
+  case "$(bun "$entry" config spawn-trust 2>/dev/null || true)" in
+    *"not set"*) ;;
+    *) return 0 ;;
+  esac
+  # As for the rule above: only a person at a terminal is asked.
+  if [ -t 0 ] && [ -t 1 ]; then
+    echo ""
+    echo "Claude Code starts a session only in a folder you trust, and asks even if you already trust it in Codex."
+    echo "codex-collab can carry that trust over when Codex starts a session: the folder is then trusted in"
+    echo "Claude Code too, whose hooks, settings and MCP servers there run under your account, outside Codex's"
+    echo "sandbox. Change later: codex-collab config spawn-trust codex|off"
+    answer=""
+    if read -r -t 60 -p "Trust in Claude Code the folders you already trust in Codex? [y/N] " answer; then
+      case "$answer" in
+        # Refused, with the reason, when it is Codex that answers: the install
+        # goes on.
+        [yY]*) bun "$entry" config spawn-trust codex || true ;;
+        *)     bun "$entry" config spawn-trust off || true ;;
+      esac
+      return 0
+    fi
+    echo ""
+  fi
+  echo "Folders you trust in Codex are not trusted in Claude Code by that; \`codex-collab config spawn-trust codex\` carries it over"
+}
+
 if [ "$MODE" = "dev" ]; then
   echo "$INSTALL_ACTION dev install at $SKILL_DIR (symlinks)..."
 
@@ -202,6 +234,9 @@ fi
 
 # The Codex rule: refresh it, or ask once (see offer_or_refresh_codex_rule)
 offer_or_refresh_codex_rule "$CLI_ENTRY"
+
+# Folders trusted in Codex: ask once (see offer_spawn_trust)
+offer_spawn_trust "$CLI_ENTRY"
 
 # Verify PATH and run health check
 echo ""

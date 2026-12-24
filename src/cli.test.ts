@@ -587,6 +587,10 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
         CODEX_COLLAB_CODEX_SKILL_DIR: codexDir,
         CODEX_COLLAB_CODEX_RULES_PATH: env.rules,
         CODEX_COLLAB_CODEX_HOOKS_PATH: env.hooks ?? hooksPath,
+        // The user's own terminal, also when it is Codex that runs the tests.
+        CODEX_THREAD_ID: undefined,
+        CODEX_SANDBOX: undefined,
+        CODEX_SANDBOX_NETWORK_DISABLED: undefined,
       },
     });
     return { stdout: (result.stdout ?? "") as string, stderr: (result.stderr ?? "") as string, exitCode: result.status ?? 1 };
@@ -728,6 +732,31 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     expect(cliIn(env, "config", "codex-rule", "off").exitCode).toBe(0);
     expect(reinstall()).toContain("config codex-rule is off");
     expect(existsSync(env.rules)).toBe(false);
+  }, 60_000);
+
+  it("install.sh says how to carry Codex's trust over, until the user has decided", () => {
+    const home = join(dirs, "trust-home");
+    const install = () => {
+      const r = spawnSync("bash", ["-c", [
+        "set -euo pipefail",
+        `eval "$(sed -n '/^offer_spawn_trust() {/,/^}/p' install.sh)"`,
+        `offer_spawn_trust ${CLI}`,
+      ].join("\n")], {
+        encoding: "utf-8", cwd: import.meta.dir + "/..", stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, windowsHide: true,
+        env: { ...process.env, HOME: home, CODEX_COLLAB_NO_UPDATE_CHECK: "1" },
+      });
+      expect(r.status).toBe(0);
+      return r.stdout;
+    };
+    const env = { home, rules: join(dirs, "trust-rules", "codex-collab.rules") };
+    // Nobody at a terminal: nothing is asked, and nothing decided.
+    expect(install()).toContain("`codex-collab config spawn-trust codex` carries it over");
+    expect(cliIn(env, "config", "spawn-trust").stdout).toContain("not set");
+    for (const decided of ["off", "codex"]) {
+      expect(cliIn(env, "config", "spawn-trust", decided).exitCode).toBe(0);
+      expect(install()).toBe("");
+      expect(cliIn(env, "config", "spawn-trust").stdout).toContain(`: ${decided}`);
+    }
   }, 60_000);
 
   it("a rule the config cannot record is undone, and one it cannot forget is put back", () => {
