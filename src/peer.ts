@@ -45,7 +45,7 @@ import {
 import { EventDispatcher } from "./events";
 import { config, resolveModel, resolveWorkspaceDir, sandboxModeOf, sandboxPolicyFor, workspaceHash, type SandboxMode } from "./config";
 import { resolveModelDefaults } from "./models";
-import { sessionsDir, registryProcStart, procIdentity, isVerifiedRegistryEntry, type ProcProbes, MESSAGING_FLOOR, WINDOWS_MESSAGING_FLOOR, compareVersions, claudeCodeVersion, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
+import { sessionsDir, registryProcStart, procIdentity, isVerifiedRegistryEntry, type ProcProbes, messagingFloor, compareVersions, claudeCodeVersion, claudeVersionTimedOut, sniffRegistryVersion, isCodexCollabSocket, workspaceSuffix, buildRegistryEntry, spawnRegistryHolder } from "./claude-registry";
 import { localAddress, privateSocketUmask } from "./local-ipc";
 import { matchesPeerAuth, newPeerToken, peerAuthFrame, removePeerEntry, writePeerEntry } from "./claude-registry";
 import { type InboundMessage, parseEnvelope, peerModeFor, buildEnvelope } from "./claude-envelope";
@@ -610,10 +610,14 @@ export const COLLAB_MODES: readonly CollabMode[] = ["auto", "peer", "cli"] as co
  *  session happens to be running. Rendering a skill file off a live probe
  *  would produce different files on the same machine minutes apart. */
 export function messagingSupported(): { ok: boolean; reason: string } {
-  const floor = process.platform === "win32" ? WINDOWS_MESSAGING_FLOOR : MESSAGING_FLOOR;
+  const floor = messagingFloor();
   const version = claudeCodeVersion();
   if (version === null) {
-    return { ok: false, reason: "Claude Code not found on PATH" };
+    // Slow is no sign of being old. Taken for unsupported, one slow start
+    // would leave messaging off for as long as the broker runs.
+    return claudeVersionTimedOut()
+      ? { ok: true, reason: "assumed: Claude Code did not answer 'claude --version' in time" }
+      : { ok: false, reason: "Claude Code not found on PATH" };
   }
   if (compareVersions(version, floor) < 0) {
     return { ok: false, reason: `Claude Code ${version} is older than ${floor}` };
@@ -659,7 +663,7 @@ export function resolveCollabMode(configured: CollabMode | undefined): {
     return { mode: "peer", reason: support.ok ? "config mode peer" : `config mode peer (despite: ${support.reason})` };
   }
   return support.ok
-    ? { mode: "peer", reason: "supported" }
+    ? { mode: "peer", reason: support.reason || "supported" }
     : { mode: "cli", reason: support.reason };
 }
 
@@ -701,7 +705,8 @@ export function peerCapability(probes: ProcProbes = {}): { ok: boolean; reason: 
   if (live > 0 && reachable === 0) {
     return { ok: false, reason: "this Claude Code binds no messaging sockets (needs a newer version)" };
   }
-  return { ok: true, reason: "" };
+  // Assumed, until a live session shows that it does.
+  return { ok: true, reason: claudeVersionTimedOut() && reachable === 0 ? messagingSupported().reason : "" };
 }
 
 export function createPeer(host: PeerHost): Peer {

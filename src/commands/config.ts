@@ -369,17 +369,18 @@ export function describePeer(dir: string): string {
   }
   const capability = peerCapability();
   if (!capability.ok) return `unavailable — ${capability.reason} (CLI paths unaffected)`;
+  const available = `available${capability.reason && ` (${capability.reason})`}`;
   let state: PeerState | null = null;
   try {
     state = readPeerState(resolveStateDir(dir));
   } catch {
-    return "available (state unreadable)";
+    return `${available} (state unreadable)`;
   }
-  if (!state) return "available, not running (start it with 'codex-collab peer up')";
-  if (!isAlive(state.pid)) return "available, not running (stale state — 'codex-collab peer up')";
+  if (!state) return `${available}, not running (start it with 'codex-collab peer up')`;
+  if (!isAlive(state.pid)) return `${available}, not running (stale state — 'codex-collab peer up')`;
   const registered = existsSync(join(sessionsDir(), `${state.pid}.json`));
   return registered
-    ? `registered as "${state.name}" (broker pid ${state.pid})`
+    ? `registered as "${state.name}" (broker pid ${state.pid})${capability.reason && `; messaging ${capability.reason}`}`
     : `broker running (pid ${state.pid}) but its registry entry is missing — 'codex-collab peer up'`;
 }
 

@@ -1,11 +1,12 @@
 // src/config.ts — Configuration for codex-collab
 
 import { homedir, tmpdir } from "os";
-import { join, basename, resolve, sep } from "path";
+import { join, basename, dirname, resolve, sep } from "path";
 import { createHash } from "crypto";
-import { realpathSync, existsSync, readFileSync, readdirSync } from "fs";
+import { realpathSync, existsSync, readFileSync, readdirSync, statSync } from "fs";
 import { spawnSync } from "child_process";
 import pkg from "../package.json";
+import { answerTimeout, ranOutOfTime } from "./process";
 
 function getHome(): string {
   const home = homedir();
@@ -194,8 +195,38 @@ export function validateId(id: string): string {
 // by cwd so the `git` subprocess spawns at most once per cwd instead of 2-3×.
 const workspaceDirCache = new Map<string, string>();
 
+/** The root of the repository `cwd` is in, as git would name it, without
+ *  asking git: the nearest folder up that holds a `.git` (a file in a
+ *  worktree or submodule), on the same filesystem. Null outside a repository,
+ *  and where the environment tells git to look elsewhere. Of a repository
+ *  whose own settings do, only git knows, so it is asked first. */
+export function findRepositoryRoot(cwd: string): string | null {
+  if (["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"].some((name) => process.env[name])) return null;
+  let dir: string;
+  let device: number;
+  try {
+    dir = realpathSync.native(cwd);
+    device = statSync(dir).dev;
+  } catch {
+    return null;
+  }
+  for (;;) {
+    try {
+      const git = join(dir, ".git");
+      if (statSync(git).isFile() || existsSync(join(git, "HEAD"))) {
+        return process.platform === "win32" ? dir.replaceAll("\\", "/") : dir;
+      }
+    } catch { /* none here */ }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+    try { if (statSync(parent).dev !== device) return null; } catch { return null; }
+    dir = parent;
+  }
+}
+
 /**
- * Find workspace root by running `git rev-parse --show-toplevel`.
+ * Find workspace root by running `git rev-parse --show-toplevel`, or, when
+ * git does not answer in time, by looking for the repository ourselves.
  * If not in a git repo, returns the resolved (realpath) cwd.
  * Memoized per cwd — the result is stable within a process.
  */
@@ -205,13 +236,13 @@ export function resolveWorkspaceDir(cwd: string): string {
   const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd,
     encoding: "utf-8",
-    timeout: 5000,
+    timeout: answerTimeout(5000),
     windowsHide: true,
   });
-  let wsRoot: string;
-  if (result.status === 0 && result.stdout) {
-    wsRoot = result.stdout.trim();
-  } else {
+  let wsRoot = result.status === 0 && result.stdout ? result.stdout.trim()
+    : ranOutOfTime(result.error) ? findRepositoryRoot(cwd)
+    : null;
+  if (!wsRoot) {
     // Canonicalize like git does (it returns the physical path) so state-dir
     // hashing is stable across symlinked cwds — e.g. macOS's /var → /private/var.
     const resolved = resolve(cwd);

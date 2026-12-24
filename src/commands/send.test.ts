@@ -80,7 +80,11 @@ const test = Object.assign(withFixtureEvidence(bunTest), {
 
 const fixturePath = (bin: string) => [bin, process.env.PATH ?? ""].join(delimiter);
 // Each case spawns the CLI; the reaper cases also wait out a linger.
-setDefaultTimeout(30_000);
+/** Every limit here ends a wait on something that hangs; none says how fast it
+ *  should be. On Windows 10 a program can take 3 s to start, and a case that
+ *  starts a dozen took half a minute. */
+const PATIENCE = onWindows ? 4 : 1;
+setDefaultTimeout(30_000 * PATIENCE);
 
 interface FakeSession {
   name: string;
@@ -244,7 +248,7 @@ async function got(fake: FakeSession, n = 1): Promise<void> {
 }
 
 async function waitFor(cond: () => boolean | Promise<boolean>, ms = 5000): Promise<void> {
-  const until = Date.now() + ms;
+  const until = Date.now() + ms * PATIENCE;
   while (!(await cond())) {
     if (Date.now() > until) throw new Error("waitFor: condition not met");
     await new Promise((r) => setTimeout(r, 20));
@@ -258,7 +262,7 @@ function runCliLive(args: string[], env: Record<string, string> = {}, input?: st
   return spawnCli(args, WS, cliEnv(env), input);
 }
 
-function spawnCli(args: string[], cwd: string, env: Record<string, string>, input?: string, { entry = CLI, timeout = 25_000, trace = fixtureTrace }: { entry?: string; timeout?: number | null; trace?: FixtureTrace } = {}) {
+function spawnCli(args: string[], cwd: string, env: Record<string, string>, input?: string, { entry = CLI, timeout = 25_000 * PATIENCE, trace = fixtureTrace }: { entry?: string; timeout?: number | null; trace?: FixtureTrace } = {}) {
   const child = spawn(process.execPath, ["run", entry, ...args], {
     cwd,
     env,
