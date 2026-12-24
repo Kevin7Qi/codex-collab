@@ -210,16 +210,55 @@ const GOAL_CONTINUATION_POLL_MS = 500;
  *  turn, in case a goal/updated notification was lost. */
 const GOAL_REPOLL_INTERVAL_MS = 5_000;
 
-/** The id of the turn running on `threadId` right now, or null. Asked only
- *  on a shared app-server, where another client may be driving the thread. */
+type Request = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+const runningIn = (turns: Array<{ id?: unknown; status?: unknown }>): string | null => {
+  const running = turns.find((t) => t.status === "inProgress");
+  return typeof running?.id === "string" ? running.id : null;
+};
+
+/** The id of the turn running on `threadId`, or null, from a listing of the
+ *  latest turns without their items; undefined when there is none to be had
+ *  (a Codex without thread/turns/list, a thread that cannot be read). */
+async function listedRunningTurn(request: Request, threadId: string): Promise<string | null | undefined> {
+  try {
+    const page = await request("thread/turns/list", { threadId, limit: 5, itemsView: "notLoaded" }) as { data?: unknown } | null;
+    return Array.isArray(page?.data) ? runningIn(page.data) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The id of the turn running on `threadId`, or null. The turns are listed
+ *  without their items: the whole thread, generated images included, can be
+ *  larger than a reply may be, and is read only where Codex cannot list
+ *  them. Throws when the thread cannot be read. */
+export async function runningTurnId(request: Request, threadId: string): Promise<string | null> {
+  const listed = await listedRunningTurn(request, threadId);
+  if (listed !== undefined) return listed;
+  const read = await request("thread/read", { threadId, includeTurns: true }) as { thread?: { turns?: Parameters<typeof runningIn>[0] } } | null;
+  return runningIn(read?.thread?.turns ?? []);
+}
+
+/** Interrupt the turn running on `threadId`: its id, or null when none is.
+ *  The turn is named first and only then is the thread asked whether it is
+ *  active. The other way round, the turn named could be one another client
+ *  started in between; named first, it can only have ended, and Codex
+ *  refuses that. Throws when the thread cannot be read. */
+export async function interruptRunningTurn(request: Request, threadId: string): Promise<string | null> {
+  const turnId = await runningTurnId(request, threadId);
+  if (!turnId) return null;
+  const { thread } = await request("thread/read", { threadId, includeTurns: false }) as { thread: { status: { type: string } } };
+  if (thread.status.type !== "active") return null;
+  await request("turn/interrupt", { threadId, turnId });
+  return turnId;
+}
+
+/** The turn running on `threadId` right now, or null. Asked only on a
+ *  shared app-server, where another client may be driving the thread. */
 async function activeTurnOn(client: AppServerClient, threadId: string): Promise<string | null> {
   try {
-    const read = await client.request<{ thread?: { turns?: Array<{ id?: unknown; status?: unknown }> } }>(
-      "thread/read",
-      { threadId, includeTurns: true },
-    );
-    const active = read.thread?.turns?.find((t) => t.status === "inProgress");
-    return typeof active?.id === "string" ? active.id : null;
+    return await runningTurnId((m, p) => client.request(m, p), threadId);
   } catch {
     return null; // an older server, or a thread we cannot read: start normally
   }
@@ -262,7 +301,7 @@ export function inputTexts(input: unknown): string[] {
  *  starts: the turn that just ended may have absorbed the input, or merely
  *  preceded a turn of ours; only its record tells which. The match is
  *  exact: a short prompt found inside someone else's message is no
- *  evidence. `readable` false: the server could not be asked. */
+ *  evidence. `readable` false: the server could not say. */
 export interface ThreadFacts {
   readable: boolean;
   active: string | null;
@@ -270,7 +309,7 @@ export interface ThreadFacts {
 }
 
 export async function readThreadFacts(
-  request: (method: string, params: Record<string, unknown>) => Promise<unknown>,
+  request: Request,
   threadId: string,
   texts: string[],
 ): Promise<ThreadFacts> {
@@ -279,7 +318,6 @@ export async function readThreadFacts(
     const read = await request("thread/read", { threadId, includeTurns: true }) as
       { thread?: { turns?: Array<{ id?: unknown; status?: unknown; items?: unknown }> } } | null;
     const turns = read?.thread?.turns ?? [];
-    const active = turns.find((t) => t.status === "inProgress");
     const carriers: string[] = [];
     for (const turn of turns) {
       if (typeof turn.id !== "string" || wanted.length === 0) continue;
@@ -290,9 +328,13 @@ export async function readThreadFacts(
           c?.type === "text" && typeof c.text === "string" && wanted.includes(c.text.trim())));
       if (carries) carriers.push(turn.id);
     }
-    return { readable: true, active: typeof active?.id === "string" ? active.id : null, carriers };
+    return { readable: true, active: runningIn(turns), carriers };
   } catch {
-    return { readable: false, active: null, carriers: [] };
+    // Too large to read whole, perhaps: a running turn can still be named,
+    // which settles the question. Which turns carry the input cannot — a
+    // turn listed in summary leaves out messages steered into it.
+    const active = await listedRunningTurn(request, threadId) ?? null;
+    return { readable: active !== null, active, carriers: [] };
   }
 }
 

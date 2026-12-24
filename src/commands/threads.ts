@@ -17,6 +17,7 @@ import { resolveWorkspaceDir, resolveMailboxDir } from "../config";
 import { sweepQuestions } from "../questions";
 import { TASK_KEEP_MS, sweepTasks } from "../claude-tasks";
 import { sweepChannels } from "../claude-channel";
+import { interruptRunningTurn } from "../turns";
 import type { AppServerClient } from "../client";
 import type { Thread, RunRecord } from "../types";
 import {
@@ -47,6 +48,7 @@ import {
   fetchAllPages,
   type WorkspacePaths,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 import { formatAge } from "../format";
 
 // ---------------------------------------------------------------------------
@@ -400,7 +402,7 @@ export function pickLastOutput(rec: RunRecord | null, logContent: string): LastO
 export async function handleOutput(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab output <id>", ws);
+  const { shortId } = resolveLogTarget(positional, `Usage: codex-collab output <id>\nIDs: codex-collab threads${dirHint(options)}`, ws);
   // The log may not exist yet for a just-started run — for --last the run
   // record is authoritative, so only the log-reading modes require the file.
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
@@ -438,7 +440,7 @@ export async function handleOutput(args: string[]): Promise<void> {
 export async function handleProgress(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
-  const { shortId } = resolveLogTarget(positional, "Usage: codex-collab progress <id>", ws);
+  const { shortId } = resolveLogTarget(positional, `Usage: codex-collab progress <id>\nIDs: codex-collab threads${dirHint(options)}`, ws);
   const content = readThreadLog(ws.stateDir, ws.logsDir, shortId);
   if (content === null) {
     // No local log AND no local runs: the thread's history lives on the
@@ -466,7 +468,7 @@ export async function handleDelete(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab delete <id>");
+  if (!id) die(`Usage: codex-collab delete <id>\nIDs: codex-collab threads${dirHint(options)}`);
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);
@@ -491,25 +493,7 @@ export async function handleDelete(args: string[]): Promise<void> {
       // Interrupt active turn before archiving (only if running)
       if (localStatus === "running") {
         try {
-          const { thread } = await client.request<{
-            thread: {
-              id: string;
-              status: { type: string };
-              turns: Array<{ id: string; status: string }>;
-            };
-          }>("thread/read", { threadId, includeTurns: true });
-
-          if (thread.status.type === "active") {
-            const activeTurn = thread.turns?.find(
-              (t) => t.status === "inProgress",
-            );
-            if (activeTurn) {
-              await client.request("turn/interrupt", {
-                threadId,
-                turnId: activeTurn.id,
-              });
-            }
-          }
+          await interruptRunningTurn((m, p) => client.request(m, p), threadId);
         } catch (e) {
           if (e instanceof Error && !e.message.includes("not found") && !e.message.includes("archived")) {
             console.error(`[codex] Warning: could not read/interrupt thread during delete: ${e.message}`);

@@ -4,6 +4,7 @@ import { getLatestRun, listRunsForThread, loadThreadIndex, updateRun, updateThre
 import { writeFileSync } from "fs";
 import { join } from "path";
 import { pauseThreadGoal, clearThreadGoal, isGoalFeatureUnavailable } from "../goals";
+import { interruptRunningTurn } from "../turns";
 import type { AppServerClient } from "../client";
 import type { ThreadGoal } from "../types";
 import {
@@ -18,6 +19,7 @@ import {
   getWorkspacePaths,
   isThreadProcessAlive,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 
 /** Read the thread goal with a few retries: a live goal-following run owns
  *  the broker stream and its own in-flight polls can transiently bounce our
@@ -45,7 +47,7 @@ export async function handleKill(args: string[]): Promise<void> {
   const { positional, options } = parseOptions(args);
   const ws = getWorkspacePaths(options.dir);
   const id = positional[0];
-  if (!id) die("Usage: codex-collab kill <id> [--clear]");
+  if (!id) die(`Usage: codex-collab kill <id> [--clear]\nIDs: codex-collab threads${dirHint(options)}`);
   validateIdOrDie(id);
 
   const { threadId, shortId } = resolveThreadIdAllowRaw(ws.stateDir, id);
@@ -249,26 +251,10 @@ export async function handleKill(args: string[]): Promise<void> {
       }
 
       try {
-        const { thread } = await client.request<{
-          thread: {
-            id: string;
-            status: { type: string };
-            turns: Array<{ id: string; status: string }>;
-          };
-        }>("thread/read", { threadId, includeTurns: true });
-
-        if (thread.status.type === "active") {
-          const activeTurn = thread.turns?.find(
-            (t) => t.status === "inProgress",
-          );
-          if (activeTurn) {
-            await client.request("turn/interrupt", {
-              threadId,
-              turnId: activeTurn.id,
-            });
-            serverInterrupted = true;
-            progress(`Interrupted turn ${activeTurn.id}`);
-          }
+        const turnId = await interruptRunningTurn((m, p) => client.request(m, p), threadId);
+        if (turnId) {
+          serverInterrupted = true;
+          progress(`Interrupted turn ${turnId}`);
         }
       } catch (e) {
         if (e instanceof Error && !e.message.includes("not found")) {

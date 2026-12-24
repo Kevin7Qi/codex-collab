@@ -200,7 +200,7 @@ Mid-turn, Codex runs `codex-collab ask "…"`, which waits up to 10 minutes and 
 
 The mailbox below is the channel Codex uses for mid-turn questions — and what everything falls back to.
 
-**Restate the channel when you resume a long collab thread.** The channel instructions ride the first prompt, and long threads compact oldest-first — so include one line in your own words in the resume prompt (e.g. "the collaboration channel is still open — `codex-collab ask` reaches me"). Codex only needs the gist; the mechanics are rediscoverable from `codex-collab --help`.
+**Restate the channel when you resume a long collab thread.** The channel instructions ride the first prompt, and long threads compact oldest-first — so include one line in your own words in the resume prompt (e.g. "the collaboration channel is still open — `codex-collab ask` reaches me"). Codex only needs the gist; the mechanics are rediscoverable from `codex-collab ask --help`.
 
 A pending question surfaces in the progress stream (and `follow`):
 

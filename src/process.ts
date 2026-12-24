@@ -8,6 +8,21 @@ import { spawnSync } from "child_process";
 
 const isWindows = process.platform === "win32";
 
+/** The `timeout` of a program that only answers a question (`git rev-parse`,
+ *  `claude --version`). It is for one that hangs, and says nothing of how fast
+ *  a program should be: on some machines one takes seconds just to start. So
+ *  running out of it is never taken for an answer (`ranOutOfTime`). The
+ *  variable is a test seam. */
+export function answerTimeout(ms: number): number {
+  return Number(process.env.CODEX_COLLAB_ANSWER_TIMEOUT_MS) || ms;
+}
+
+/** Whether a program run with a `timeout` was stopped by it: it gave no
+ *  answer, which is not the answer that something is missing. */
+export function ranOutOfTime(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+}
+
 /** Result of a single Win32 `OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION)`
  *  probe: live (with its creation FILETIME when readable), dead (no such PID
  *  or already exited / signaled even with a lingering handle), or inaccessible

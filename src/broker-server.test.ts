@@ -224,6 +224,10 @@ if (args[0] !== "app-server") {
 
 function respond(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
 
+// "large-001" has a generated image in its history, over the 10 MiB a reply may be.
+const history = (threadId) => threadId !== "large-001" ? [] :
+  [{ id: "turn-image", status: "completed", items: [{ type: "imageGeneration", id: "ig-1", result: "A".repeat(11 * 1024 * 1024) }], error: null }];
+
 let buffer = "";
 let approvalIdCounter = 1;
 let turnCounter = 0;
@@ -260,7 +264,8 @@ process.stdin.on("data", (chunk) => {
         respond({ id: msg.id, result: {
           thread: { id: msg.params?.threadId || "thread-001", preview: "", modelProvider: "openai",
             createdAt: Date.now(), updatedAt: Date.now(), status: { type: "idle" }, path: null, cwd: "/tmp",
-            cliVersion: "0.1.0", source: "mock", name: null, agentNickname: null, agentRole: null, gitInfo: null, turns: [] },
+            cliVersion: "0.1.0", source: "mock", name: null, agentNickname: null, agentRole: null, gitInfo: null,
+            turns: msg.params?.excludeTurns ? [] : history(msg.params?.threadId) },
           model: "gpt-5.3-codex", modelProvider: "openai", cwd: "/tmp", approvalPolicy: "never", sandbox: null,
         }});
         break;
@@ -276,6 +281,11 @@ process.stdin.on("data", (chunk) => {
 
       case "mock/state":
         respond({ id: msg.id, result: { unsubscribed: [...unsubscribed], calls: [...calls], approvalAnswers: [...approvalAnswers] } });
+        break;
+
+      case "mock/completeTurn":
+        respond({ method: "turn/completed", params: { threadId: msg.params.threadId, turn: { id: msg.params.turnId, items: [], status: "completed", error: null } } });
+        respond({ id: msg.id, result: {} });
         break;
 
       case "mock/resolveApproval":
@@ -347,9 +357,6 @@ process.stdin.on("data", (chunk) => {
         if (turnCounter === 1) {
           respond({ method: "turn/started", params: { threadId: threadId, turn: { id: "turn-001", items: [], status: "inProgress", error: null } } });
           respond({ id: msg.id, error: { code: -32000, message: "simulated request failure after turn/started" } });
-          setTimeout(() => {
-            respond({ method: "turn/completed", params: { threadId: threadId, turn: { id: "turn-001", items: [], status: "completed", error: null } } });
-          }, 400);
         } else {
           respond({ id: msg.id, result: { turn: { id: "turn-002", items: [], status: "inProgress", error: null } } });
           respond({ method: "turn/started", params: { threadId: threadId, turn: { id: "turn-002", items: [], status: "inProgress", error: null } } });
@@ -594,7 +601,7 @@ process.stdin.on("data", (chunk) => {
             status: { type: "idle" }, path: null, cwd: "/tmp",
             cliVersion: "0.1.0", source: "mock", name: null,
             agentNickname: null, agentRole: null, gitInfo: null,
-            turns: ${absorbedStart ? '[{ id: "theirs-1", status: "inProgress", items: [], error: null }]' : '[]'},
+            turns: ${absorbedStart ? '[{ id: "theirs-1", status: "inProgress", items: [], error: null }]' : 'msg.params?.includeTurns ? history(msg.params?.threadId) : []'},
           },
         }});
         break;
@@ -2369,6 +2376,28 @@ setInterval(() => {}, 1000);
       }
     });
 
+    test("a thread whose history is larger than a reply may be costs the broker nothing", async () => {
+      const sockPath = join(tempDir, "broker.sock");
+      const proc = spawnBroker(endpointFor(sockPath), createMockCodex(tempDir, { sendTurnCompleted: true }));
+      await waitForSocket(sockPath);
+      try {
+        const client = await TestClient.connectAndInit(sockPath);
+        const notifications = collectNotifications(client);
+        // Asked for whole, only that read fails.
+        const read = await client.request("thread/read", { threadId: "large-001", includeTurns: true }).catch((e: unknown) => e) as Error;
+        expect(read.message).toContain("The reply to thread/read is larger than 10 MiB");
+        // The broker's own resume, before a turn on a thread it does not hold, leaves the turns out.
+        await client.request("turn/start", { threadId: "large-001", input: [{ type: "text", text: "go on" }] });
+        await waitFor(() => notifications.some((n) => n.method === "turn/completed"), 5000);
+        expect(((await client.request("mock/state")) as { calls: string[] }).calls).toContain("thread/resume");
+        expect(proc.exitCode).toBeNull();
+        await client.close();
+      } finally {
+        proc.kill();
+        await proc.exited;
+      }
+    });
+
     test("an approval for a thread nobody here owns is left for its owner to answer", async () => {
       const sockPath = join(tempDir, "broker.sock");
       const endpoint = endpointFor(sockPath);
@@ -2689,12 +2718,12 @@ setInterval(() => {}, 1000);
       // Don't send any requests — just wait for the broker to exit
       const exitCode = await Promise.race([
         proc.exited,
-        new Promise<number>((r) => setTimeout(() => r(-999), 5000)),
+        new Promise<number>((r) => setTimeout(() => r(-999), 20_000)),
       ]);
 
       // Should exit with code 0 (idle timeout)
       expect(exitCode).toBe(0);
-    }, 10_000);
+    }, 40_000);
 
     test("activity resets the idle timer", async () => {
 
@@ -2724,10 +2753,10 @@ setInterval(() => {}, 1000);
       // Now wait for idle timeout after closing
       const exitCode = await Promise.race([
         proc.exited,
-        new Promise<number>((r) => setTimeout(() => r(-999), 5000)),
+        new Promise<number>((r) => setTimeout(() => r(-999), 20_000)),
       ]);
       expect(exitCode).toBe(0);
-    }, 15_000);
+    }, 40_000);
 
     test("active stream prevents idle shutdown", async () => {
       const sockPath = testSocketPath(tempDir);
@@ -3286,8 +3315,9 @@ setInterval(() => {}, 1000);
         }
         expect(refused).toBe(true);
 
-        // Turn 1's completion (mock replays it at +400ms) frees the thread —
-        // the reservation is held until the turn really ends, not forever.
+        // Turn 1's completion frees the thread — the reservation is held
+        // until the turn really ends, not forever.
+        await other.request("mock/completeTurn", { threadId: "thread-001", turnId: "turn-001" });
         let second: { turn: { id: string } } | null = null;
         const deadline = Date.now() + 8000;
         while (Date.now() < deadline && !second) {

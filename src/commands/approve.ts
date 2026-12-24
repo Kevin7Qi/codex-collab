@@ -10,6 +10,7 @@ import {
   getWorkspacePaths,
   withClient,
 } from "./shared";
+import { dirHint } from "./task-outcome";
 import {
   buildGuardianOverrideEvent,
   describeGuardianAction,
@@ -59,7 +60,7 @@ async function handleApproveOrDecline(
     if (decision !== "accept") die("--guardian is only valid with approve (Guardian denials are already declines)");
     return handleGuardianOverride(ws.stateDir, ws.guardianDir, approvalId);
   }
-  if (!approvalId) die(`Usage: codex-collab ${verb} <approval-id>`);
+  if (!approvalId) die(`Usage: codex-collab ${verb} <approval-id>\nIDs: codex-collab next${dirHint(options)}`);
   validateIdOrDie(approvalId);
 
   const requestPath = findApprovalRequest(join(ws.approvalsDir, `${approvalId}.json`), approvalId);
@@ -156,7 +157,7 @@ async function handleGuardianOverride(
   await withClient(async (client) => {
     // The RPC needs the thread loaded in the app-server; a minimal resume
     // loads it without starting a turn or changing settings.
-    await client.request("thread/resume", { threadId, persistExtendedHistory: false });
+    await client.request("thread/resume", { threadId, persistExtendedHistory: false, excludeTurns: true });
     await client.request("thread/approveGuardianDeniedAction", { threadId, event });
   }, threadCwd);
 

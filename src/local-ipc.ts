@@ -13,7 +13,10 @@ export function isLocalWindowsPipe(path: string): boolean {
   return /^\\\\\.\\pipe\\(?:LOCAL\\)?[^\\/\0\r\n]+$/i.test(path);
 }
 
-export function localSocketAcceptsConnections(path: string, timeoutMs = 150): Promise<boolean> {
+/** Whether something listens at `path`. Where nothing does, the system says
+ *  so at once; the limit is for a listener too busy to be reached, which is
+ *  not to be taken for gone. */
+export function localSocketAcceptsConnections(path: string, timeoutMs = 2000): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     const done = (value: boolean) => {

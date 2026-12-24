@@ -905,6 +905,72 @@ async function held() {
   } finally { await owner.close(); }
 }
 
+/** Add to a thread's stored history, in its last turn, what Codex records
+ *  for generated images: each with the image itself, 4 MB of base64. Codex
+ *  must not be running. Its databases go too: they index each thread's items,
+ *  and are built again from the history. */
+function storeImages(threadId: string, count: number) {
+  const codexHome = join(home, ".codex");
+  for (const file of readdirSync(codexHome)) {
+    if (/\.sqlite(-\w+)?$/.test(file)) rmSync(join(codexHome, file), { force: true, maxRetries: 10, retryDelay: 200 });
+  }
+  const sessions = join(codexHome, "sessions");
+  const name = (readdirSync(sessions, { recursive: true }) as string[]).find(file => file.includes(threadId));
+  assert(name, `No stored history for ${threadId}`);
+  const file = join(sessions, name);
+  const entries = readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+  const end = entries.findLastIndex(entry => entry.payload?.type === "task_complete");
+  const { timestamp, payload } = entries[end];
+  entries.splice(end, 0, ...Array.from({ length: count }, (_, i) => ({ timestamp, type: "event_msg", payload: {
+    type: "item_completed", thread_id: threadId, turn_id: payload.turn_id, started_at_ms: 1, completed_at_ms: 2,
+    item: { type: "Extension", kind: "image_gen.generation", id: `ig_fixture_${i}`, status: "completed", revisedPrompt: "fixture", result: "A".repeat(4_000_000), savedPath: join(home, `fixture-${i}.png`), transparentBackground: false, failure: null },
+  } })));
+  const numbered = entries[0].ordinal !== undefined;
+  writeFileSync(file, entries.map((entry, i) => JSON.stringify(numbered ? { ...entry, ordinal: i } : entry) + "\n").join(""));
+}
+
+async function largeHistory() {
+  const marker = "FIXTURE_HISTORY";
+  await ok(run("--content-only", marker));
+  const entry = (await listedThreads("--all")).find(item => item.preview === marker);
+  assert(entry);
+  await stopBroker(stateDir);
+  storeImages(entry.threadId, 5);
+
+  const gate = "FIXTURE_GATE_HISTORY";
+  const client = await ensureConnection(cwd, true);
+  try {
+    const broker = loadBrokerState(stateDir)?.pid;
+    assert(broker);
+    // No client resumed the thread, so the broker does, before the turn.
+    const done = waitForTurn(client, entry.threadId);
+    await turn(client, entry.threadId, "FIXTURE_HISTORY_NEXT");
+    assert.equal((await done.wait()).status, "completed");
+    const running = command(run("--resume", entry.shortId, "--content-only", gate));
+    try {
+      await reachesModel(gate);
+      assert.doesNotMatch(await ok([...cli, "kill", entry.shortId]), /could not read\/interrupt/);
+      assert.equal((await running).code, EXIT_CODES.interrupted);
+    } finally {
+      await releaseModel(gate);
+      await running;
+    }
+    // The whole thread, images included, is more than a reply may be; peek
+    // shows it all the same, each image as the file it was saved to.
+    const whole = await client.request("thread/read", { threadId: entry.threadId, includeTurns: true }).catch((e: unknown) => e);
+    assert.match(String(whole), /The reply to thread\/read is larger than 10 MiB/);
+    const resumed = await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_HISTORY_PEEKED"));
+    assert.match(resumed, /FIXTURE_HISTORY_PEEKED_OK/);
+    assert.match(await ok([...cli, "peek", entry.shortId]), /User: FIXTURE_HISTORY_PEEKED\nCodex: FIXTURE_HISTORY_PEEKED_OK/);
+    const peeked = await ok([...cli, "peek", entry.shortId, "--full", "--limit", "50"]);
+    assert.equal(peeked.match(/^\[image\]: .*fixture-\d\.png$/gm)?.length, 5, peeked);
+    assert(!(await ok([...cli, "peek", entry.shortId, "--full", "--limit", "50", "--json"])).includes("AAAAAAAAAA"));
+    assert.match(await ok(run("--resume", entry.shortId, "--content-only", "FIXTURE_HISTORY_RESUMED")), /FIXTURE_HISTORY_RESUMED_OK/);
+    assert.equal(loadBrokerState(stateDir)?.pid, broker, "The broker was replaced");
+    assert(isProcessAlive(broker));
+  } finally { await client.close(); }
+}
+
 async function cleanup() {
   try {
     if (claudeUsed) {
@@ -931,7 +997,9 @@ async function stopBroker(dir: string) {
     }
   }
   if (process.platform === "win32" && pid) {
-    await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`);
+    // Its own steps may take 10 s there: 5 to stop the app-server, 3 for that
+    // to exit and 2 for its connections to close.
+    await until(() => isProcessAlive(pid) ? undefined : true, `broker process ${pid} shutdown`, 20_000);
   }
 }
 
@@ -1162,7 +1230,7 @@ async function realApproval() {
 }
 
 const scenarios: Record<string, () => Promise<void>> = {
-  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, contract,
+  run: runScenario, detach, lifecycle, interrupt, review, "follow-watch": followWatch, attention, broker, "claude-routing": claudeRouting, send, "claude-sessions": claudeSessions, delivery, "claude-trust": claudeTrust, "delivery-settings": deliverySettings, peer, "peer-default": () => peer(true), "peer-topics": peerTopics, failures, held, "large-history": largeHistory, contract,
   "live-progress": liveProgress, steer, "hook-wake": hookWake, "consult-isolation": consultIsolation, admin, pruning, "update-release": updateRelease, "app-server-protocol": appServerProtocol, "real-approval": realApproval, "install-state": installState, shared,
 };
 const selected = process.argv[2];
