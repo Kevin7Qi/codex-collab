@@ -1514,7 +1514,7 @@ describe("send", () => {
       first.child.kill("SIGKILL");
       await first.done;
       await waitFor(() => registryEntries().some(({ entry }) => entry.name === fake.name), 15_000);
-      expect(spawnedRecords()).toEqual([]);
+      expect(spawnedRecords()).toEqual([expect.objectContaining({ name: fake.name, starting: expect.any(String) })]);
       // As old as it has to be for the next `send` to take it over.
       const root = join(TEST_HOME, ".codex-collab", "workspaces");
       const locks = readdirSync(root).map((d) => join(root, d, "spawn.lock")).filter((f) => existsSync(f));

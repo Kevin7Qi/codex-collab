@@ -6,7 +6,7 @@
 // a real `claude`.
 
 import { beforeEach, afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { readdirSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync, utimesSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -52,6 +52,7 @@ import {
   spawnEnv,
   spawnedSessionBrief,
   spawnedSessionName,
+  spawnedSessionsFile,
   STOPPED_RECORD_KEEP_MS,
   stoppedSessionNamed,
   stoppedSessions,
@@ -759,15 +760,17 @@ describe("stopped sessions and resuming", () => {
   describe("a session whose `send` was killed while it started", () => {
     const name = spawnedSessionName(wsA, "docs");
     const gone = JSON.stringify({ pid: Bun.spawnSync([process.execPath, "-e", "0"], { windowsHide: true }).pid });
-    const note = (stateDir: string, file: string, over: Record<string, unknown> = {}) => {
-      mkdirSync(join(stateDir, "starting"), { recursive: true });
-      writeFileSync(join(stateDir, "starting", file), JSON.stringify({ name, label: "docs", lingerSec: 90, model: "haiku", effort: "low", before: [], holder: gone, ...over }));
+    /** What the killed `send` leaves in the records, after what is there. */
+    const leave = (stateDir: string, over: Record<string, unknown> = {}) => {
+      mkdirSync(stateDir, { recursive: true });
+      writeFileSync(spawnedSessionsFile(stateDir), JSON.stringify([...raw(stateDir), { starting: gone, name, label: "docs", startedAt: new Date().toISOString(), lingerSec: 90, model: "haiku", effort: "low", ...over }]));
     };
+    const raw = (stateDir: string): Array<Record<string, unknown>> => { try { return JSON.parse(readFileSync(spawnedSessionsFile(stateDir), "utf-8")); } catch { return []; } };
     const live = (over: Record<string, unknown> = {}) => register(`${sleeper.pid}.json`, { name, kind: "bg", jobId: "abcd1234", ...over });
     const adopt = async (stateDir: string) => {
       const reaped: SpawnedSession[] = [];
       await adoptAbandonedSessions({ cwd: wsA, stateDir, startReaper: (s) => reaped.push(s) });
-      return { reaped: reaped.map((r) => r.id), records: readSpawnedSessions(stateDir), notes: readdirSync(join(stateDir, "starting")) };
+      return { reaped: reaped.map((r) => r.id), records: readSpawnedSessions(stateDir), starting: raw(stateDir).filter((r) => r.starting).length };
     };
     beforeEach(clearRegistry);
 
@@ -776,35 +779,33 @@ describe("stopped sessions and resuming", () => {
       const stopped = rec("aaaa1111", { name, label: "docs", previous: ["sess-older"] });
       recordSpawnedSession(stateDir, stopped);
       markSpawnedSessionStopped(stateDir, "aaaa1111");
-      note(stateDir, "1.json", { resume: stopped });
-      // Not up yet: the note waits for it.
-      expect(await adopt(stateDir)).toMatchObject({ reaped: [], notes: ["1.json"] });
+      leave(stateDir, { resumes: stopped });
+      // Not up yet: it is waited for, and is no session of ours until then.
+      expect(await adopt(stateDir)).toMatchObject({ reaped: [], records: [{ id: "aaaa1111" }], starting: 1 });
+      // Another record written meanwhile leaves it there.
+      recordSpawnedSession(stateDir, rec("bbbb2222", { name: "claude(ws-a-other-x)", label: "other" }));
+      forgetSpawnedSession(stateDir, "bbbb2222");
       live();
-      const { reaped, records, notes } = await adopt(stateDir);
+      const { reaped, records, starting } = await adopt(stateDir);
       expect(reaped).toEqual(["abcd1234"]);
       expect(records).toEqual([expect.objectContaining({ id: "abcd1234", pid: sleeper.pid, name, label: "docs", lingerSec: 90, model: "haiku", effort: "low", previous: ["sess-older", "sess-aaaa1111"] })]);
-      expect(notes).toEqual([]);
+      expect(starting).toBe(0);
       expect((await listClaudeSessions({ cwd: wsA, stateDir }))[0].spawned?.id).toBe("abcd1234");
     });
 
     test("recorded already, still gets a reaper, and keeps its record", async () => {
       const stateDir = join(root, "state-adopt-known");
-      note(stateDir, "1.json");
+      leave(stateDir);
       live();
       recordSpawnedSession(stateDir, rec("abcd1234", { name, pid: sleeper.pid!, model: "opus" }));
-      expect(await adopt(stateDir)).toMatchObject({ reaped: ["abcd1234"], records: [{ model: "opus" }], notes: [] });
+      expect(await adopt(stateDir)).toMatchObject({ reaped: ["abcd1234"], records: [{ model: "opus" }], starting: 0 });
     });
 
-    test("is not mistaken for another: one that ran before, one in a terminal, or one being started now", async () => {
-      const cases: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
-        ["before", { before: ["abcd1234"] }, {}],
-        ["terminal", {}, { kind: "interactive" }],
-        ["starting", {}, {}],
-      ];
-      for (const [what, noted, entry] of cases) {
+    test("is not mistaken for one in a terminal, or for one being started now", async () => {
+      for (const [what, entry] of [["terminal", { kind: "interactive" }], ["now", {}]] as const) {
         const stateDir = join(root, `state-adopt-not-${what}`);
-        note(stateDir, "1.json", noted);
-        if (what === "starting") note(stateDir, "2.json", { holder: processLockHolder.self() });
+        leave(stateDir);
+        if (what === "now") leave(stateDir, { starting: processLockHolder.self() });
         live(entry);
         expect(await adopt(stateDir)).toMatchObject({ reaped: [], records: [] });
       }
@@ -812,11 +813,12 @@ describe("stopped sessions and resuming", () => {
 
     test("is given up on once no start could take that long", async () => {
       const stateDir = join(root, "state-adopt-old");
-      note(stateDir, "1.json");
-      const old = new Date(Date.now() - 11 * 60_000);
-      utimesSync(join(stateDir, "starting", "1.json"), old, old);
+      leave(stateDir, { startedAt: new Date(Date.now() - 11 * 60_000).toISOString() });
       live();
-      expect(await adopt(stateDir)).toEqual({ reaped: [], records: [], notes: [] });
+      expect(await adopt(stateDir)).toMatchObject({ reaped: [], records: [] });
+      // And it goes with the next record written.
+      recordSpawnedSession(stateDir, rec("cccc3333"));
+      expect(raw(stateDir).map((r) => r.id)).toEqual(["cccc3333"]);
     });
   });
 
@@ -1222,7 +1224,7 @@ describe("spawnClaudeSession", () => {
     // Nothing would ever reap it: it is stopped again right away.
     expect(readFileSync(fake.stopLog, "utf-8")).toBe("stop deadbeef\n");
     // Settled, if badly: there is nothing for a later command to take over.
-    expect(readdirSync(join(root, "state-spawn-silent", "starting"))).toEqual([]);
+    expect(existsSync(spawnedSessionsFile(join(root, "state-spawn-silent")))).toBe(false);
   }, FIXTURE_TEST_TIMEOUT_MS);
 
   test("the entry waited for is the new job's own session, whatever else wears its name", async () => {
