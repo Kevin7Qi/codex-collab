@@ -93,7 +93,7 @@ function install(h: Home): { checkout: string; mailboxes: string } {
   if (windows) {
     writeFileSync(join(skill, "scripts", "codex-collab"), "// bundle\n");
     const target = join(skill, "scripts", "codex-collab");
-    writeFileSync(join(bin, "codex-collab.cmd"), `@bun "${target}" %*\r\n`);
+    writeFileSync(join(bin, "codex-collab.cmd"), `@bun --no-env-file "--config=${join(skill, "scripts", "no-bunfig.toml")}" "${target}" %*\r\n`);
     writeFileSync(join(bin, "codex-collab"), `#!/usr/bin/env bash\nexec bun "${target}" "$@"`);
   } else {
     symlinkSync(join(checkout, "src", "cli.ts"), join(skill, "scripts", "codex-collab"));

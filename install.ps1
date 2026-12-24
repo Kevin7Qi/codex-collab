@@ -149,13 +149,16 @@ if ($Dev) {
     foreach ($built in @($cliBuild, $brokerBuild)) {
         $content = Get-Content $built -Raw
         if (-not $content.StartsWith("#!/")) {
-            [System.IO.File]::WriteAllText($built, "#!/usr/bin/env bun`n" + $content, [System.Text.UTF8Encoding]::new($false))
+            [System.IO.File]::WriteAllText($built, "#!/usr/bin/env -S bun --no-env-file --config=/dev/null`n" + $content, [System.Text.UTF8Encoding]::new($false))
         }
     }
 
     # Copy prompts BEFORE rendering — `skill render` resolves built-in
     # templates relative to the built binary (scripts\prompts)
     Copy-Item (Join-Path $RepoDir "src\prompts") (Join-Path $skillBuild "scripts\prompts") -Recurse
+
+    # The empty bunfig.toml the shims name: see src\bun-options.ts
+    Copy-Item (Join-Path $RepoDir "src\no-bunfig.toml") (Join-Path $skillBuild "scripts\no-bunfig.toml")
 
     # Generate SKILL.md with injected template table, copy LICENSE
     Generate-SkillMd -Entry $cliBuild -OutPath (Join-Path $skillBuild "SKILL.md")
@@ -194,10 +197,12 @@ if (Get-Item -LiteralPath $codexSkillFile -Force -ErrorAction SilentlyContinue) 
 
 # Create .cmd shim (CMD/PowerShell) and extensionless bash wrapper (Git Bash/MSYS2)
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
+# Bun is not to read a project's .env or bunfig.toml: see src\bun-options.ts
+$bunConfig = Join-Path (Split-Path $shimTarget) "no-bunfig.toml"
 $cmdShim = Join-Path $BinDir "codex-collab.cmd"
-[System.IO.File]::WriteAllText($cmdShim, "@bun `"$shimTarget`" %*`r`n", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($cmdShim, "@bun --no-env-file `"--config=$bunConfig`" `"$shimTarget`" %*`r`n", [System.Text.UTF8Encoding]::new($false))
 $bashShim = Join-Path $BinDir "codex-collab"
-[System.IO.File]::WriteAllText($bashShim, "#!/usr/bin/env bash`nexec bun `"$shimTarget`" `"`$@`"", [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($bashShim, "#!/usr/bin/env bash`nexec bun --no-env-file `"--config=$bunConfig`" `"$shimTarget`" `"`$@`"", [System.Text.UTF8Encoding]::new($false))
 Write-Host "Created/updated binary shims at $BinDir"
 
 # Add bin dir to user PATH if not already present

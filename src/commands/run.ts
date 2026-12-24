@@ -3,6 +3,7 @@
 import { spawn as childSpawn, spawnSync } from "node:child_process";
 import { openSync, closeSync, readFileSync } from "fs";
 import { join, resolve } from "path";
+import { bunOptions } from "../bun-options";
 import { updateThreadStatus, generateRunId, loadRun, updateRun, runLogRelPath } from "../threads";
 import { ThreadBusyError, runningTurnId, runTurnWithGoalFollow } from "../turns";
 import { goalNeedsAttention, setThreadGoal, readThreadGoal, pauseThreadGoal, isGoalFeatureUnavailable, GOAL_COLLAB_ASK_NOTE } from "../goals";
@@ -99,7 +100,7 @@ async function detachRun(
   // A stdin prompt (`run - --detach`) is re-read by the child, whose args
   // still say "-": pipe the already-consumed text into it. Everything else
   // gets no stdin — the runner must never block waiting for input.
-  const proc = childSpawn(process.execPath, ["run", process.argv[1], "run", ...childArgs], {
+  const proc = childSpawn(process.execPath, [...bunOptions(), "run", process.argv[1], "run", ...childArgs], {
     stdio: [stdinPrompt === null ? "ignore" : "pipe", logFd, logFd],
     cwd: process.cwd(),
     detached: true,

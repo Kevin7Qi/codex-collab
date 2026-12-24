@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { bunOptions } from "./bun-options";
 import { config } from "./config";
 import { isThreadId } from "./claude-channel";
 import { windowsCommandShell } from "./windows-launcher";
@@ -83,22 +84,25 @@ export function stableCliPath(cli: string = process.argv[1], links: Array<string
 }
 
 const WINDOWS_HOOK_PREFIX = /^[a-z]:\\[\w.\\-]+\\cmd\.exe \/d \/c echo --% >nul & /i;
-const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)" "([^"%!\r\n]+)" hook$/;
+const WINDOWS_HOOK_PATHS = /^"([^"%!\r\n]+)"(?: --no-env-file "--config=[^"%!\r\n]+")? "([^"%!\r\n]+)" hook$/;
 
 /** The command each hook runs: Bun and this CLI by absolute path, since a
- *  hook the Codex app starts on macOS has a PATH with neither. */
+ *  hook the Codex app starts on macOS has a PATH with neither. Bun's options
+ *  matter here most of all: Codex runs the hooks by itself, in the project it
+ *  has just been writing to. */
 export function hookCommand(bun: string = process.execPath, cli: string = stableCliPath(), platform: string = process.platform): string {
   if (platform === "win32") {
-    if (/["%!\r\n]/.test(bun) || /["%!\r\n]/.test(cli)) {
+    const [noEnv, noConfig] = bunOptions(platform);
+    if ([bun, noConfig, cli].some((part) => /["%!\r\n]/.test(part))) {
       throw new Error("Codex hook paths cannot contain cmd.exe expansion characters (quotes, %, or !)");
     }
     const cmd = windowsCommandShell();
     if (!/^[a-z]:\\[\w.\\-]+$/i.test(cmd)) throw new Error("Cannot safely invoke cmd.exe from the Windows system directory");
     // PowerShell passes everything after --% to cmd literally. In cmd, the
     // outer shell runs Bun after the silenced echo instead.
-    return `${cmd} /d /c echo --% >nul & "${bun}" "${cli}" hook`;
+    return `${cmd} /d /c echo --% >nul & "${bun}" ${noEnv} "${noConfig}" "${cli}" hook`;
   }
-  return `${shQuote(bun)} ${shQuote(cli)} hook`;
+  return `${shQuote(bun)} ${bunOptions(platform).join(" ")} ${shQuote(cli)} hook`;
 }
 
 function currentHookCommand(): string {
@@ -107,8 +111,8 @@ function currentHookCommand(): string {
 
 /** Whether a hook handler is one of ours: the very command this install
  *  writes (`current`), or one `hookCommand` wrote for another install of
- *  codex-collab — two quoted paths, the second with codex-collab in it, then
- *  `hook`. Nothing else is, so that no hook of the user's — another project's
+ *  codex-collab, or before it had Bun's options — two quoted paths, the
+ *  second with codex-collab in it, then `hook`. Nothing else is, so that no hook of the user's — another project's
  *  `cli.ts hook`, say — is ever taken for one, replaced or removed. */
 export function isOurHandler(h: unknown, current: string = currentHookCommand()): boolean {
   const command = (h as { command?: unknown } | null)?.command;
@@ -119,7 +123,7 @@ export function isOurHandler(h: unknown, current: string = currentHookCommand())
     (activeWindowsPaths?.[1] === bun && activeWindowsPaths[2] === cli) || /codex-collab/.test(cli);
   const windowsPaths = WINDOWS_HOOK_PATHS.exec(command.replace(WINDOWS_HOOK_PREFIX, ""));
   if (windowsPaths) return matchesWindows(windowsPaths[1], windowsPaths[2]);
-  const m = /^'(?:[^']|'\\'')+' '((?:[^']|'\\'')+)' hook$/.exec(command);
+  const m = /^'(?:[^']|'\\'')+'(?: --no-env-file --config=\S+)? '((?:[^']|'\\'')+)' hook$/.exec(command);
   return !!m && /codex-collab/.test(m[1]);
 }
 

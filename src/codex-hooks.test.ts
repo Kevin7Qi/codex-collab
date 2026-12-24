@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { bunOptions } from "./bun-options";
 import { HOOK_CONTEXT_LIMIT, HOOK_TIMEOUT_SEC, RECENT_HOOK_RUN_MS, codexHooksInSync, forgetHookRuns, hookCommand, hooksAfterOurs, hooksRunIn, installCodexHooks, isOurHandler, lastHookRun, noteHookRan, removeCodexHooks, restoreCodexHooks, snapshotCodexHooks, stableCliPath } from "./codex-hooks";
 
 const ROOT = mkdtempSync(join(tmpdir(), "codex-collab-hooks-"));
@@ -27,9 +28,11 @@ afterAll(() => {
 
 describe("codex-collab's hooks in Codex's hooks file", () => {
   test("the command runs Bun and this CLI by absolute path, quoted", () => {
-    expect(COMMAND).toBe("'/opt/bun' '/home/u/.local/bin/codex-collab' hook");
-    expect(hookCommand("/opt/bun", "/it's here/cli.ts", "linux")).toBe("'/opt/bun' '/it'\\''s here/cli.ts' hook");
+    expect(COMMAND).toBe("'/opt/bun' --no-env-file --config=/dev/null '/home/u/.local/bin/codex-collab' hook");
+    expect(hookCommand("/opt/bun", "/it's here/cli.ts", "linux")).toBe("'/opt/bun' --no-env-file --config=/dev/null '/it'\\''s here/cli.ts' hook");
     expect(isOurHandler({ command: COMMAND })).toBe(true);
+    // As they were before they had Bun's options: ours, to be replaced.
+    expect(isOurHandler({ command: "'/opt/bun' '/home/u/.local/bin/codex-collab' hook" }, "other")).toBe(true);
     expect(isOurHandler({ command: hookCommand("/opt/bun", "/home/u/src/codex-collab/src/cli.ts") })).toBe(true);
     expect(isOurHandler({ command: "notify-me" })).toBe(false);
     expect(isOurHandler({ command: "'/x/codex-collab' hook --other" })).toBe(false);
@@ -45,7 +48,7 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
 
   test("Windows hooks invoke Bun without PowerShell and recognize prior installs", () => {
     const command = hookCommand("C:\\Program Files\\Bun\\bun.exe", "C:\\my repo\\codex-collab\\src\\cli.ts", "win32");
-    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
+    expect(command).toEndWith('\\System32\\cmd.exe /d /c echo --% >nul & "C:\\Program Files\\Bun\\bun.exe" --no-env-file "' + bunOptions("win32")[1] + '" "C:\\my repo\\codex-collab\\src\\cli.ts" hook');
     expect(isOurHandler({ command }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\Program Files\\Bun\\bun.exe" "C:\\my repo\\codex-collab\\src\\cli.ts" hook' }, COMMAND)).toBe(true);
     expect(isOurHandler({ command: '"C:\\bun.exe" "C:\\other\\src\\cli.ts" hook' }, COMMAND)).toBe(false);

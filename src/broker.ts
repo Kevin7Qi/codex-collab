@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn as childSpawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { bunOptions } from "./bun-options";
 import type { BrokerState, SessionState, ParsedEndpoint } from "./types";
 import type { AppServerClient } from "./client";
 import { connectAppServer } from "./shared-server";
@@ -334,6 +335,7 @@ function spawnBrokerServer(
 ): SpawnedBroker {
   const brokerPath = resolveBrokerServerPath();
   const args = [
+    ...bunOptions(),
     "run",
     brokerPath,
     "serve",

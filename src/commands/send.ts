@@ -28,6 +28,7 @@ import { connect, createServer, type Server } from "node:net";
 import { spawn } from "node:child_process";
 import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
+import { bunOptions } from "../bun-options";
 import { config, mailboxRoot, resolveStateDir, resolveWorkspaceDir } from "../config";
 import {
   CLAUDE_EFFORTS,
@@ -885,7 +886,7 @@ async function startReceiver(task: TaskRecord, stateDir: string, cwd: string): P
   try {
     const logFd = openSync(logPath, "a", 0o600);
     try {
-      child = spawn(process.execPath, ["run", process.argv[1], "recv-task", task.id, "--dir", cwd], {
+      child = spawn(process.execPath, [...bunOptions(), "run", process.argv[1], "recv-task", task.id, "--dir", cwd], {
         detached: true,
         stdio: ["ignore", logFd, logFd],
         env: spawnEnv(),

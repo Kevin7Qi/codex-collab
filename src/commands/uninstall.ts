@@ -327,7 +327,7 @@ function isOurCommand(path: string): boolean {
   }
   if (process.platform !== "win32" || !s.isFile() || s.size > 4096) return false;
   try {
-    const m = /\bbun "([^"]+)"/.exec(readFileSync(path, "utf-8"));
+    const m = /\bbun (?:--no-env-file "--config=[^"]*" )?"([^"]+)"/.exec(readFileSync(path, "utf-8"));
     return !!m && isCliTarget(m[1]);
   } catch {
     return false;

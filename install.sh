@@ -198,7 +198,7 @@ else
     if ! head -1 "$BUILT" | grep -q '^#!/'; then
       TEMP=$(mktemp)
       trap 'rm -f "$TEMP"' EXIT
-      printf '#!/usr/bin/env bun\n' > "$TEMP"
+      printf '%s\n' '#!/usr/bin/env -S bun --no-env-file --config=/dev/null' > "$TEMP"
       cat "$BUILT" >> "$TEMP"
       mv "$TEMP" "$BUILT"
       trap - EXIT
@@ -213,6 +213,7 @@ else
   # Generate SKILL.md with injected template table, copy LICENSE
   generate_skill_md "$REPO_DIR/skill/codex-collab/scripts/codex-collab" "$REPO_DIR/skill/codex-collab/SKILL.md"
   cp "$REPO_DIR/LICENSE" "$REPO_DIR/skill/codex-collab/LICENSE.txt"
+  cp "$REPO_DIR/src/no-bunfig.toml" "$REPO_DIR/skill/codex-collab/scripts/no-bunfig.toml"
 
   # Install skill (copy to ~/.claude/skills/)
   rm -rf "$SKILL_DIR"
