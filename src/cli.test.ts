@@ -587,6 +587,10 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
         CODEX_COLLAB_CODEX_SKILL_DIR: codexDir,
         CODEX_COLLAB_CODEX_RULES_PATH: env.rules,
         CODEX_COLLAB_CODEX_HOOKS_PATH: env.hooks ?? hooksPath,
+        // The user's own terminal, also when it is Codex that runs the tests.
+        CODEX_THREAD_ID: undefined,
+        CODEX_SANDBOX: undefined,
+        CODEX_SANDBOX_NETWORK_DISABLED: undefined,
       },
     });
     return { stdout: (result.stdout ?? "") as string, stderr: (result.stderr ?? "") as string, exitCode: result.status ?? 1 };
