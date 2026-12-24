@@ -219,7 +219,10 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-if ((codex-collab config spawn-trust) -match "not set") {
+# What the key accepts comes on stderr, which is not for here. Windows PowerShell
+# takes a hidden stderr for an error, and would end the install over it.
+$spawnTrust = & { $ErrorActionPreference = "Continue"; codex-collab config spawn-trust 2>$null }
+if ($spawnTrust -match "not set") {
     Write-Host ""
     Write-Host "Folders you trust in Codex are not trusted in Claude Code by that; 'codex-collab config spawn-trust codex' carries it over"
 }
