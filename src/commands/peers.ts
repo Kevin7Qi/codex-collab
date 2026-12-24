@@ -6,7 +6,7 @@
 // reads.
 
 import { resolveStateDir, resolveWorkspaceDir } from "../config";
-import { addressOf, describeModelChoice, listClaudeSessions, markSpawnedSessionStopped, readSpawnedSessions, reaperLog, resolveSession, resumableSession, runReaper, spawnedSessionName, stopSpawnedSession, stoppedSessionNamed, stoppedSessions, type ClaudeSession, type SpawnedSession } from "../claude-sessions";
+import { addressOf, adoptAbandonedSessions, describeModelChoice, listClaudeSessions, markSpawnedSessionStopped, readSpawnedSessions, reaperLog, resolveSession, resumableSession, runReaper, spawnedSessionName, stopSpawnedSession, stoppedSessionNamed, stoppedSessions, type ClaudeSession, type SpawnedSession } from "../claude-sessions";
 import { outstandingTasksFor } from "../claude-tasks";
 import { describeRanOn, ranOn, type RanOn } from "../claude-transcript";
 import { die, loadUserConfig, parseOptions, resumeWindowSec } from "./shared";
@@ -104,6 +104,7 @@ async function handlePeersStop(name: string | undefined, cwd: string): Promise<v
     );
   }
   const stateDir = resolveStateDir(cwd);
+  await adoptAbandonedSessions({ cwd, stateDir });
   const sessions = await listClaudeSessions({ cwd, stateDir });
   let session: ClaudeSession | undefined;
   if (name) {
@@ -159,6 +160,8 @@ export async function handlePeers(args: string[]): Promise<void> {
   if (positional[0] === "stop") return handlePeersStop(positional[1], options.dir);
   const cwd = options.dir;
   const stateDir = resolveStateDir(cwd);
+  // Inside the sandbox nothing can be recorded, and no process checked.
+  if (!insideCodexSandbox()) await adoptAbandonedSessions({ cwd, stateDir });
   const sessions = await listClaudeSessions({ cwd, all: options.all, stateDir });
 
   if (options.json) {

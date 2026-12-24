@@ -11,11 +11,14 @@
 //   winner's fresh lock).
 // - The stale check runs inside the retry loop, so a crashed holder costs
 //   one retry interval, not the full spin, before recovery.
+// - A lock taken with a `holder` names the process that has it, and is broken
+//   once that process is gone, without waiting for the stale threshold: a
+//   command killed outright (on Windows, every kill is) runs no cleanup.
 // - release() only unlinks the lock file while it is still the one this
 //   process created (verified via inode), so a release after a stale-break
 //   cannot delete the breaker's live lock.
 
-import { openSync, closeSync, unlinkSync, statSync, fstatSync, renameSync } from "fs";
+import { openSync, closeSync, readFileSync, unlinkSync, statSync, fstatSync, renameSync, writeSync } from "fs";
 import { randomBytes } from "crypto";
 
 export interface LockOptions {
@@ -23,11 +26,26 @@ export interface LockOptions {
   maxAttempts?: number;
   /** Age beyond which a held lock is considered orphaned (default 60s). */
   staleThresholdMs?: number;
+  /** Names the process that takes the lock, and says of a name whether its
+   *  process is certainly gone. */
+  holder?: LockHolder;
+  /** How old the lock of a holder that is gone must be before it is broken
+   *  (default 0): time for what the holder left running to finish. */
+  goneHolderAgeMs?: number;
+}
+
+export interface LockHolder {
+  self(): string;
+  gone(name: string): boolean;
 }
 
 const DEFAULT_MAX_ATTEMPTS = 600;
 const DEFAULT_STALE_THRESHOLD_MS = 60_000;
 const MAX_WINDOWS_EPERM_ATTEMPTS = 50;
+/** How often a waiting process looks whether the holder is still there: it can take a `ps`. */
+const HOLDER_CHECK_MS = 1000;
+/** The guard is held for two looks at a file and a rename: past this its holder died in between. */
+const GUARD_STALE_MS = 60_000;
 
 /** Acquisition gave up while another process legitimately held the lock. */
 export class LockTimeoutError extends Error {
@@ -69,6 +87,10 @@ function lockAgeMs(lockPath: string): number | null {
 function tryBreakStaleLock(lockPath: string, staleThresholdMs: number): void {
   const age = lockAgeMs(lockPath);
   if (age === null || age < staleThresholdMs) return;
+  breakLock(lockPath);
+}
+
+function breakLock(lockPath: string): void {
   const tombstone = `${lockPath}.stale-${process.pid}-${randomBytes(3).toString("hex")}`;
   try {
     renameSync(lockPath, tombstone);
@@ -80,6 +102,62 @@ function tryBreakStaleLock(lockPath: string, staleThresholdMs: number): void {
   } catch {
     // Leaving a tombstone behind is harmless — it has a unique name.
   }
+}
+
+/** The lock file as it is now: who it names, how old it is, and a key no
+ *  other lock at this path shares. Null when there is none. */
+function lookAt(lockPath: string): { name: string; age: number; key: string } | null {
+  try {
+    const name = readFileSync(lockPath, "utf-8");
+    const { ino, mtimeMs } = statSync(lockPath);
+    // A file's time is finer than the clock's: one just written can seem to
+    // be from a moment ahead.
+    return { name, age: Math.max(0, Date.now() - mtimeMs), key: `${ino} ${mtimeMs} ${name}` };
+  } catch {
+    return null;
+  }
+}
+
+/** Break a lock that names its holder: it is stale, or the holder is gone.
+ *  Finding that out takes time (it can start a `ps`), in which another
+ *  contender may break the lock and take it. So one contender at a time does
+ *  the breaking, under a guard of its own, and only to the very lock it
+ *  looked at: a lock in use is never moved, not even for a moment. */
+function tryBreakNamedLock(lockPath: string, staleThresholdMs: number, holder: LockHolder, goneHolderAgeMs: number): void {
+  const seen = lookAt(lockPath);
+  if (!seen) return;
+  // Unnamed: just created, or by a version that names no holder. Its age decides.
+  const abandoned = seen.age >= staleThresholdMs || (seen.age >= goneHolderAgeMs && seen.name !== "" && holder.gone(seen.name));
+  if (!abandoned) return;
+  const guardPath = `${lockPath}.takeover`;
+  let guard: number;
+  try {
+    guard = openSync(guardPath, "wx");
+  } catch {
+    tryBreakStaleLock(guardPath, GUARD_STALE_MS);
+    return;
+  }
+  try {
+    if (lookAt(lockPath)?.key === seen.key) breakLock(lockPath);
+  } finally {
+    makeRelease(guard, guardPath)();
+  }
+}
+
+/** What a contender does between attempts to a lock someone else has. */
+function breaker(lockPath: string, staleThresholdMs: number, { holder, goneHolderAgeMs = 0 }: LockOptions = {}): () => void {
+  if (!holder) return () => tryBreakStaleLock(lockPath, staleThresholdMs);
+  let nextLook = 0;
+  return () => {
+    if (Date.now() < nextLook) return;
+    nextLook = Date.now() + HOLDER_CHECK_MS;
+    tryBreakNamedLock(lockPath, staleThresholdMs, holder, goneHolderAgeMs);
+  };
+}
+
+function nameHolder(fd: number, holder: LockHolder | undefined): void {
+  if (!holder) return;
+  try { writeSync(fd, holder.self()); } catch { /* unnamed: broken by age alone */ }
 }
 
 function makeRelease(fd: number, lockPath: string): () => void {
@@ -119,10 +197,14 @@ export function acquireLockSync(lockPath: string, opts?: LockOptions): () => voi
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   let epermAttempts = 0;
+  const tryBreak = breaker(lockPath, staleThresholdMs, opts);
   for (let i = 0; i < maxAttempts; i++) {
     const result = tryOpen(lockPath, i + 1 < maxAttempts && epermAttempts + 1 < MAX_WINDOWS_EPERM_ATTEMPTS);
-    if (typeof result === "number") return makeRelease(result, lockPath);
-    if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
+    if (typeof result === "number") {
+      nameHolder(result, opts?.holder);
+      return makeRelease(result, lockPath);
+    }
+    if (result === "contended") tryBreak();
     else epermAttempts++;
     Bun.sleepSync(30 + Math.random() * 40);
   }
@@ -138,10 +220,14 @@ export async function acquireLockAsync(lockPath: string, opts?: LockOptions): Pr
   const maxAttempts = opts?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   const staleThresholdMs = opts?.staleThresholdMs ?? DEFAULT_STALE_THRESHOLD_MS;
   let epermAttempts = 0;
+  const tryBreak = breaker(lockPath, staleThresholdMs, opts);
   for (let i = 0; i < maxAttempts; i++) {
     const result = tryOpen(lockPath, i + 1 < maxAttempts && epermAttempts + 1 < MAX_WINDOWS_EPERM_ATTEMPTS);
-    if (typeof result === "number") return makeRelease(result, lockPath);
-    if (result === "contended") tryBreakStaleLock(lockPath, staleThresholdMs);
+    if (typeof result === "number") {
+      nameHolder(result, opts?.holder);
+      return makeRelease(result, lockPath);
+    }
+    if (result === "contended") tryBreak();
     else epermAttempts++;
     await Bun.sleep(30 + Math.random() * 40);
   }

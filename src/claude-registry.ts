@@ -17,6 +17,7 @@ import { isCollabPipe } from "./local-ipc";
 import { replaceFileSync } from "./atomic-replace";
 import { answerTimeout, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
 import { findWindowsLauncher } from "./windows-launcher";
+import type { LockHolder } from "./lock";
 
 export function sessionsDir(): string {
   // Override for tests and probes — writing a FAKE registry must never
@@ -186,6 +187,15 @@ export function procIdentity(entry: Record<string, unknown>, probes: ProcProbes 
   if (start !== lstart) return "dead";
   return winLivenessConfirmed ? "live" : "unverifiable";
 }
+
+/** This process, as the holder of a lock (see lock.ts). A holder in another
+ *  pid domain, or whose start time cannot be read, is not taken for gone. */
+export const processLockHolder: LockHolder = {
+  self: () => JSON.stringify({ pid: process.pid, procStart: registryProcStart(process.pid), ...(ownPidDomain() ? { pidDomain: ownPidDomain() } : {}) }),
+  gone: (name) => {
+    try { return procIdentity(JSON.parse(name)) === "dead"; } catch { return false; }
+  },
+};
 
 export function entryProcStart(entry: Record<string, unknown>): string | null {
   const start = entry.procStartFt ?? entry.procStart;
