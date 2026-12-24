@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync, rmSync, utimesSync } from "fs";
-import { tmpdir } from "os";
+import { devNull, tmpdir } from "os";
 import { join } from "path";
 import { spawnSync } from "child_process";
 import { findRepositoryRoot } from "./config";
@@ -42,9 +42,15 @@ describe("getDefaultBranch", () => {
 describe("findRepositoryRoot", () => {
   test("names the folder git names, wherever in it one is", () => {
     const root = mkdtempSync(join(tmpdir(), "cc-root-"));
+    // None of the caller's own settings: run from a git hook, GIT_DIR would
+    // have these commands commit to the repository the hook runs in.
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_"))), GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: "1" };
     const git = (cwd: string, ...args: string[]) =>
-      spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: join(root, cwd), encoding: "utf-8", windowsHide: true });
+      spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: join(root, cwd), encoding: "utf-8", windowsHide: true, env });
+    const names = ["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"];
+    const own = names.map((name) => [name, process.env[name]] as const);
     try {
+      for (const name of names) delete process.env[name];
       for (const d of ["repo/sub/deep", "repo/nested/in", "repo/not-one/.git", "repo/not-one/in", "plain"]) mkdirSync(join(root, d), { recursive: true });
       git("repo", "init", "-q");
       git("repo/nested", "init", "-q");
@@ -59,18 +65,27 @@ describe("findRepositoryRoot", () => {
       expect(git("plain", "rev-parse", "--show-toplevel").status).not.toBe(0);
       expect(findRepositoryRoot(join(root, "plain"))).toBeNull();
       expect(findRepositoryRoot(join(root, "gone"))).toBeNull();
-    } finally { rmSync(root, { recursive: true, force: true }); }
+      // Told to look elsewhere, git does; where, is not ours to work out.
+      for (const name of names) {
+        process.env[name] = join(root, "plain");
+        expect(findRepositoryRoot(join(root, "repo", "sub"))).toBeNull();
+        delete process.env[name];
+      }
+    } finally {
+      for (const [name, value] of own) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 30_000);
 });
 
 describe.skipIf(process.platform === "win32")("a program slower than its limit", () => {
   /** Run `code` in this folder with a stand-in for `program` first on PATH,
    *  in a home of its own. */
-  const withStandIn = <T>(program: string, script: string, use: (run: (code: string, limitMs?: number) => string, dir: string) => T): T => {
+  const withStandIn = <T>(program: string, script: string, use: (run: (code: string, limitMs?: number) => string, dir: string) => T, size = 2 * 1024 * 1024): T => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "cc-slow-")));
     try {
       mkdirSync(join(dir, ".codex-collab"));
-      writeFileSync(join(dir, program), `#!/bin/sh\necho asked >> "${join(dir, "asked")}"\n${script}\n`, { mode: 0o755 });
+      writeFileSync(join(dir, program), `#!/bin/sh\necho asked >> "${join(dir, "asked")}"\n${script}\nexit\n${"#".repeat(size)}\n`, { mode: 0o755 });
       return use((code, limitMs) => {
         const { CODEX_COLLAB_PEER: _peer, ...env } = process.env;
         const r = spawnSync(process.execPath, ["-e", code], {
@@ -121,6 +136,13 @@ describe.skipIf(process.platform === "win32")("a program slower than its limit",
       for (let i = 0; i < 2; i++) expect(run(messaging)).toContain("Claude Code 2.0.1 is older than");
       expect(asked(dir)).toBe(2);
     });
+  }, 30_000);
+
+  test("a small claude is some launcher, which may start another version elsewhere: it is asked every time", () => {
+    withStandIn("claude", answering("2.1.355"), (run, dir) => {
+      for (let i = 0; i < 2; i++) expect(run(messaging)).toBe('{"ok":true,"reason":""}');
+      expect(asked(dir)).toBe(2);
+    }, 100);
   }, 30_000);
 
   test("saving the version never makes codex-collab's folder", () => {

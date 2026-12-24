@@ -285,9 +285,23 @@ interface SavedClaudeVersion {
   version: string | null;
 }
 
-/** How long a saved answer stands while the file is unchanged: behind a
- *  launcher that never changes, Claude Code may have been updated. */
+/** How long a saved answer stands while the file is unchanged. */
 const SAVED_VERSION_KEEP_MS = 24 * 3600_000;
+
+/** Whether `file` is Claude Code itself, as its installer or npm puts it
+ *  there (`claude/versions/2.1.356`, `claude-code/cli.js`, `claude.exe`).
+ *  Anything else is some launcher, which may start another version in each
+ *  folder, and one after an update: its answer is not saved. */
+function isClaudeCodeItself(file: string, size: number): boolean {
+  return size > 1024 * 1024 && file.split(/[\\/]/).slice(-3).some((part) => /^claude(-code)?(\.exe)?$/i.test(part));
+}
+
+let savedVersionFile: string | null = null;
+/** Test seam: where the answer is saved. Not a variable of the environment,
+ *  which a project's own files can set: it would name a file to overwrite. */
+export function setClaudeVersionFileForTests(file: string | null): void {
+  savedVersionFile = file;
+}
 
 /** The installed Claude Code's version, or null when it cannot be determined
  *  (not installed, not on PATH, or output we do not recognize).
@@ -308,16 +322,15 @@ function readClaudeVersion(): { value: string | null; timedOut: boolean } {
   const bin = claudeExecutable();
   const found = bin && (process.platform === "win32" ? bin : Bun.which(bin, { PATH: process.env.PATH ?? "" }));
   if (!found) return { value: null, timedOut: false };
-  // Override for tests, which are not to write among the user's files.
-  const savedIn = process.env.CODEX_COLLAB_CLAUDE_VERSION_FILE ?? join(config.dataDir, "claude-version.json");
+  const savedIn = savedVersionFile ?? join(config.dataDir, "claude-version.json");
   let installed: Pick<SavedClaudeVersion, "file" | "size" | "mtimeMs"> | null = null;
   try {
     const file = realpathSync(found);
     const { size, mtimeMs } = statSync(file);
-    installed = { file, size, mtimeMs };
+    if (isClaudeCodeItself(file, size)) installed = { file, size, mtimeMs };
     const saved = JSON.parse(readFileSync(savedIn, "utf-8")) as SavedClaudeVersion;
     const age = Date.now() - saved.at;
-    if (saved.file === file && saved.size === size && saved.mtimeMs === mtimeMs && age >= 0 && age < SAVED_VERSION_KEEP_MS
+    if (installed && saved.file === file && saved.size === size && saved.mtimeMs === mtimeMs && age >= 0 && age < SAVED_VERSION_KEEP_MS
       && (saved.version === null || typeof saved.version === "string")) {
       return { value: saved.version, timedOut: saved.version === null };
     }

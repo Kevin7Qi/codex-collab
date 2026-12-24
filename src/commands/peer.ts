@@ -138,7 +138,7 @@ export async function handlePeer(args: string[]): Promise<void> {
   }
 
   const capability = peerCapability();
-  console.log(`Peer capability: ${capability.ok ? "available" : `unavailable — ${capability.reason}`}`);
+  console.log(`Peer capability: ${capability.ok ? `available${capability.reason && ` (${capability.reason})`}` : `unavailable — ${capability.reason}`}`);
   if (!capability.ok) {
     // Off by mode, yet a broker that started under the old answer may still
     // be serving a peer. Say so — `health` says "off", ListAgents disagrees.

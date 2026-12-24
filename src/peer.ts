@@ -616,7 +616,7 @@ export function messagingSupported(): { ok: boolean; reason: string } {
     // Slow is no sign of being old. Taken for unsupported, one slow start
     // would leave messaging off for as long as the broker runs.
     return claudeVersionTimedOut()
-      ? { ok: true, reason: `supported, it is assumed: Claude Code did not answer 'claude --version' in time` }
+      ? { ok: true, reason: "assumed: Claude Code did not answer 'claude --version' in time" }
       : { ok: false, reason: "Claude Code not found on PATH" };
   }
   if (compareVersions(version, floor) < 0) {
@@ -705,7 +705,8 @@ export function peerCapability(probes: ProcProbes = {}): { ok: boolean; reason: 
   if (live > 0 && reachable === 0) {
     return { ok: false, reason: "this Claude Code binds no messaging sockets (needs a newer version)" };
   }
-  return { ok: true, reason: "" };
+  // Assumed, until a live session shows that it does.
+  return { ok: true, reason: claudeVersionTimedOut() && reachable === 0 ? messagingSupported().reason : "" };
 }
 
 export function createPeer(host: PeerHost): Peer {

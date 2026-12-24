@@ -197,11 +197,19 @@ const workspaceDirCache = new Map<string, string>();
 
 /** The root of the repository `cwd` is in, as git would name it, without
  *  asking git: the nearest folder up that holds a `.git` (a file in a
- *  worktree or submodule). Null outside a repository. git alone knows of the
- *  settings that move a work tree elsewhere, so it is asked first. */
+ *  worktree or submodule), on the same filesystem. Null outside a repository,
+ *  and where the environment tells git to look elsewhere. Of a repository
+ *  whose own settings do, only git knows, so it is asked first. */
 export function findRepositoryRoot(cwd: string): string | null {
+  if (["GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES"].some((name) => process.env[name])) return null;
   let dir: string;
-  try { dir = realpathSync.native(cwd); } catch { return null; }
+  let device: number;
+  try {
+    dir = realpathSync.native(cwd);
+    device = statSync(dir).dev;
+  } catch {
+    return null;
+  }
   for (;;) {
     try {
       const git = join(dir, ".git");
@@ -211,6 +219,7 @@ export function findRepositoryRoot(cwd: string): string | null {
     } catch { /* none here */ }
     const parent = dirname(dir);
     if (parent === dir) return null;
+    try { if (statSync(parent).dev !== device) return null; } catch { return null; }
     dir = parent;
   }
 }
