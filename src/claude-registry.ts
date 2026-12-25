@@ -59,7 +59,7 @@ export function procStartOf(pid: number): string {
  *  parent up for seconds there, and the parent serves others meanwhile. */
 export function spawnRegistryHolder() {
   const command = process.platform === "win32"
-    ? [windowsCommandShell(), "/d", "/c", "set /p line="]
+    ? [windowsCommandShell(), "/d", "/e:on", "/c", "set /p line="]
     : ["sh", "-c", "read _ || true"];
   return spawn(command[0], command.slice(1), { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
 }

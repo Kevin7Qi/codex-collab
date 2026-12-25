@@ -50,6 +50,7 @@ import {
 } from "./claude-channel";
 import { spawnRegistryHolder } from "./claude-registry";
 import { localAddress } from "./local-ipc";
+import { acquireLockAsync } from "./lock";
 
 const ROOT = mkdtempSync(join(tmpdir(), "codex-collab-channel-"));
 const THREAD = "01a0985a-445b-7ee2-85b5-52e2b36a6ba4";
@@ -362,28 +363,65 @@ describe("reaching the host", () => {
     }
   }, 60_000);
 
-  test("a host that says nothing in its time is replaced at once, and not asked again", async () => {
-    const state = freshState();
-    const mute = hostAddress();
-    const path = localAddress(ROOT, "replacement");
-    let requests = 0;
-    const silent = createServer((sock) => { sock.on("error", () => {}); sock.once("data", () => { requests++; }); }).listen(mute);
-    await once(silent, "listening");
+  /** A host that takes requests, and answers once `awake` says so. */
+  async function sleepyHost(state: string) {
+    const host = { awake: false, requests: 0, server: null as unknown as Server };
+    const path = hostAddress();
+    host.server = createServer((sock) => {
+      sock.on("error", () => { /* the asker went */ });
+      sock.once("data", () => {
+        host.requests++;
+        if (host.awake) sock.end(JSON.stringify({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/old.sock" }) + "\n");
+      });
+    }).listen(path);
+    await once(host.server, "listening");
     mkdirSync(join(state, "channels"), { recursive: true });
-    const at = (control: string, startedAt: Date) =>
-      writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control, startedAt: startedAt.toISOString() }));
-    at(mute, new Date(Date.now() - 600_000));
+    writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control: path, startedAt: new Date(Date.now() - 600_000).toISOString() }));
+    return host;
+  }
+
+  test("a host that says nothing in its time is looked at once more, briefly, and replaced", async () => {
+    const state = freshState();
+    const old = await sleepyHost(state);
+    const path = hostAddress();
     let server: Server | null = null;
     try {
-      const got = await openChannel(state, ROOT, THREAD, contact(), {
-        answerMs: 300,
-        start: () => { server = standIn(path, () => ({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/thread.sock" })); at(path, new Date()); },
-      });
-      expect(got.name).toBe("codex(b36a6ba4-x)");
-      expect(requests).toBe(1);
+      const got = await openChannel(state, ROOT, THREAD, contact(), { answerMs: 300, start: () => { server = answering(path); ready(state, path); } });
+      expect(got.socketPath).toBe("/thread.sock");
+      expect(old.requests).toBe(2);
     } finally {
-      silent.close();
+      old.server.close();
       (server as Server | null)?.close();
+    }
+  });
+
+  test("a host that comes to while another task has the lock is kept", async () => {
+    const state = freshState();
+    const host = await sleepyHost(state);
+    const release = await acquireLockAsync(join(state, "channels", "host.lock"));
+    let started = 0;
+    try {
+      const opened = openChannel(state, ROOT, THREAD, contact(), { answerMs: 300, start: () => { started++; } });
+      await Bun.sleep(600);
+      host.awake = true;
+      release();
+      expect((await opened).socketPath).toBe("/old.sock");
+      expect(started).toBe(0);
+    } finally {
+      host.server.close();
+    }
+  });
+
+  test("openChannel gives up in the time it has, whatever it is waiting for", async () => {
+    // No host comes up; and another task never lets go of the lock.
+    for (const locked of [false, true]) {
+      const state = freshState();
+      mkdirSync(join(state, "channels"), { recursive: true });
+      const release = locked ? await acquireLockAsync(join(state, "channels", "host.lock")) : null;
+      const from = Date.now();
+      await expect(openChannel(state, ROOT, THREAD, contact(), { timeoutMs: 500, start: () => {} })).rejects.toThrow();
+      expect(Date.now() - from).toBeLessThan(5000);
+      release?.();
     }
   });
 
