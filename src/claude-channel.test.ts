@@ -6,6 +6,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -340,6 +341,26 @@ describe("reaching the host", () => {
       server.close();
     }
   });
+
+  test("a host that is slow to answer is waited for, not replaced", async () => {
+    const state = freshState();
+    const path = hostAddress();
+    // Six seconds to each request: longer than a host was once given.
+    const slow = createServer((sock) => {
+      sock.on("error", () => { /* the asker went */ });
+      sock.once("data", () => setTimeout(() => sock.end(JSON.stringify({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/thread.sock" }) + "\n"), 6000));
+    }).listen(path);
+    await once(slow, "listening");
+    mkdirSync(join(state, "channels"), { recursive: true });
+    writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control: path, startedAt: new Date().toISOString() }));
+    let started = 0;
+    try {
+      expect((await openChannel(state, ROOT, THREAD, contact(), { start: () => { started++; } })).name).toBe("codex(b36a6ba4-x)");
+      expect(started).toBe(0);
+    } finally {
+      slow.close();
+    }
+  }, 60_000);
 
   test("openChannel starts a host when none answers, and asks it for the address", async () => {
     const state = freshState();

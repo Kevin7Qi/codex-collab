@@ -17,9 +17,10 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, win32 } from "node:path";
+import { dirname, join } from "node:path";
 import { config } from "./config";
 import { isThreadId } from "./claude-channel";
+import { windowsCommandShell } from "./windows-launcher";
 
 /** The events our hooks answer (commands/hook.ts says how each hands a
  *  message over). */
@@ -91,7 +92,7 @@ export function hookCommand(bun: string = process.execPath, cli: string = stable
     if (/["%!\r\n]/.test(bun) || /["%!\r\n]/.test(cli)) {
       throw new Error("Codex hook paths cannot contain cmd.exe expansion characters (quotes, %, or !)");
     }
-    const cmd = win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+    const cmd = windowsCommandShell();
     if (!/^[a-z]:\\[\w.\\-]+$/i.test(cmd)) throw new Error("Cannot safely invoke cmd.exe from the Windows system directory");
     // PowerShell passes everything after --% to cmd literally. In cmd, the
     // outer shell runs Bun after the silenced echo instead.

@@ -16,7 +16,7 @@ import { config, mailboxRoot, workspaceHash } from "./config";
 import { isCollabPipe } from "./local-ipc";
 import { replaceFileSync } from "./atomic-replace";
 import { answerTimeout, inspectWindowsProcess, ranOutOfTime, type WindowsProcessInfo } from "./process";
-import { findWindowsLauncher } from "./windows-launcher";
+import { findWindowsLauncher, windowsCommandShell } from "./windows-launcher";
 import type { LockHolder } from "./lock";
 
 export function sessionsDir(): string {
@@ -54,10 +54,12 @@ export function procStartOf(pid: number): string {
 }
 
 /** One registry entry per PID. The child exits when its owner's stdin pipe
- *  closes, even if the owner was terminated without cleanup. */
+ *  closes, even if the owner was terminated without cleanup. It is a shell
+ *  waiting for a line, on Windows too: a Bun started by Bun can hold its
+ *  parent up for seconds there, and the parent serves others meanwhile. */
 export function spawnRegistryHolder() {
   const command = process.platform === "win32"
-    ? [process.execPath, "-e", "process.stdin.resume()"]
+    ? [windowsCommandShell(), "/d", "/c", "set /p line="]
     : ["sh", "-c", "read _ || true"];
   return spawn(command[0], command.slice(1), { stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
 }

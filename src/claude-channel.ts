@@ -636,6 +636,13 @@ export class ChannelRefused extends Error {}
  *  is a test seam.) */
 const HOST_START_TIMEOUT_MS = Number(process.env.CODEX_COLLAB_CHANNEL_START_MS) || 15_000;
 
+/** How long a running host may take to answer before it is asked once more,
+ *  and replaced if it still says nothing. A host held up by a slow machine
+ *  answers late, and a replacement would start on the same machine, from
+ *  nothing: that took one `send` past the time it has to deliver. Both waits
+ *  and a replacement fit in that time (RECEIVER_HANDSHAKE_TIMEOUT_MS). */
+const HOST_ANSWER_TIMEOUT_MS = 12_000;
+
 /** Open the thread's address, starting the workspace's host if none is
  *  running, and add `contact` to the sessions it talks to. Resolves with the
  *  address once Claude can send to it. `start` launches a host (detached);
@@ -648,12 +655,12 @@ export async function openChannel(
   opts: { start?: (cwd: string, stateDir: string) => void } = {},
 ): Promise<{ name: string; socketPath: string }> {
   if (!isThreadId(threadId)) throw new ChannelRefused(`Not a Codex thread id: ${threadId}`);
-  const ask = async (): Promise<{ name: string; socketPath: string } | null> => {
+  const ask = async (timeoutMs?: number): Promise<{ name: string; socketPath: string } | null> => {
     const state = readHostState(stateDir);
     if (!state) return null;
     let answer: Record<string, unknown>;
     try {
-      answer = await askHost(state.control, { op: "open", threadId, contact });
+      answer = await askHost(state.control, { op: "open", threadId, contact }, timeoutMs);
     } catch {
       return null;
     }
@@ -662,7 +669,7 @@ export async function openChannel(
     }
     throw new ChannelRefused(typeof answer.error === "string" ? answer.error : "the channel host refused to open the address");
   };
-  const first = await ask();
+  const first = await ask(HOST_ANSWER_TIMEOUT_MS);
   if (first) return first;
 
   // One starter at a time: two tasks of one workspace starting a host each
