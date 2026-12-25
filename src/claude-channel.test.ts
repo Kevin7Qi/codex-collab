@@ -362,6 +362,31 @@ describe("reaching the host", () => {
     }
   }, 60_000);
 
+  test("a host that says nothing in its time is replaced at once, and not asked again", async () => {
+    const state = freshState();
+    const mute = hostAddress();
+    const path = localAddress(ROOT, "replacement");
+    let requests = 0;
+    const silent = createServer((sock) => { sock.on("error", () => {}); sock.once("data", () => { requests++; }); }).listen(mute);
+    await once(silent, "listening");
+    mkdirSync(join(state, "channels"), { recursive: true });
+    const at = (control: string, startedAt: Date) =>
+      writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control, startedAt: startedAt.toISOString() }));
+    at(mute, new Date(Date.now() - 600_000));
+    let server: Server | null = null;
+    try {
+      const got = await openChannel(state, ROOT, THREAD, contact(), {
+        answerMs: 300,
+        start: () => { server = standIn(path, () => ({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/thread.sock" })); at(path, new Date()); },
+      });
+      expect(got.name).toBe("codex(b36a6ba4-x)");
+      expect(requests).toBe(1);
+    } finally {
+      silent.close();
+      (server as Server | null)?.close();
+    }
+  });
+
   test("openChannel starts a host when none answers, and asks it for the address", async () => {
     const state = freshState();
     const path = hostAddress();

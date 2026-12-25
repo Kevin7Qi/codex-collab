@@ -636,23 +636,25 @@ export class ChannelRefused extends Error {}
  *  is a test seam.) */
 const HOST_START_TIMEOUT_MS = Number(process.env.CODEX_COLLAB_CHANNEL_START_MS) || 15_000;
 
-/** How long a running host may take to answer before it is asked once more,
- *  and replaced if it still says nothing. A host held up by a slow machine
- *  answers late, and a replacement would start on the same machine, from
- *  nothing: that took one `send` past the time it has to deliver. Both waits
- *  and a replacement fit in that time (RECEIVER_HANDSHAKE_TIMEOUT_MS). */
+/** How long a running host may take to answer before it is replaced. One held
+ *  up by a slow machine answers late, and its replacement would start on the
+ *  same machine, from nothing. This, stopping it (HOST_STOP_GRACE_MS) and
+ *  HOST_START_TIMEOUT_MS add up to less than the time a message has to be
+ *  delivered in (RECEIVER_HANDSHAKE_TIMEOUT_MS, 30 s). */
 const HOST_ANSWER_TIMEOUT_MS = 12_000;
+/** How long a host that did not answer gets to end by itself. */
+const HOST_STOP_GRACE_MS = 1000;
 
 /** Open the thread's address, starting the workspace's host if none is
  *  running, and add `contact` to the sessions it talks to. Resolves with the
  *  address once Claude can send to it. `start` launches a host (detached);
- *  the default runs this CLI's `channel-host`. */
+ *  the default runs this CLI's `channel-host`. `answerMs` is a test seam. */
 export async function openChannel(
   stateDir: string,
   cwd: string,
   threadId: string,
   contact: Contact,
-  opts: { start?: (cwd: string, stateDir: string) => void } = {},
+  opts: { start?: (cwd: string, stateDir: string) => void; answerMs?: number } = {},
 ): Promise<{ name: string; socketPath: string }> {
   if (!isThreadId(threadId)) throw new ChannelRefused(`Not a Codex thread id: ${threadId}`);
   const ask = async (timeoutMs?: number): Promise<{ name: string; socketPath: string } | null> => {
@@ -669,8 +671,17 @@ export async function openChannel(
     }
     throw new ChannelRefused(typeof answer.error === "string" ? answer.error : "the channel host refused to open the address");
   };
-  const first = await ask(HOST_ANSWER_TIMEOUT_MS);
+  const answerMs = opts.answerMs ?? HOST_ANSWER_TIMEOUT_MS;
+  const asked = readHostState(stateDir);
+  const askedAt = Date.now();
+  const first = await ask(answerMs);
   if (first) return first;
+  // It had its time. Only another host, started meanwhile, is asked below.
+  const silent = Date.now() - askedAt >= answerMs ? asked : null;
+  const stillSilent = () => {
+    const now = silent && readHostState(stateDir);
+    return !!now && now.pid === silent!.pid && now.startedAt === silent!.startedAt;
+  };
 
   // One starter at a time: two tasks of one workspace starting a host each
   // would have two processes claim the same names.
@@ -683,12 +694,12 @@ export async function openChannel(
   const letGo = () => { if (held) { held = false; release(); } };
   process.once("exit", letGo);
   try {
-    const again = await ask();
+    const again = stillSilent() ? null : await ask();
     if (again) return again;
     // A host still getting ready, which a task that went before it was
     // started: waited for as long as its starter would have.
     const starting = readHostClaim(stateDir);
-    if (starting && hostIdentity(starting) === "live") {
+    if (starting && !stillSilent() && hostIdentity(starting) === "live") {
       const deadline = Date.parse(starting.startedAt) + HOST_START_TIMEOUT_MS;
       while (Date.now() < deadline) {
         await Bun.sleep(50);
@@ -707,7 +718,7 @@ export async function openChannel(
       if (identity() === "unverifiable") throw new Error(`the channel host (pid ${stale!.pid}) does not answer, and cannot be checked from here`);
       if (identity() === "live") {
         try { process.kill(stale!.pid, "SIGTERM"); } catch { /* gone */ }
-        const until = Date.now() + 3000;
+        const until = Date.now() + HOST_STOP_GRACE_MS;
         while (Date.now() < until && identity() === "live") await Bun.sleep(50);
         if (identity() === "live") { try { process.kill(stale!.pid, "SIGKILL"); } catch { /* gone */ } }
       }
