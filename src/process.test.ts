@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { terminateProcessTree, isProcessAlive, isAlive, inspectWindowsProcess, inspectWindowsProcessWith, waitForProcessTreeExit, type WindowsProcessApi } from "./process";
 import { spawn } from "child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "fs";
@@ -6,23 +6,25 @@ import { join, relative } from "path";
 import { tmpdir } from "os";
 import ts from "typescript";
 
+const onWindows = process.platform === "win32";
+/** A program that runs for a minute. Windows has no `sleep` of its own. */
+const [LONG, ...LONG_ARGS] = onWindows ? ["ping", "-n", "60", "127.0.0.1"] : ["sleep", "60"];
+// Ending a process tree there is a program of its own (`taskkill`), which
+// alone took five seconds on one Windows 10 machine.
+setDefaultTimeout(onWindows ? 30_000 : 5000);
+
 // ─── terminateProcessTree ──────────────────────────────────────────────────
 
 describe("terminateProcessTree", () => {
   test("kills a spawned process", async () => {
-    const child = spawn("sleep", ["60"], { stdio: "ignore", windowsHide: true });
+    const child = spawn(LONG, LONG_ARGS, { stdio: "ignore", windowsHide: true });
     const pid = child.pid!;
     expect(pid).toBeGreaterThan(0);
 
     terminateProcessTree(pid);
 
-    // Wait for exit
-    await new Promise<void>((resolve) => {
-      child.on("exit", () => resolve());
-      setTimeout(resolve, 2000);
-    });
-
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(await waitForProcessTreeExit(pid, 5000)).toBe(true);
+    expect(isProcessAlive(pid)).toBe(false);
   });
 
   test("does not throw for non-existent PID", () => {
@@ -65,7 +67,7 @@ describe("waitForProcessTreeExit", () => {
   });
 
   test("returns false when the tree outlives the deadline", async () => {
-    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true, windowsHide: true });
+    const child = spawn(LONG, LONG_ARGS, { stdio: "ignore", detached: true, windowsHide: true });
     const pid = child.pid!;
     try {
       expect(await waitForProcessTreeExit(pid, 200)).toBe(false);
@@ -78,7 +80,7 @@ describe("waitForProcessTreeExit", () => {
     // The point of the helper: terminateProcessTree only SENDS signals, so a
     // caller that respawns on the next line races the dying process. Awaiting
     // this makes "terminated" mean "exited".
-    const child = spawn("sleep", ["60"], { stdio: "ignore", detached: true, windowsHide: true });
+    const child = spawn(LONG, LONG_ARGS, { stdio: "ignore", detached: true, windowsHide: true });
     const pid = child.pid!;
     child.unref();
 
@@ -95,7 +97,7 @@ describe("waitForProcessTreeExit", () => {
     const pidFile = join(tmpdir(), `child-pid-${process.pid}-${Date.now()}`);
     const parent = spawn(
       "bun",
-      ["-e", `const c = Bun.spawn(["sleep", "60"], { windowsHide: true }); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);`],
+      ["-e", `const c = Bun.spawn(${JSON.stringify([LONG, ...LONG_ARGS])}, { windowsHide: true }); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(c.pid)); setInterval(() => {}, 1000);`],
       { stdio: "ignore", detached: process.platform !== "win32", windowsHide: true },
     );
     const parentPid = parent.pid!;
@@ -126,7 +128,7 @@ describe("waitForProcessTreeExit", () => {
     // Windows has no process groups, so waitForProcessTreeExit degrades to a
     // one-PID check there. Pin that it still answers correctly — the Unix
     // group probe must not be the only path that works.
-    const child = spawn("sleep", ["60"], { stdio: "ignore", windowsHide: true });
+    const child = spawn(LONG, LONG_ARGS, { stdio: "ignore", windowsHide: true });
     const pid = child.pid!;
     terminateProcessTree(pid);
     expect(await waitForProcessTreeExit(pid, 5000)).toBe(true);

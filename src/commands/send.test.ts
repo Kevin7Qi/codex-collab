@@ -85,6 +85,12 @@ const fixturePath = (bin: string) => [bin, process.env.PATH ?? ""].join(delimite
  *  starts a dozen took half a minute. */
 const PATIENCE = onWindows ? 4 : 1;
 setDefaultTimeout(30_000 * PATIENCE);
+/** For a case that runs two dozen commands one after the other. */
+const LONG_CASE = 90_000 * PATIENCE;
+
+/** When something in a transcript happened: after the delivery, however slowly
+ *  this machine gets there. Before it, it would be some earlier turn's. */
+const afterDelivery = (ms = 0) => new Date(Date.now() + 3600_000 + ms).toISOString();
 
 interface FakeSession {
   name: string;
@@ -2023,7 +2029,7 @@ describe("send", () => {
       removeConfig();
       killFakeSleepers(binDir);
     }
-  });
+  }, LONG_CASE);
 
   test("a label that would give the default session's name, in a workspace whose own name is cut to fit, is refused", async () => {
     // Twenty-five characters: the default name takes it whole, and with the
@@ -2165,7 +2171,7 @@ describe("send", () => {
       removeConfig();
       killFakeSleepers(binDir);
     }
-  });
+  }, LONG_CASE);
 
   test("a started session that stops at a prompt is noticed, stopped and left resumable — not waited on until the timeout", async () => {
     await settleSpawnState();
@@ -2175,8 +2181,8 @@ describe("send", () => {
     writeFakeClaude(binDir, fake.socketPath);
     writeConfig({ linger: 60 });
     try {
-      const started = Date.now();
-      const live = runCliLive(["send", "edit the file", "--model", "haiku", "--timeout", "60"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
+      // Waited on until the timeout, it would outlast this case.
+      const live = runCliLive(["send", "edit the file", "--model", "haiku", "--timeout", "900"], { PATH: fixturePath(binDir), CODEX_COLLAB_BLOCKED_POLL_MS: "50" });
       await waitFor(() => fake.received.length === 1, 15_000);
       // What Claude Code reports for a session asking a question nobody is
       // attached to answer — as it does where auto mode is unavailable.
@@ -2185,7 +2191,6 @@ describe("send", () => {
       }
       const r = await live.done;
       expect(r.code).toBe(5);
-      expect(Date.now() - started).toBeLessThan(30_000);
       expect(r.stdout).toMatch(/task: [0-9a-f]{8}  status: blocked/);
       expect(r.stdout).toContain(`${fake.name} stopped at a prompt with nobody attached; it ran on haiku, high effort`);
       expect(r.stdout).toContain("session: stopped by codex-collab, conversation kept");
@@ -2768,10 +2773,8 @@ describe("send", () => {
     const projects = join(TEST_HOME, "projects-stalled");
     const sid = "00000000-0000-4000-8000-0000000000aa";
     mkdirSync(join(projects, "-ws"), { recursive: true });
-    // Stamped well after the delivery, however slowly this machine gets there:
-    // an error stamped before it would be some earlier turn's.
     writeFileSync(join(projects, "-ws", `${sid}.jsonl`), JSON.stringify({
-      type: "assistant", timestamp: new Date(Date.now() + 10_000).toISOString(),
+      type: "assistant", timestamp: afterDelivery(),
       isApiErrorMessage: true, apiErrorStatus: 529, error: "server_error",
     }) + "\n");
     const fake = startFake("dying-claude", { reply: null });
@@ -2817,9 +2820,8 @@ describe("send", () => {
     writeFakeClaude(binDir, fake.socketPath, sid);
     writeConfig({ linger: 600 });
     try {
-      // Stamped well after the delivery, however slowly this machine gets there.
       writeFileSync(join(projects, "-ws", `${sid}.jsonl`), JSON.stringify({
-        type: "assistant", timestamp: new Date(Date.now() + 10_000).toISOString(),
+        type: "assistant", timestamp: afterDelivery(),
         isApiErrorMessage: true, apiErrorStatus: 529, error: "server_error",
       }) + "\n");
       const r = await runCli(["send", "the whole job", "--timeout", "25"], { PATH: fixturePath(binDir), CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "40" });
@@ -2841,12 +2843,11 @@ describe("send", () => {
     mkdirSync(join(projects, "-ws"), { recursive: true });
     // Hit an error, then went on working: the turn did not end there, so it
     // says nothing about this task, which is still waiting on a reply.
-    // Both after the message is delivered — well after, however slowly this
-    // machine gets there — so neither is filtered out by time: what settles
-    // it is that the error is not the last thing said.
+    // Both after the message is delivered, so neither is filtered out by time:
+    // what settles it is that the error is not the last thing said.
     writeFileSync(join(projects, "-ws", `${sid}.jsonl`), [
-      JSON.stringify({ type: "assistant", timestamp: new Date(Date.now() + 10_000).toISOString(), isApiErrorMessage: true, apiErrorStatus: 529, error: "server_error" }),
-      JSON.stringify({ type: "assistant", timestamp: new Date(Date.now() + 11_000).toISOString() }),
+      JSON.stringify({ type: "assistant", timestamp: afterDelivery(), isApiErrorMessage: true, apiErrorStatus: 529, error: "server_error" }),
+      JSON.stringify({ type: "assistant", timestamp: afterDelivery(1000) }),
       "",
     ].join("\n"));
     const fake = startFake("working-claude", { reply: null });
@@ -2875,8 +2876,8 @@ describe("send", () => {
       // the session hit it and carried on. This is the case that must not be
       // called dead — the branch that would end a started session's task.
       writeFileSync(join(projects, "-ws", `${sid}.jsonl`), [
-        JSON.stringify({ type: "assistant", timestamp: new Date(Date.now() + 10_000).toISOString(), isApiErrorMessage: true, apiErrorStatus: 500, error: "server_error" }),
-        JSON.stringify({ type: "assistant", timestamp: new Date(Date.now() + 10_100).toISOString() }),
+        JSON.stringify({ type: "assistant", timestamp: afterDelivery(), isApiErrorMessage: true, apiErrorStatus: 500, error: "server_error" }),
+        JSON.stringify({ type: "assistant", timestamp: afterDelivery(100) }),
         "",
       ].join("\n"));
       const env = { PATH: fixturePath(binDir), CODEX_COLLAB_PROJECTS_DIR: projects, CODEX_COLLAB_STALL_POLL_MS: "20" };

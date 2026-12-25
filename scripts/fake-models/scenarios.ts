@@ -37,7 +37,11 @@ const modelLog = join(home, "model.jsonl");
 const jobs = new Set<string>();
 let claudeUsed = false;
 
-async function command(argv: string[], env: Record<string, string> = {}, input?: string, timeout = 40_000) {
+/** Ends a command that hangs. It says nothing of how fast one should be: on
+ *  Windows 10 a `send` that starts a session has taken longer than 40 s. */
+const COMMAND_TIMEOUT = process.platform === "win32" ? 120_000 : 40_000;
+
+async function command(argv: string[], env: Record<string, string> = {}, input?: string, timeout = COMMAND_TIMEOUT) {
   const proc = Bun.spawn(argv, {
     cwd, env: { ...process.env, ...env }, stdin: input === undefined ? "ignore" : new Blob([input]),
     stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL", windowsHide: true,
