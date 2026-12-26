@@ -89,6 +89,11 @@ async function waitUntil(gone: () => boolean | Promise<boolean>, ms: number): Pr
   }
 }
 
+/** How long a process may take to stop before uninstalling is called off. It
+ *  is for one that never does: on one Windows machine a broker took up to
+ *  eight seconds as a rule, and once more than ten. */
+const STOP_TIMEOUT_MS = 30_000;
+
 /** Whether a process is still the one a record names: the same process by
  *  its identity, running codex-collab's `sub` as far as its command line can
  *  be read. A record without a start time names only a pid, which the system
@@ -109,7 +114,7 @@ function stopProcess(identity: Record<string, unknown>, sub: string, what: strin
     if (now === "dead") return null;
     if (now !== "live") return `${what} can no longer be checked from here`;
     try { process.kill(identity.pid as number, "SIGTERM"); } catch { /* gone meanwhile */ }
-    return (await waitUntil(() => stillOurs(identity, sub) === "dead", 10_000)) ? null : `${what} is still running`;
+    return (await waitUntil(() => stillOurs(identity, sub) === "dead", STOP_TIMEOUT_MS)) ? null : `${what} is still running`;
   };
 }
 
@@ -190,7 +195,7 @@ async function surveyWorkspace(stateDir: string, plan: Plan): Promise<void> {
       const still = () => (commandLineOf(pid) ?? "").includes("reap-claude");
       if (!still()) return null;
       try { process.kill(pid, "SIGTERM"); } catch { /* gone meanwhile */ }
-      return (await waitUntil(() => !still(), 10_000)) ? null : `the reaper of session ${id} is still running`;
+      return (await waitUntil(() => !still(), STOP_TIMEOUT_MS)) ? null : `the reaper of session ${id} is still running`;
     },
   }));
   // Only an idle session is stopped. One at a prompt has a turn it has not
@@ -254,7 +259,7 @@ async function surveyWorkspace(stateDir: string, plan: Plan): Promise<void> {
         // too, which writes its state as it goes.
         const pid = broker?.pid ?? null;
         const gone = async () => !(await isBrokerAlive(endpoint)) && (pid === null || !isAlive(pid));
-        return (await waitUntil(gone, 10_000)) ? null : `the broker for workspace ${ws} is still running`;
+        return (await waitUntil(gone, STOP_TIMEOUT_MS)) ? null : `the broker for workspace ${ws} is still running`;
       },
     });
   }

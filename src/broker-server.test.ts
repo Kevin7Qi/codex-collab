@@ -911,6 +911,10 @@ async function waitFor(
   throw new Error("waitFor timed out");
 }
 
+/** How long a broker may take to go. Ending its app-server alone takes seconds
+ *  on a slow Windows machine. */
+const EXIT_MS = process.platform === "win32" ? 30_000 : 5000;
+
 async function exitsWithin(proc: Subprocess, timeoutMs: number): Promise<boolean> {
   return Promise.race([
     proc.exited.then(() => true),
@@ -2659,12 +2663,12 @@ setInterval(() => {}, 1000);
       // Wait for process to exit
       const exitCode = await Promise.race([
         proc.exited,
-        new Promise<number>((r) => setTimeout(() => r(-1), 5000)),
+        new Promise<number>((r) => setTimeout(() => r(-1), EXIT_MS)),
       ]);
       expect(exitCode).toBe(0);
 
       await client.close();
-    }, 15_000);
+    }, 15_000 + EXIT_MS);
   });
 
   describe("broker/shutdown ifIdle", () => {
@@ -2695,11 +2699,11 @@ setInterval(() => {}, 1000);
 
         // Unconditional shutdown is unchanged.
         expect(await client.request("broker/shutdown")).toEqual({});
-        expect(await exitsWithin(proc, 5000)).toBe(true);
+        expect(await exitsWithin(proc, EXIT_MS)).toBe(true);
       } finally {
         await client.close();
       }
-    }, 20_000);
+    }, 15_000 + EXIT_MS);
   });
 
   // ── Idle timeout ──────────────────────────────────────────────────────────
