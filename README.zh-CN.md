@@ -27,7 +27,7 @@ codex-collab 是一个 [Claude Code 技能](https://docs.anthropic.com/en/docs/c
 
 ## 安装
 
-需要 [Bun](https://bun.sh/) >= 1.3.14 和 [Codex CLI](https://github.com/openai/codex)（`npm install -g @openai/codex`）并加入 PATH（Goal 模式、Guardian 与记忆隔离需要 Codex >= 0.142）。已在 Linux（Ubuntu 22.04）、macOS 与 Windows Server 2022 上测试通过。
+需要 [Bun](https://bun.sh/) >= 1.3.14 和 [Codex CLI](https://github.com/openai/codex)（`npm install -g @openai/codex`）并加入 PATH（Goal 模式、Guardian 与记忆隔离需要 Codex >= 0.142）。已在 Linux（Ubuntu 22.04 与 26.04）、macOS 26、Windows 10 与 Windows Server 2025 上测试通过。
 
 ```bash
 git clone https://github.com/Kevin7Qi/codex-collab.git
@@ -114,6 +114,8 @@ codex-collab health
 powershell -ExecutionPolicy Bypass -File install.ps1 -Dev
 ```
 
+运行 `bun run test:fake-models`，可在无需登录的情况下，用真实的 Codex 与 Claude Code CLI 对接脚本化的本地回环模型 API。它使用 PATH 上的 Git、Bun 和这两个 CLI（若其中的 `codex` 由 npm 安装，还需要 Node.js）；加上 `--install` 可下载并缓存固定版本的 CLI（需要 Node.js，首次运行还需能访问 npm registry）。各场景与局限见[测试工具说明](scripts/fake-models/README.md)。
+
 </details>
 
 ### 卸载
@@ -179,6 +181,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `progress <id>` | 查看近期活动（日志尾部） |
 | `peek <id>` | 从 app server 查看最近的会话片段 |
 | `config [key] [value]` | 查看或设置持久化默认值 |
+| `config codex-rule --print` | 打印 Codex exec-policy 规则，但不启用也不安装它 |
 | `models` | 列出可用模型 |
 | `templates` | 列出可用提示词模板 |
 
@@ -192,6 +195,7 @@ Codex 用来联系 Claude 的命令（`peers`、`send`、`task`）见[跨会话�
 | `delete <id> [--purge]` | 归档会话（可用 `codex unarchive` 恢复）并删除本地文件；`--purge` 则在服务端永久删除 |
 | `clean` | 清理过期日志和失效映射 |
 | `skill sync [--yes]` | 当已安装的 SKILL.md 与可执行文件或模板集不一致时重新生成。先打印 diff，确认后才写入 |
+| `skill render --host claude\|codex` | 打印生成的 SKILL.md（`claude`：Claude Code 加载、用于与 Codex 协作的技能；`codex`：Codex 加载、用于与 Claude Code 协作的技能）。供安装脚本使用 |
 | `update` | 检查是否有新版本，确认后下载安装。详见[升级](#升级) |
 | `uninstall [--yes] [--purge]` | 从本机移除 codex-collab，确认后执行；除非你要求一并删除（`--purge`），其记录会保留。详见[卸载](#卸载) |
 | `health` | 检查依赖项、登录状态，显示 broker 当前连接的 app-server，并报告 Codex 端技能安装与执行策略状态 |
@@ -310,7 +314,7 @@ codex-collab peer up      # 启动 broker 并注册 Codex；单独执行 `peer` 
 
 在 Codex 会话中，`codex-collab send <name> "message"` 将消息作为一项任务交给工作区内的某个 Claude Code 会话并等待回复（默认 600 秒）。等待时限只约束命令本身：发出后四小时内到达的回复同样会被保存，可用 `task wait` / `task result` 取回（退出码 0 已回复、3 仍在进行、5 停在确认提示、1 不会再有回复：失败、会话已结束或任务过期）。对于由 `send` 启动的会话，它停在你可通过 Remote Control 应答的提示上等待的时间不计入这四小时；你应答之后，它至少还有 `linger` 秒用于回复。无存活会话时 `send` 自动启动后台会话，空闲 60 分钟后停止。每次 `send` 与 `peers stop` 需经审批，`config codex-rule on`（实验性）可免除。安装脚本安装的 `claude-collab` 技能为 Codex 描述了这些命令。
 
-每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on` 后，若该线程在 Codex 的共享 app-server 上处于空闲，则会为它新开一个轮次送达。
+每个 Codex 线程都从自己唯一的地址 `codex(<thread>-<workspace>)` 发出消息；只要与它交流过的某个 Claude Code 会话仍在运行，且每天至少有消息经过它（`config address-idle`；线程下一次 `send` 会重新打开它），这个地址就一直有效：Claude 在这里回复，之后也可以随时把该线程需要知道的事写到这里。到达的消息都为该线程保存，并出现在 `send` 与 `task` 的输出中；开启 `config codex-hook on` 后，还会在该线程自己的轮次中送达（每次工具调用之后、轮次即将结束时，或随你的下一条消息）；开启 `config codex-wake on`（需要 `codex-hook`）后，若该线程在 Codex 的共享 app-server 上处于空闲，或没有任何 app-server 持有它且 codex-collab 最近一次在其上运行的是任务（审查不算，此时以一次分离运行恢复），则会为它新开一个轮次送达。
 
 | 命令 | 说明 |
 |------|------|
@@ -369,7 +373,7 @@ Codex 可通过 `send --model <model> --effort <level>` 逐条消息指定模型
 
 `codex-hook`（`on` / `off`，默认 `off`）在 Codex 的 `~/.codex/hooks.json`（或 `$CODEX_HOME/hooks.json`）中、你自己的 hooks 之后添加三个 hook；`off` 或 `--unset` 只移除这三个；你的 hooks 保持原有位置，Codex 对它们的信任依赖于此。每次工具调用之后、轮次即将结束时，以及你给线程写消息时，它们把 Claude Code 会话发给该线程、而它尚未看到的消息交给它，每条只交一次；`send`、`task` 或 `messages` 已经打印过的消息视为已看到，开启 hook 时邮箱中已有的消息也是如此。若在轮次结束时交付，该轮次会继续，让 Codex 处理收到的内容。任务未得到回复就结束时，或会话的轮次因错误中止而任务仍未结束时，线程同样会收到通知。这些 hook 运行前，Codex 会先请你确认信任。只要 Codex 在过去一小时内在某个线程中运行过它们，且此后它们在文件中的位置和内容都没有变化，`send` 就会告诉该线程回复会自行送达，Codex 无需再去查看；`health` 会显示 Codex 上次运行它们的时间。一条 hook 容纳不下的长消息会被截断，并附上 `codex-collab messages <id>` 以打印全文。
 
-`codex-wake`（`on` / `off`，默认 `off`）：当某个 Claude Code 会话在 Codex 线程空闲时给它发来消息，codex-collab 会以该消息在线程上新开一个轮次，沿用线程自己的设置。它需要 `codex-hook`，适用于在 Codex 共享 app-server 上处于空闲的线程（通过 SSH 使用的 Codex 应用，或接入 `codex app-server daemon` 的终端 `codex`），以及 codex-collab 自己运行过的线程（以一次分离运行恢复）。在使用本地文件的 Codex 应用中打开的线程无法从外部触达，会在其下一个轮次收到消息。
+`codex-wake`（`on` / `off`，默认 `off`）：当某个 Claude Code 会话在 Codex 线程空闲时给它发来消息，codex-collab 会以该消息在线程上新开一个轮次，沿用线程自己的设置。它需要 `codex-hook`，适用于在 Codex 共享 app-server 上处于空闲的线程（通过 SSH 使用的 Codex 应用，或接入 `codex app-server daemon` 的终端 `codex`），以及没有任何 app-server 持有、且 codex-collab 最近一次在其上运行的是任务（审查不算）的线程（以一次分离运行恢复）。在使用本地文件的 Codex 应用中打开的线程无法从外部触达，会在其下一个轮次收到消息。
 
 `address-idle`（秒数或 `off`；默认 86400，即一天）：Codex 线程的地址在无任何消息经过时——没有发给它的消息、线程没有 `send`、也没有任务在等待回复——保持打开的时长。到时它会像与之交流过的 Claude Code 会话都已结束时那样关闭；线程下一次 `send` 会在同一个 socket 上重新打开它。`off` 表示只要这样的会话仍在运行就一直保持。
 

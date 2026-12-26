@@ -27,7 +27,7 @@ codex-collab is a [Claude Code skill](https://docs.anthropic.com/en/docs/claude-
 
 ## Installation
 
-Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux (Ubuntu 22.04), macOS, and Windows Server 2022.
+Requires [Bun](https://bun.sh/) >= 1.3.14 and [Codex CLI](https://github.com/openai/codex) (`npm install -g @openai/codex`) on your PATH (goals, Guardian, and memory isolation require Codex >= 0.142). Tested on Linux (Ubuntu 22.04 and 26.04), macOS 26, Windows 10, and Windows Server 2025.
 
 ```bash
 git clone https://github.com/Kevin7Qi/codex-collab.git
@@ -114,7 +114,7 @@ Use `--dev` to symlink source files for live-reloading instead of building a bun
 powershell -ExecutionPolicy Bypass -File install.ps1 -Dev
 ```
 
-Run `bun run test:fake-models` to exercise the real Codex and Claude Code CLIs against scripted loopback model APIs, without signing in. It uses Git, Bun, and both CLIs on PATH; add `--install` to download and cache pinned CLI versions (requires Node.js and npm registry access on the first run). See [the harness guide](scripts/fake-models/README.md) for individual scenarios and limitations.
+Run `bun run test:fake-models` to exercise the real Codex and Claude Code CLIs against scripted loopback model APIs, without signing in. It uses Git, Bun, and both CLIs on PATH (plus Node.js when that `codex` is an npm install); add `--install` to download and cache pinned CLI versions (needs Node.js, and npm registry access on the first run). See [the harness guide](scripts/fake-models/README.md) for individual scenarios and limitations.
 
 </details>
 
@@ -181,6 +181,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `progress <id>` | Recent activity (tail of the log) |
 | `peek <id>` | Recent conversation slice from the server |
 | `config [key] [value]` | Show or set persistent defaults |
+| `config codex-rule --print` | Print the Codex exec-policy rule without enabling or installing it |
 | `models` | List available models |
 | `templates` | List available prompt templates |
 
@@ -194,6 +195,7 @@ The commands Codex uses to reach Claude (`peers`, `send`, `task`) are under [Pee
 | `delete <id> [--purge]` | Archive a thread (recoverable via `codex unarchive`) and delete local files; `--purge` deletes it server-side instead |
 | `clean` | Delete old logs and stale mappings |
 | `skill sync [--yes]` | Regenerate the installed SKILL.md when it drifts from the binary or template set. Prints the diff, applies only on confirmation |
+| `skill render --host claude\|codex` | Print the generated SKILL.md (`claude`: the one Claude Code loads to work with Codex; `codex`: the one Codex loads to work with Claude Code). Used by the installers |
 | `update` | Check for a newer release and install it with confirmation. See [Upgrading](#upgrading) |
 | `uninstall [--yes] [--purge]` | Remove codex-collab from this machine, with confirmation; its records stay unless you say they go too (`--purge`). See [Uninstalling](#uninstalling) |
 | `health` | Check dependencies and authentication, name the app-server the broker runs on, and report Codex-side skill and exec-policy status |
@@ -310,7 +312,7 @@ After `peer up`, `ListAgents` shows `codex(myproject-a1b2c3)` — message it and
 
 From Codex's own sessions, `codex-collab send <name> "message"` hands a Claude Code session in the workspace a message as a task and waits for its reply (default 600 s). The wait bounds the command only: a reply that comes within four hours of sending is kept for `task wait` / `task result` (exit 0 replied, 3 still running, 5 stopped at a prompt, 1 no reply will come: failed, lost or expired). For a session `send` started, time it waits at a prompt you can answer through Remote Control does not count toward those hours, and once you answer one it has at least `linger` seconds to reply. With none live, `send` starts a background session that stops after 60 idle minutes. Codex asks before each `send` and `peers stop` unless `config codex-rule on` (experimental). The installed `claude-collab` skill teaches Codex these commands.
 
-Each Codex thread sends from one address of its own, `codex(<thread>-<workspace>)`, which stays open while a Claude Code session it has talked to runs and something passes through it at least once a day (`config address-idle`; the thread's next `send` opens it again): Claude replies there, and can write there later with anything the thread should know. Whatever arrives is kept for the thread and reaches it in the output of `send` and `task`; with `config codex-hook on`, also inside the thread's own turns (after a tool call, when a turn would end, or with your next message); and with `config codex-wake on`, as a new turn when the thread is idle on Codex's shared app-server.
+Each Codex thread sends from one address of its own, `codex(<thread>-<workspace>)`, which stays open while a Claude Code session it has talked to runs and something passes through it at least once a day (`config address-idle`; the thread's next `send` opens it again): Claude replies there, and can write there later with anything the thread should know. Whatever arrives is kept for the thread and reaches it in the output of `send` and `task`; with `config codex-hook on`, also inside the thread's own turns (after a tool call, when a turn would end, or with your next message); and with `config codex-wake on` (which needs `codex-hook`), as a new turn when the thread is idle on Codex's shared app-server, or when no server holds it and its latest codex-collab run was a task (a review does not count), which codex-collab resumes as a detached run.
 
 | Command | Description |
 |---------|-------------|
@@ -378,7 +380,7 @@ From Claude Code 2.1.281, a background session starts only in a folder you have 
 
 `codex-hook` (`on` / `off`, default `off`) adds three hooks to Codex's `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json`), after any of your own, and `off` or `--unset` takes only those out; your hooks keep their places, which Codex's trust in them depends on. After each tool call, when a turn would end, and when you write to a thread, they hand the thread what Claude Code sessions sent it and it has not seen yet, each message once; what `send`, `task` or `messages` already printed counts as seen, as does everything in the mailboxes when the hooks are turned on. At a turn's end, the turn goes on so that Codex can act on what came. When a task ends without a reply, or its session's turn ends on an error while the task stays open, the thread is told so the same ways. Codex asks you to trust the hooks before they run. Where Codex has run them in a thread within the past hour, and they have not moved or changed in the file since, `send` tells that thread a reply will come by itself, so Codex has no need to check on it; `health` shows when Codex last ran them. A message too long for one hook arrives cut, with `codex-collab messages <id>` to print it whole.
 
-`codex-wake` (`on` / `off`, default `off`): when a Claude Code session sends a Codex thread a message while the thread is idle, codex-collab starts a turn on it with the message, on the thread's own settings. It needs `codex-hook`, and works for a thread idle on Codex's shared app-server (the Codex app over SSH, or a terminal `codex` attached to `codex app-server daemon`) and for a thread codex-collab ran itself, which it resumes as a detached run. A thread open in the Codex app on local files cannot be reached from outside, and gets the message at its next turn.
+`codex-wake` (`on` / `off`, default `off`): when a Claude Code session sends a Codex thread a message while the thread is idle, codex-collab starts a turn on it with the message, on the thread's own settings. It needs `codex-hook`, and works for a thread idle on Codex's shared app-server (the Codex app over SSH, or a terminal `codex` attached to `codex app-server daemon`) and for a thread that no server holds and whose latest codex-collab run was a task (a review does not count), which it resumes as a detached run. A thread open in the Codex app on local files cannot be reached from outside, and gets the message at its next turn.
 
 `address-idle` (seconds, or `off`; default 86400, a day): how long a Codex thread's address stays open with nothing passing through it — no message to it, no `send` from the thread, no task waiting on a reply. It then closes as it would once no Claude Code session it talked to is left, and the thread's next `send` opens it again, at the same socket. `off` keeps it while such a session runs.
 
