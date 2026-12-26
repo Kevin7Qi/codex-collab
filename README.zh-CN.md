@@ -345,6 +345,8 @@ codex-collab config --unset             # 取消所有设置
 
 可配置项: `model`、`mode`、`server`、`reasoning`、`sandbox`、`approval`、`timeout`、`memory`、`spawn`、`linger`、`spawn-model`、`spawn-effort`、`spawn-models`、`spawn-autocompact`、`spawn-resume`、`spawn-trust`、`codex-rule`、`codex-hook`、`codex-wake`、`address-idle`
 
+codex-collab 自身不会读取项目中的 `.env`，项目自身的程序照常读取。
+
 **实验性功能：** `codex-rule`、`codex-hook` 与 `codex-wake` 默认关闭。开启后，`codex-rule` 使任何 Codex 会话执行 `codex-collab send` 与 `peers stop` 时都无需审批，`codex-hook` 在 Codex 线程自己的轮次中把 Claude 发来的消息交给它，`codex-wake` 则为此新开一个轮次（详见下文）。
 
 <details><summary><code>mode</code> 与 <code>server</code></summary>
