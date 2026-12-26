@@ -43,7 +43,7 @@ This project follows the [Contributor Covenant](CODE_OF_CONDUCT.md) code of cond
 
 ## Architecture
 
-The codebase is organized into focused modules:
+The codebase is organized into focused modules. These are the main ones:
 
 | File | Purpose |
 |------|---------|
@@ -57,6 +57,16 @@ The codebase is organized into focused modules:
 | `src/turns.ts` | Turn lifecycle (runTurn, runReview), event wiring |
 | `src/events.ts` | Event dispatcher, log writer, output accumulator |
 | `src/approvals.ts` | Approval handler abstraction |
+| `src/questions.ts` | Questions Codex asks mid-turn (`ask`, `answer`) |
+| `src/shared-server.ts` | Attaching to Codex's own shared app-server |
+| `src/peer.ts` | Codex as a peer in Claude Code's messaging: what Claude sends to Codex |
+| `src/commands/send.ts` | What Codex sends to Claude: a message as a task, its delivery and its reply |
+| `src/claude-sessions.ts` | Claude Code sessions: finding live ones, starting, resuming and stopping background ones |
+| `src/claude-tasks.ts` | The record of each task Codex handed to Claude |
+| `src/claude-channel.ts` | One address per Codex thread, and its mailbox (held by `src/commands/channel.ts`) |
+| `src/claude-registry.ts` | Claude Code's session registry, as codex-collab reads and writes it |
+| `src/codex-hooks.ts`, `src/codex-wake.ts` | Handing a Codex thread its messages: inside its turns, or by starting one |
+| `src/local-ipc.ts` | Unix sockets, and named pipes on Windows |
 | `src/types.ts` | Protocol types (JSON-RPC, threads, turns, items, approvals) |
 | `src/config.ts` | Configuration constants, workspace resolution |
 | `src/process.ts` | Process spawn/lifecycle utilities |
