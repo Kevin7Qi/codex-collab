@@ -579,6 +579,10 @@ export function releaseHostClaim(stateDir: string, pid: number): void {
   try { unlinkSync(hostClaimFile(stateDir)); } catch { /* gone */ }
 }
 
+/** The host took a request, or could be reached with one, and said nothing in
+ *  the time it had. */
+class HostSilent extends Error {}
+
 /** One request to the host: a line out, a line back. Rejects when nothing
  *  answers within `timeoutMs`. */
 export function askHost(control: string, request: Record<string, unknown>, timeoutMs = 5000): Promise<Record<string, unknown>> {
@@ -594,7 +598,7 @@ export function askHost(control: string, request: Record<string, unknown>, timeo
       else resolve(value!);
     };
     const sock = connect({ path: control }, () => sock.write(JSON.stringify(request) + "\n"));
-    const timer = setTimeout(() => done(new Error(`the channel host did not answer within ${timeoutMs / 1000}s`)), timeoutMs);
+    const timer = setTimeout(() => done(new HostSilent(`the channel host did not answer within ${timeoutMs / 1000}s`)), timeoutMs);
     sock.setEncoding("utf8");
     sock.on("data", (chunk: string) => {
       buffer += chunk;
@@ -636,25 +640,48 @@ export class ChannelRefused extends Error {}
  *  is a test seam.) */
 const HOST_START_TIMEOUT_MS = Number(process.env.CODEX_COLLAB_CHANNEL_START_MS) || 15_000;
 
+/** How long a running host may take to answer before it is replaced. One held
+ *  up by a slow machine answers late, and its replacement would start on the
+ *  same machine, from nothing. */
+const HOST_ANSWER_TIMEOUT_MS = 12_000;
+/** How long such a host is looked at once more before it goes: it may have
+ *  come to while another task had the lock. */
+const HOST_PROBE_MS = 1000;
+/** How long a host that did not answer gets to end by itself. */
+const HOST_STOP_GRACE_MS = 1000;
+/** All that opening an address may take, a replacement included. Past it the
+ *  task gets an address of its own, and there must be time left to deliver
+ *  the message from there (RECEIVER_HANDSHAKE_TIMEOUT_MS, 30 s). */
+const OPEN_TIMEOUT_MS = 24_000;
+
 /** Open the thread's address, starting the workspace's host if none is
  *  running, and add `contact` to the sessions it talks to. Resolves with the
  *  address once Claude can send to it. `start` launches a host (detached);
- *  the default runs this CLI's `channel-host`. */
+ *  the default runs this CLI's `channel-host`. `answerMs` and `timeoutMs`
+ *  are test seams. */
 export async function openChannel(
   stateDir: string,
   cwd: string,
   threadId: string,
   contact: Contact,
-  opts: { start?: (cwd: string, stateDir: string) => void } = {},
+  opts: { start?: (cwd: string, stateDir: string) => void; answerMs?: number; timeoutMs?: number } = {},
 ): Promise<{ name: string; socketPath: string }> {
   if (!isThreadId(threadId)) throw new ChannelRefused(`Not a Codex thread id: ${threadId}`);
-  const ask = async (): Promise<{ name: string; socketPath: string } | null> => {
+  const answerMs = opts.answerMs ?? HOST_ANSWER_TIMEOUT_MS;
+  const openBy = Date.now() + (opts.timeoutMs ?? OPEN_TIMEOUT_MS);
+  const left = () => Math.max(0, openBy - Date.now());
+  /** The host that had its time and said nothing. */
+  let silent: HostState | null = null;
+  const ask = async (timeoutMs = 5000): Promise<{ name: string; socketPath: string } | null> => {
     const state = readHostState(stateDir);
-    if (!state) return null;
+    if (!state || left() === 0) return null;
+    const hadItsTime = state.pid === silent?.pid && state.startedAt === silent.startedAt;
+    const waitMs = Math.min(hadItsTime ? HOST_PROBE_MS : timeoutMs, left());
     let answer: Record<string, unknown>;
     try {
-      answer = await askHost(state.control, { op: "open", threadId, contact });
-    } catch {
+      answer = await askHost(state.control, { op: "open", threadId, contact }, waitMs);
+    } catch (e) {
+      if (e instanceof HostSilent && waitMs >= answerMs) silent = state;
       return null;
     }
     if (answer.ok === true && typeof answer.name === "string" && typeof answer.socketPath === "string") {
@@ -662,13 +689,14 @@ export async function openChannel(
     }
     throw new ChannelRefused(typeof answer.error === "string" ? answer.error : "the channel host refused to open the address");
   };
-  const first = await ask();
+  const first = await ask(answerMs);
   if (first) return first;
 
   // One starter at a time: two tasks of one workspace starting a host each
   // would have two processes claim the same names.
   mkdirSync(channelsDir(stateDir), { recursive: true, mode: 0o700 });
-  const release = await acquireLockAsync(join(channelsDir(stateDir), "host.lock"), { staleThresholdMs: 30_000 });
+  // An attempt at the lock takes 70 ms at most.
+  const release = await acquireLockAsync(join(channelsDir(stateDir), "host.lock"), { staleThresholdMs: 30_000, maxAttempts: Math.ceil(left() / 70) + 1 });
   // Let go of on the way out too — a receiver that ends while it waits here
   // would leave the next one waiting out the lock's staleness — and once:
   // a second release could remove a lock another process holds by then.
@@ -682,13 +710,14 @@ export async function openChannel(
     // started: waited for as long as its starter would have.
     const starting = readHostClaim(stateDir);
     if (starting && hostIdentity(starting) === "live") {
-      const deadline = Date.parse(starting.startedAt) + HOST_START_TIMEOUT_MS;
+      const deadline = Math.min(Date.parse(starting.startedAt) + HOST_START_TIMEOUT_MS, openBy);
       while (Date.now() < deadline) {
         await Bun.sleep(50);
         const opened = await ask();
         if (opened) return opened;
       }
     }
+    if (left() === 0) throw new Error("the channel host did not answer in time");
     // A host that does not answer is stopped or stuck, and its addresses
     // reach nobody: it goes, so that a new one can take the names. That is
     // the one whose state is written, and one that claimed the addresses
@@ -700,20 +729,21 @@ export async function openChannel(
       if (identity() === "unverifiable") throw new Error(`the channel host (pid ${stale!.pid}) does not answer, and cannot be checked from here`);
       if (identity() === "live") {
         try { process.kill(stale!.pid, "SIGTERM"); } catch { /* gone */ }
-        const until = Date.now() + 3000;
+        const until = Date.now() + HOST_STOP_GRACE_MS;
         while (Date.now() < until && identity() === "live") await Bun.sleep(50);
         if (identity() === "live") { try { process.kill(stale!.pid, "SIGKILL"); } catch { /* gone */ } }
       }
     }
     try { unlinkSync(hostStateFile(stateDir)); } catch { /* none */ }
     (opts.start ?? startHost)(cwd, stateDir);
-    const deadline = Date.now() + HOST_START_TIMEOUT_MS;
+    const startedAt = Date.now();
+    const deadline = Math.min(startedAt + HOST_START_TIMEOUT_MS, openBy);
     while (Date.now() < deadline) {
       await Bun.sleep(50);
       const opened = await ask();
       if (opened) return opened;
     }
-    throw new Error(`the channel host did not start within ${HOST_START_TIMEOUT_MS / 1000}s (its log: ${hostLogFile(stateDir)})`);
+    throw new Error(`the channel host did not start within ${Math.round((Date.now() - startedAt) / 1000)}s (its log: ${hostLogFile(stateDir)})`);
   } finally {
     process.off("exit", letGo);
     letGo();

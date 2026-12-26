@@ -758,8 +758,12 @@ describe("stopped sessions and resuming", () => {
   });
 
   describe("a session whose `send` was killed while it started", () => {
-    const name = spawnedSessionName(wsA, "docs");
-    const gone = JSON.stringify({ pid: Bun.spawnSync([process.execPath, "-e", "0"], { windowsHide: true }).pid });
+    let name: string;
+    let gone: string;
+    beforeAll(() => {
+      name = spawnedSessionName(wsA, "docs");
+      gone = JSON.stringify({ pid: Bun.spawnSync([process.execPath, "-e", "0"], { windowsHide: true }).pid });
+    }, FIXTURE_TEST_TIMEOUT_MS);
     /** What the killed `send` leaves in the records, after what is there. */
     const leave = (stateDir: string, over: Record<string, unknown> = {}) => {
       mkdirSync(stateDir, { recursive: true });

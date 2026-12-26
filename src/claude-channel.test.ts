@@ -6,6 +6,7 @@
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -49,6 +50,7 @@ import {
 } from "./claude-channel";
 import { spawnRegistryHolder } from "./claude-registry";
 import { localAddress } from "./local-ipc";
+import { acquireLockAsync } from "./lock";
 
 const ROOT = mkdtempSync(join(tmpdir(), "codex-collab-channel-"));
 const THREAD = "01a0985a-445b-7ee2-85b5-52e2b36a6ba4";
@@ -338,6 +340,88 @@ describe("reaching the host", () => {
       await expect(askHost(localAddress(ROOT, "nobody"), { op: "ping" }, 200)).rejects.toThrow();
     } finally {
       server.close();
+    }
+  });
+
+  test("a host that is slow to answer is waited for, not replaced", async () => {
+    const state = freshState();
+    const path = hostAddress();
+    // Six seconds to each request: longer than a host was once given.
+    const slow = createServer((sock) => {
+      sock.on("error", () => { /* the asker went */ });
+      sock.once("data", () => setTimeout(() => sock.end(JSON.stringify({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/thread.sock" }) + "\n"), 6000));
+    }).listen(path);
+    await once(slow, "listening");
+    mkdirSync(join(state, "channels"), { recursive: true });
+    writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control: path, startedAt: new Date().toISOString() }));
+    let started = 0;
+    try {
+      expect((await openChannel(state, ROOT, THREAD, contact(), { start: () => { started++; } })).name).toBe("codex(b36a6ba4-x)");
+      expect(started).toBe(0);
+    } finally {
+      slow.close();
+    }
+  }, 60_000);
+
+  /** A host that takes requests, and answers once `awake` says so. */
+  async function sleepyHost(state: string) {
+    const host = { awake: false, requests: 0, server: null as unknown as Server };
+    const path = hostAddress();
+    host.server = createServer((sock) => {
+      sock.on("error", () => { /* the asker went */ });
+      sock.once("data", () => {
+        host.requests++;
+        if (host.awake) sock.end(JSON.stringify({ ok: true, name: "codex(b36a6ba4-x)", socketPath: "/old.sock" }) + "\n");
+      });
+    }).listen(path);
+    await once(host.server, "listening");
+    mkdirSync(join(state, "channels"), { recursive: true });
+    writeFileSync(hostStateFile(state), JSON.stringify({ pid: process.pid, procStart: "not this process", pidDomain: null, control: path, startedAt: new Date(Date.now() - 600_000).toISOString() }));
+    return host;
+  }
+
+  test("a host that says nothing in its time is looked at once more, briefly, and replaced", async () => {
+    const state = freshState();
+    const old = await sleepyHost(state);
+    const path = hostAddress();
+    let server: Server | null = null;
+    try {
+      const got = await openChannel(state, ROOT, THREAD, contact(), { answerMs: 300, start: () => { server = answering(path); ready(state, path); } });
+      expect(got.socketPath).toBe("/thread.sock");
+      expect(old.requests).toBe(2);
+    } finally {
+      old.server.close();
+      (server as Server | null)?.close();
+    }
+  });
+
+  test("a host that comes to while another task has the lock is kept", async () => {
+    const state = freshState();
+    const host = await sleepyHost(state);
+    const release = await acquireLockAsync(join(state, "channels", "host.lock"));
+    let started = 0;
+    try {
+      const opened = openChannel(state, ROOT, THREAD, contact(), { answerMs: 300, start: () => { started++; } });
+      await Bun.sleep(600);
+      host.awake = true;
+      release();
+      expect((await opened).socketPath).toBe("/old.sock");
+      expect(started).toBe(0);
+    } finally {
+      host.server.close();
+    }
+  });
+
+  test("openChannel gives up in the time it has, whatever it is waiting for", async () => {
+    // No host comes up; and another task never lets go of the lock.
+    for (const locked of [false, true]) {
+      const state = freshState();
+      mkdirSync(join(state, "channels"), { recursive: true });
+      const release = locked ? await acquireLockAsync(join(state, "channels", "host.lock")) : null;
+      const from = Date.now();
+      await expect(openChannel(state, ROOT, THREAD, contact(), { timeoutMs: 500, start: () => {} })).rejects.toThrow();
+      expect(Date.now() - from).toBeLessThan(5000);
+      release?.();
     }
   });
 

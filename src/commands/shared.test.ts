@@ -1679,7 +1679,7 @@ describe("isThreadProcessAlive", () => {
   test("PID of dead process returns false", async () => {
     const pidsDir = freshTmpDir("pids-dead");
     // Spawn a short-lived process and wait for it to exit, giving us a known-dead PID
-    const deadProc = Bun.spawn({ cmd: ["true"], windowsHide: true });
+    const deadProc = Bun.spawn({ cmd: process.platform === "win32" ? ["cmd.exe", "/d", "/c", "exit"] : ["true"], windowsHide: true });
     await deadProc.exited; // wait for the process to fully terminate
     const deadPid = deadProc.pid;
     writeFileSync(join(pidsDir, "thread2"), String(deadPid));

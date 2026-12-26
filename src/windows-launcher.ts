@@ -19,6 +19,12 @@ function workspaceMatcher(cwd = process.cwd()): (dir: string) => boolean {
   });
 }
 
+/** cmd.exe by its full path: by its name alone, one in the current folder
+ *  would be started. */
+export function windowsCommandShell(): string {
+  return win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+}
+
 export function findWindowsLauncher(
   name: string, path: string | undefined, cwd?: string, onSkipped?: (file: string) => void,
 ): string | undefined {
@@ -109,7 +115,7 @@ export function windowsLaunch(
     return `"%${key}%"`;
   });
   return {
-    file: win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe"),
+    file: windowsCommandShell(),
     args: ["/d", "/s", "/v:off", "/c", `"${refs.join(" ")}"`],
     env, windowsVerbatimArguments: true,
   };
