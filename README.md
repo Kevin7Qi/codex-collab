@@ -356,7 +356,7 @@ Available keys: `model`, `mode`, `server`, `reasoning`, `sandbox`, `approval`, `
 
 <details><summary><code>mode</code> and <code>server</code></summary>
 
-`mode`: `auto` (default) uses peer messaging where the platform supports it and the CLI path otherwise; `peer` insists on it; `cli` turns it off entirely. A change applies when the workspace broker restarts: `codex-collab peer up`.
+`mode`: `auto` (default) uses peer messaging where the platform supports it and the CLI path otherwise; `peer` insists on it; `cli` keeps Claude to the CLI. Codex's `send` works in every mode. A change applies when the workspace broker restarts: `codex-collab peer up`.
 
 `server`: `auto` (default) attaches to Codex's shared app-server when one is running (`codex app-server daemon start`) and runs a private one otherwise; `shared` insists on it; `private` never attaches. `health` shows which one is in use. A change applies at `codex-collab peer up`; `CODEX_COLLAB_SERVER` overrides it for one invocation. On the shared server, turns show up live in a terminal `codex`, and in the Codex app when it is connected to the machine over SSH.
 

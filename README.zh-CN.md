@@ -349,7 +349,7 @@ codex-collab config --unset             # 取消所有设置
 
 <details><summary><code>mode</code> 与 <code>server</code></summary>
 
-`mode` 控制 codex-collab 与 Claude 的通信方式：`auto`（默认）在平台支持时采用跨会话消息，否则走命令行路径；`peer` 强制使用跨会话消息；`cli` 则完全关闭该机制。修改后执行 `codex-collab peer up` 使之生效。
+`mode` 控制 codex-collab 与 Claude 的通信方式：`auto`（默认）在平台支持时采用跨会话消息，否则走命令行路径；`peer` 强制使用跨会话消息；`cli` 则让 Claude 只使用命令行。Codex 的 `send` 在任何模式下都可用。修改后执行 `codex-collab peer up` 使之生效。
 
 `server` 控制 broker 连接 Codex app-server 的方式：`auto`（默认）在共享 app-server 运行时（`codex app-server daemon start`）接入，否则启动私有实例；`shared` 强制使用共享 server；`private` 始终启动私有实例。`health` 显示当前连接的类型。修改后执行 `codex-collab peer up` 使之生效；`CODEX_COLLAB_SERVER` 可在单次调用中覆盖此设置。接入共享 server 时，轮次会实时显示在终端 `codex` 中，以及通过 SSH 连接到本机的 Codex 应用中。
 
