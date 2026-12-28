@@ -352,6 +352,8 @@ codex-collab config --unset
 
 Available keys: `model`, `mode`, `server`, `reasoning`, `sandbox`, `approval`, `timeout`, `memory`, `spawn`, `linger`, `spawn-model`, `spawn-effort`, `spawn-models`, `spawn-autocompact`, `spawn-resume`, `spawn-trust`, `codex-rule`, `codex-hook`, `codex-wake`, `address-idle`
 
+codex-collab itself does not read a project's `.env`. The project's own programs still do.
+
 **Experimental:** `codex-rule`, `codex-hook` and `codex-wake` are off by default. Turned on, `codex-rule` lets any Codex session run `codex-collab send` and `peers stop` without asking, `codex-hook` hands a Codex thread what Claude sends it inside its own turns, and `codex-wake` starts a turn for it (details below).
 
 <details><summary><code>mode</code> and <code>server</code></summary>

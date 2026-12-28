@@ -56,6 +56,10 @@ export function mainWorktreeRoot(root: string): string | null {
     if (!m) return null;
     const gitDir = realpathSync(isAbsolute(m[1]) ? m[1] : resolve(root, m[1]));
     if (basename(dirname(gitDir)) !== "worktrees") return null;
+    // git keeps the way back as well. Without it, any folder could name a
+    // trusted repository in its `.git` and have that one's trust.
+    const back = readFileSync(join(gitDir, "gitdir"), "utf-8").trim();
+    if (realpathSync(isAbsolute(back) ? back : resolve(gitDir, back)) !== realpathSync(dotGit)) return null;
     return dirname(dirname(dirname(gitDir)));
   } catch {
     return null;

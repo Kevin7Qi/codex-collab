@@ -106,6 +106,19 @@ describeUnix("codexTrust", () => {
     expect(codexTrust(worktree, codexConfig("codex-wt-own", { [repo]: "trusted", [worktree]: "untrusted" }))).toBe("untrusted");
   });
 
+  test("a folder that merely names a trusted repository in its .git has no trust from it", () => {
+    const forged = join(root, "forged");
+    mkdirSync(forged);
+    // The very folder git keeps for the real worktree: it leads back there.
+    writeFileSync(join(forged, ".git"), readFileSync(join(worktree, ".git"), "utf-8"));
+    expect(mainWorktreeRoot(forged)).toBeNull();
+    // And one made up, inside a repository, where nothing leads back.
+    mkdirSync(join(repo, "any", "worktrees", "x"), { recursive: true });
+    writeFileSync(join(forged, ".git"), `gitdir: ${join(repo, "any", "worktrees", "x")}\n`);
+    expect(mainWorktreeRoot(forged)).toBeNull();
+    expect(codexTrust(forged, codexConfig("codex-forged", { [repo]: "trusted" }))).toBeUndefined();
+  });
+
   test("a folder above does not count, as Codex 0.160 reads it", () => {
     // Probed against Codex's own config/read: a project under a trusted
     // folder still has its project config disabled as untrusted.

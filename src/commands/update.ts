@@ -9,6 +9,7 @@ import { basename, dirname, join } from "path";
 import { homedir } from "os";
 import { spawnSync } from "child_process";
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import { bunOptions } from "../bun-options";
 import { config } from "../config";
 import { acquireLockSync } from "../lock";
 import {
@@ -302,7 +303,7 @@ function installedBinaryVersion(): string | null {
   try {
     const bin = join(skillInstallDir(), "scripts", "codex-collab");
     if (!existsSync(bin)) return null;
-    const r = spawnSync("bun", [bin, "version"], { encoding: "utf-8", timeout: 15_000, windowsHide: true });
+    const r = spawnSync("bun", [...bunOptions(), bin, "version"], { encoding: "utf-8", timeout: 15_000, windowsHide: true });
     const match = (r.stdout ?? "").match(/codex-collab\s+(\d+\.\d+\.\d+)/);
     return match ? match[1] : null;
   } catch {

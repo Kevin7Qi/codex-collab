@@ -41,7 +41,32 @@ export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
+/** What is asked for, as the user is to see it before allowing it: everything
+ *  the request says, and not only Codex's own reason for it. `record` is the
+ *  request as its file has it, for the prompt and for `next` alike. Nothing in
+ *  it may redraw the prompt, reorder what is read, or pass for a line of ours. */
+export function approvalDetails(record: Record<string, unknown>): string[] {
+  const shown = (value: unknown): string | null => typeof value !== "string" || !value ? null
+    : sanitizeForTerminal(value).replace(/[\u202a-\u202e\u2066-\u2069]/g, "").replace(/\n/g, "\n    | ");
+  const lines: string[] = [];
+  const add = (label: string, value: unknown) => { const text = shown(value); if (text !== null) lines.push(`${label}: ${text}`); };
+  if (record.type !== "fileChange") lines.push(`Command: ${shown(record.command) ?? "(no command)"}`);
+  if (record.cwd && record.cwd !== record.workspaceDir) add("In folder", record.cwd);
+  const network = record.network as { host?: unknown; protocol?: unknown } | null | undefined;
+  if (network) add("Network access", `${network.protocol ?? "?"}://${network.host ?? "?"}`);
+  const files = Array.isArray(record.files) ? record.files : [];
+  for (const file of files.slice(0, MAX_FILES_SHOWN)) add("File", file);
+  if (files.length > MAX_FILES_SHOWN) lines.push(`File: and ${files.length - MAX_FILES_SHOWN} more`);
+  add("Allows writing anywhere in", record.grantRoot);
+  add("Reason", record.reason);
+  return lines;
+}
+
+const MAX_FILES_SHOWN = 20;
+
 export interface InteractiveApprovalOptions {
+  /** The files an item is about to change, as Codex announced it. */
+  filesOf?: (itemId: string) => string[];
   /** Workspace dir echoed in the approve/decline hint (falls back to the request's cwd). */
   workspaceDir?: string;
   /** Decision-file poll interval in ms (default 1000; tests use small values). */
@@ -59,6 +84,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
   private workspaceDir?: string;
   private pollIntervalMs: number;
   private onPending?: (pending: PendingApproval | null) => void;
+  private filesOf: (itemId: string) => string[];
   private readonly pending = new Map<string, PendingApproval>();
   private mirroredPending: PendingApproval | null = null;
 
@@ -70,6 +96,7 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     this.workspaceDir = opts?.workspaceDir;
     this.pollIntervalMs = opts?.pollIntervalMs ?? 1000;
     this.onPending = opts?.onPending;
+    this.filesOf = opts?.filesOf ?? (() => []);
     if (!existsSync(approvalsDir)) mkdirSync(approvalsDir, { recursive: true, mode: 0o700 });
   }
 
@@ -87,25 +114,21 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.cwd;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
-    this.onProgress(`APPROVAL NEEDED`);
-    // The command and reason are Codex-proposed text headed for the user's
-    // terminal at the moment of a permission decision — strip escape
-    // sequences so embedded ANSI can't redraw the prompt and disguise what
-    // is being approved.
-    this.onProgress(`  Command: ${sanitizeForTerminal(req.command ?? "(no command)")}`);
-    if (req.reason) this.onProgress(`  Reason: ${sanitizeForTerminal(req.reason)}`);
-    this.onProgress(`  Approve: codex-collab approve ${id}${dirFlag}`);
-    this.onProgress(`  Decline: codex-collab decline ${id}${dirFlag}`);
-
-    this.writeRequestFile(id, {
+    const record = {
       type: "commandExecution",
       command: req.command,
       cwd: req.cwd,
       workspaceDir: cwd,
       reason: req.reason,
+      network: req.networkApprovalContext,
       threadId: req.threadId,
       turnId: req.turnId,
-    });
+    };
+    this.onProgress(`APPROVAL NEEDED`);
+    for (const line of approvalDetails(record)) this.onProgress(`  ${line}`);
+    this.onProgress(`  Approve: codex-collab approve ${id}${dirFlag}`);
+    this.onProgress(`  Decline: codex-collab decline ${id}${dirFlag}`);
+    this.writeRequestFile(id, record);
     return this.pollForDecision({
       id,
       kind: "commandExecution",
@@ -119,19 +142,20 @@ export class InteractiveApprovalHandler implements ApprovalHandler {
     if (signal?.aborted) throw new Error(`Approval ${id} cancelled`);
     const cwd = this.workspaceDir ?? req.grantRoot;
     const dirFlag = cwd ? ` -d ${shellQuote(cwd)}` : "";
-    this.onProgress(`APPROVAL NEEDED (file change)`);
-    if (req.reason) this.onProgress(`  Reason: ${sanitizeForTerminal(req.reason)}`);
-    this.onProgress(`  Approve: codex-collab approve ${id}${dirFlag}`);
-    this.onProgress(`  Decline: codex-collab decline ${id}${dirFlag}`);
-
-    this.writeRequestFile(id, {
+    const record = {
       type: "fileChange",
       reason: req.reason,
       grantRoot: req.grantRoot,
+      files: this.filesOf(req.itemId),
       workspaceDir: cwd,
       threadId: req.threadId,
       turnId: req.turnId,
-    });
+    };
+    this.onProgress(`APPROVAL NEEDED (file change)`);
+    for (const line of approvalDetails(record)) this.onProgress(`  ${line}`);
+    this.onProgress(`  Approve: codex-collab approve ${id}${dirFlag}`);
+    this.onProgress(`  Decline: codex-collab decline ${id}${dirFlag}`);
+    this.writeRequestFile(id, record);
     return this.pollForDecision({
       id,
       kind: "fileChange",

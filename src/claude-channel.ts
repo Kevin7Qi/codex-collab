@@ -28,6 +28,7 @@ import { closeSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, rm
 import { connect } from "node:net";
 import { dirname, isAbsolute, join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { bunOptions } from "./bun-options";
 import { config, mailboxRoot, workspaceHash } from "./config";
 import { verifyMailboxDir } from "./questions";
 import { acquireLockAsync, acquireLockSync } from "./lock";
@@ -763,7 +764,7 @@ export function startHost(cwd: string, stateDir: string, cli: string = process.a
   try { if (statSync(log).size > 1024 * 1024) unlinkSync(log); } catch { /* none yet */ }
   const fd = openSync(log, "a", 0o600);
   try {
-    const child = spawn(process.execPath, ["run", cli, "channel-host", "--dir", cwd], {
+    const child = spawn(process.execPath, [...bunOptions(), "run", cli, "channel-host", "--dir", cwd], {
       detached: true,
       stdio: ["ignore", fd, fd],
       env: spawnEnv(),

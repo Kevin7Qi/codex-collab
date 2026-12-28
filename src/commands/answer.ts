@@ -14,6 +14,7 @@ import {
   listPendingQuestions,
   listQuestions,
   questionSummary,
+  sanitizeForTerminal,
   writeAnswerExclusive,
 } from "../questions";
 import { die, parseOptions, validateIdOrDie } from "./shared";
@@ -147,7 +148,7 @@ export async function handleQuestions(args: string[]): Promise<void> {
         : `  expires in ${remainingSec}s`
     }`);
     console.log("");
-    console.log(record.question);
+    console.log(sanitizeForTerminal(record.question));
     console.log(`\nAnswer with: codex-collab answer ${record.id} "<text>"  (or: answer ${record.id} - for stdin)`);
     return;
   }
@@ -171,7 +172,7 @@ export async function handleQuestions(args: string[]): Promise<void> {
       : remainingSec >= 60 ? `  expires in ${Math.round(remainingSec / 60)}m`
       : `  expires in ${remainingSec}s`;
     console.log(
-      `  ${record.id}  asked ${asked} ago${remaining}  ${questionSummary(record.question, 100)}`,
+      `  ${record.id}  asked ${asked} ago${remaining}  ${questionSummary(sanitizeForTerminal(record.question), 100)}`,
     );
   }
   console.log('\nFull text: codex-collab questions <id>   Answer with: codex-collab answer <id> "<text>"');

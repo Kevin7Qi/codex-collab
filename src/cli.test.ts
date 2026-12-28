@@ -9,7 +9,10 @@ import pkg from "../package.json";
 import { shellOperators } from "./test-helpers";
 import { HELP_COMMANDS } from "./help";
 
-setDefaultTimeout(10_000);
+/** Ends a command that hangs. On a slow Windows machine one that does not can
+ *  take five seconds. */
+const COMMAND_TIMEOUT = process.platform === "win32" ? 30_000 : 5000;
+setDefaultTimeout(2 * COMMAND_TIMEOUT);
 
 const CLI = "src/cli.ts";
 
@@ -27,7 +30,7 @@ function run(...args: string[]): { stdout: string; stderr: string; exitCode: num
     encoding: "utf-8",
     cwd: import.meta.dir + "/..",
     stdio: ["pipe", "pipe", "pipe"],
-    timeout: 5000,
+    timeout: COMMAND_TIMEOUT,
     windowsHide: true,
     // No-update-check: run/review/health would otherwise do a live GitHub
     // fetch (and stamp update-check state) on their first spawn per test HOME.
@@ -418,7 +421,7 @@ describe("CLI questions <id>", () => {
         encoding: "utf-8",
         cwd: import.meta.dir + "/..",
         stdio: ["pipe", "pipe", "pipe"],
-        timeout: 5000,
+        timeout: COMMAND_TIMEOUT,
         windowsHide: true,
         // TMPDIR steers os.tmpdir() on POSIX; TEMP/TMP do the same on Windows.
         env: { ...process.env, HOME: TEST_HOME, TMPDIR: tmp, TEMP: tmp, TMP: tmp },
@@ -443,7 +446,7 @@ describe("CLI questions <id>", () => {
         encoding: "utf-8",
         cwd: import.meta.dir + "/..",
         stdio: ["pipe", "pipe", "pipe"],
-        timeout: 5000,
+        timeout: COMMAND_TIMEOUT,
         windowsHide: true,
         // TMPDIR steers os.tmpdir() on POSIX; TEMP/TMP do the same on Windows.
         env: { ...process.env, HOME: TEST_HOME, TMPDIR: tmp, TEMP: tmp, TMP: tmp },
@@ -691,7 +694,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     const reinstall = () => {
       const r = spawnSync("bash", ["-c", [
         "set -euo pipefail",
-        `eval "$(sed -n '/^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
+        `eval "$(sed -n '/^run_cli() {/p; /^offer_or_refresh_codex_rule() {/,/^}/p' install.sh)"`,
         `offer_or_refresh_codex_rule ${CLI}`,
       ].join("\n")], {
         encoding: "utf-8",
@@ -739,7 +742,7 @@ describe.skipIf(process.platform === "win32")("CLI skill sync and config codex-r
     const install = () => {
       const r = spawnSync("bash", ["-c", [
         "set -euo pipefail",
-        `eval "$(sed -n '/^offer_spawn_trust() {/,/^}/p' install.sh)"`,
+        `eval "$(sed -n '/^run_cli() {/p; /^offer_spawn_trust() {/,/^}/p' install.sh)"`,
         `offer_spawn_trust ${CLI}`,
       ].join("\n")], {
         encoding: "utf-8", cwd: import.meta.dir + "/..", stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, windowsHide: true,

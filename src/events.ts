@@ -60,6 +60,8 @@ export class EventDispatcher {
    *  command whose stdout contains a marker-shaped line (a cat of a log, a
    *  grep, prompt-injected output) could fabricate or fake-resolve question
    *  state on the run record. */
+  /** File changes begun and not finished: item id → paths. */
+  private readonly announcedChanges = new Map<string, string[]>();
   private askCommandItems = new Set<string>();
   /** Partial trailing line of each ask command's output stream, keyed by
    *  item ID — markers can split across delta chunks, and concurrent
@@ -116,6 +118,11 @@ export class EventDispatcher {
     this.guardianDir = guardianDir ?? null;
   }
 
+  /** The files a change Codex has announced is about, for its approval. */
+  announcedFiles(itemId: string): string[] {
+    return this.announcedChanges.get(itemId) ?? [];
+  }
+
   handleItemStarted(params: ItemStartedParams): void {
     const { item } = params;
     if (!isKnownItem(item)) return;
@@ -133,6 +140,8 @@ export class EventDispatcher {
       }
     }
 
+    if (item.type === "fileChange") this.announcedChanges.set(item.id, item.changes.map((c) => c.path));
+
     // Separate consecutive messages
     if (item.type === "agentMessage" && this.accumulatedOutput.length > 0) {
       this.accumulatedOutput += "\n";
@@ -142,6 +151,7 @@ export class EventDispatcher {
   handleItemCompleted(params: ItemCompletedParams): void {
     const { item } = params;
     if (!isKnownItem(item)) return;
+    this.announcedChanges.delete(item.id);
 
     // Track agent message phases for output filtering
     if (item.type === "agentMessage") {

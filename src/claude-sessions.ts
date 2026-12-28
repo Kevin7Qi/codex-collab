@@ -20,6 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlin
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { bunOptions } from "./bun-options";
 import { resolveStateDir, resolveWorkspaceDir } from "./config";
 import { outstandingTasksFor } from "./claude-tasks";
 import { acquireLockSync } from "./lock";
@@ -1123,7 +1124,7 @@ export async function stopSpawnedSession(
 export function startReaper(session: SpawnedSession, cwd: string): void {
   const child = spawn(
     process.execPath,
-    ["run", process.argv[1], "reap-claude", session.id, String(session.pid), String(session.lingerSec), "--dir", cwd],
+    [...bunOptions(), "run", process.argv[1], "reap-claude", session.id, String(session.pid), String(session.lingerSec), "--dir", cwd],
     { detached: true, stdio: "ignore", env: spawnEnv(), windowsHide: true },
   );
   // Without a listener a failed spawn is an unhandled error event, which

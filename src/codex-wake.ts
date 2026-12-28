@@ -18,6 +18,7 @@
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { bunOptions } from "./bun-options";
 import { releaseDelivery, threadStateDirs } from "./claude-channel";
 import type { AppServerClient } from "./client";
 import { config } from "./config";
@@ -78,7 +79,7 @@ export function ownThread(threadId: string, root: string = join(config.dataDir, 
 export function resumeOwn(own: OwnThread, text: string): Promise<{ ok: true } | { ok: false; why: string }> {
   return new Promise((done) => {
     let err = "";
-    const proc = spawn(process.execPath, ["run", process.argv[1], "run", "-", "--resume", own.shortId, "--detach"], {
+    const proc = spawn(process.execPath, [...bunOptions(), "run", process.argv[1], "run", "-", "--resume", own.shortId, "--detach"], {
       cwd: own.dir,
       stdio: ["pipe", "ignore", "pipe"],
       windowsHide: true,

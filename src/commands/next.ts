@@ -18,7 +18,7 @@ import { join } from "path";
 import { resolveMailboxDir } from "../config";
 import { listPendingQuestions, sanitizeForTerminal, QUESTION_POLL_INTERVAL_MS } from "../questions";
 import { listRuns } from "../threads";
-import { shellQuote } from "../approvals";
+import { approvalDetails, shellQuote } from "../approvals";
 import { isAlive } from "../process";
 import { getWorkspacePaths, parseOptions, readPidFile } from "./shared";
 import type { QuestionRecord, RunRecord } from "../types";
@@ -38,6 +38,8 @@ export interface PendingApprovalFile {
   id: string;
   kind: string | null;
   summary: string | null;
+  /** Everything the request says (approvalDetails), a line each. */
+  details?: string[];
 }
 
 /** The approval `next` should fire on, if any: one whose raising run is
@@ -61,15 +63,17 @@ export function listPendingApprovals(approvalsDir: string): PendingApprovalFile[
     if (existsSync(join(approvalsDir, `${id}.decision`))) continue;
     let kind: string | null = null;
     let summary: string | null = null;
+    let details: string[] | undefined;
     try {
       const parsed = JSON.parse(readFileSync(join(approvalsDir, file), "utf-8"));
       if (parsed && typeof parsed === "object") {
         kind = typeof parsed.type === "string" ? parsed.type : null;
         summary = typeof parsed.command === "string" ? parsed.command
           : typeof parsed.reason === "string" ? parsed.reason : null;
+        details = approvalDetails(parsed);
       }
     } catch { /* corrupt request file — still report its existence */ }
-    pending.push({ id, kind, summary });
+    pending.push({ id, kind, summary, details });
   }
   return pending;
 }
@@ -119,7 +123,7 @@ export function formatApprovalEvent(approval: PendingApprovalFile, workspaceDir:
   return [
     `Approval ${approval.id}${approval.kind ? ` (${approval.kind})` : ""}`,
     "",
-    `  ${sanitizeForTerminal(approval.summary ?? "(no details)")}`,
+    ...(approval.details?.length ? approval.details : [sanitizeForTerminal(approval.summary ?? "(no details)")]).map((line) => `  ${line}`),
     "",
     `Respond with: codex-collab approve ${approval.id} -d ${shellQuote(workspaceDir)}  (or: decline ${approval.id})`,
   ].join("\n");

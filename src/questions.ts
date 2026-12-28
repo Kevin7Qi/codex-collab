@@ -207,10 +207,26 @@ export function answerPath(mailboxDir: string, id: string): string {
   return join(mailboxDir, `${id}.answer`);
 }
 
+/** A question's id, and so the name of its files. Codex writes them from
+ *  inside its sandbox, and `answer` acts on them outside it: an id that is
+ *  anything else could be a path, or a command in the hint that names it. */
+const QUESTION_ID_RE = /^q[0-9a-f]{7}$/;
+
+/** No question is longer; what is, is no question of `ask`'s. */
+const MAX_QUESTION_BYTES = 1024 * 1024;
+
+/** The temporary file has a name nobody knows beforehand and is created, never
+ *  opened: at a known name, a link put there by a sandboxed process would
+ *  have an unsandboxed `answer` write to the file it leads to. */
 function atomicWrite(filePath: string, content: string): void {
-  const tmpPath = filePath + ".tmp";
-  writeFileSync(tmpPath, content, { mode: 0o600 });
-  renameSync(tmpPath, filePath);
+  const tmpPath = `${filePath}.${randomBytes(8).toString("hex")}.tmp`;
+  writeFileSync(tmpPath, content, { mode: 0o600, flag: "wx" });
+  try {
+    renameSync(tmpPath, filePath);
+  } catch (e) {
+    try { unlinkSync(tmpPath); } catch { /* the sweep takes it */ }
+    throw e;
+  }
 }
 
 /** A directory is trustworthy iff it is a real directory (not a symlink),
@@ -262,9 +278,13 @@ export function writeQuestion(mailboxDir: string, record: QuestionRecord): void 
 }
 
 export function loadQuestion(mailboxDir: string, id: string): QuestionRecord | null {
+  if (!QUESTION_ID_RE.test(id)) return null;
   const filePath = questionPath(mailboxDir, id);
   let content: string;
   try {
+    // A file of `ask`'s own: a pipe put there would keep its reader waiting.
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.size > MAX_QUESTION_BYTES) return null;
     content = readFileSync(filePath, "utf-8");
   } catch {
     return null;
@@ -273,7 +293,7 @@ export function loadQuestion(mailboxDir: string, id: string): QuestionRecord | n
     const parsed = JSON.parse(content);
     if (
       typeof parsed !== "object" || parsed === null ||
-      typeof parsed.id !== "string" ||
+      parsed.id !== id ||
       typeof parsed.question !== "string" ||
       typeof parsed.askedAt !== "string" ||
       typeof parsed.expiresAt !== "string"
@@ -398,7 +418,7 @@ export async function pollForAnswer(
 
 /** Filenames the mailbox legitimately contains — the sweep must never
  *  delete anything else, even inside a directory that passed verification. */
-const MAILBOX_FILE_RE = /^q[0-9a-f]{7}\.(json|answer|answer\.claim)(\.tmp)?$/;
+const MAILBOX_FILE_RE = /^q[0-9a-f]{7}\.(json|answer|answer\.claim)((\.[0-9a-f]{16})?\.tmp)?$/;
 
 /** Delete mailbox files older than maxAgeMs (mtime). Expired questions are
  *  kept until this sweep so `questions`/post-mortems can still show them.
@@ -448,8 +468,9 @@ export function questionSummary(question: string, maxLen = 160): string {
 }
 
 /** Strip control characters (keep \n and \t) from text that untrusted model
- *  output will render into terminals and logs. */
+ *  output will render into terminals and logs. A carriage return goes too: it
+ *  has what follows drawn over what came before. */
 export function sanitizeForTerminal(text: string): string {
   // eslint-disable-next-line no-control-regex
-  return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 }
