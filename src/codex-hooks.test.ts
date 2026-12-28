@@ -76,7 +76,9 @@ describe("codex-collab's hooks in Codex's hooks file", () => {
       ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], false],
     ] as const) {
       const child = spawnSync(shell, args, { input: "fixture hook JSON", encoding: "utf-8", timeout: 20_000, windowsVerbatimArguments, windowsHide: true });
-      expect(child.stderr).toBe("");
+      // Bun before 1.4.3 has this to say about the empty tsconfig we give it.
+      // Codex reads a hook's stderr only when it exits with 2.
+      expect(child.stderr.replace(/^Internal error: directory mismatch for directory "[^"\n]*no-tsconfig\.json", fd [^\n]*\r?\n/, "")).toBe("");
       expect(child.status).toBe(0);
       expect(child.stdout.trim()).toBe("fixture hook JSON");
     }
